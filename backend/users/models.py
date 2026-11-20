@@ -35,6 +35,7 @@ class User(AbstractBaseUser, PermissionsMixin, TenantModel):
     is_active = models.BooleanField(default=True)
     is_staff = models.BooleanField(default=False)
     is_email_verified = models.BooleanField(default=False)
+    deletion_scheduled_at = models.DateTimeField(null=True, blank=True)
 
     objects = UserManager()
 
