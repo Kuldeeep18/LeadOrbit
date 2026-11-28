@@ -70,12 +70,22 @@ TITLE_ISSUE_RE = re.compile(r"\(#(\d+)\)")
 class GitHubClient:
     """Thin wrapper over `gh` CLI so API calls are easily testable."""
 
-    def __init__(self, repo: str = DEFAULT_REPO, dry_run: bool = False):
+    def __init__(
+        self,
+        repo: str = DEFAULT_REPO,
+        dry_run: bool = False,
+        extra_stargazers: set[str] | None = None,
+    ):
         self.repo = repo
         self.dry_run = dry_run
+        self._extra_stargazers = {u.strip().lower() for u in (extra_stargazers or ()) if u and u.strip()}
         self._stargazers_cache: set[str] | None = None
         self._contributors_cache: set[str] | None = None
         self._repo_owner: str = repo.split("/", 1)[0].lower()
+
+    def wait_seconds(self, seconds: float) -> None:
+        if seconds > 0:
+            time.sleep(seconds)
 
     def run_gh(self, args: list[str]) -> str:
         cmd = ["gh"] + args
@@ -107,6 +117,7 @@ class GitHubClient:
         if self._stargazers_cache is None:
             raw = self.run_gh(["api", "--paginate", f"repos/{self.repo}/stargazers", "--jq", ".[].login"])
             self._stargazers_cache = {line.strip().lower() for line in raw.splitlines() if line.strip()}
+            self._stargazers_cache.update(self._extra_stargazers)
         return self._stargazers_cache
 
     def is_stargazer(self, username: str) -> bool:
@@ -477,7 +488,8 @@ def evaluate_pr(
                 "Thanks for opening a pull request and contributing to the project.\n\n"
                 "⭐ **Repository Star Required**:\n"
                 "We noticed that you haven't starred the repository yet. Please ⭐ **star** the repository — "
-                "once you've starred it, the workflow will automatically continue processing your PR!\n\n"
+                "once you've starred it, the workflow will automatically detect your star "
+                "(or you can comment on this PR to trigger an instant re-check) and continue processing your PR!\n\n"
                 "Thanks for contributing! 🚀",
             )
         else:
@@ -494,7 +506,7 @@ def evaluate_pr(
             linked_issue = candidate
             break
 
-    if not linked_issue and author.lower() != client._repo_owner:
+    if not is_pre_cutoff and not linked_issue and author.lower() != client._repo_owner:
         marker = f"<!-- leadorbit-bot:missing-issue:{pr.get('headRefOid', '')[:12]} -->"
         if not has_comment_marker(comments, marker):
             client.post_comment(
@@ -552,10 +564,22 @@ def evaluate_pr(
             )
         return False
 
-    # Rule 3: Merge conflict / branch cleanliness check
+    # Rule 3: Merge conflict / branch cleanliness check (retry transient UNKNOWN status)
     mergeable = pr.get("mergeable")
     merge_state = pr.get("mergeStateStatus")
     head_sha = pr.get("headRefOid") or ""
+    for _ in range(2):
+        if mergeable != "UNKNOWN" and merge_state != "UNKNOWN":
+            break
+        client.wait_seconds(3)
+        refreshed = client.get_pr(pr_num)
+        if not refreshed:
+            break
+        pr = refreshed
+        mergeable = pr.get("mergeable")
+        merge_state = pr.get("mergeStateStatus")
+        head_sha = pr.get("headRefOid") or head_sha
+
     if mergeable == "CONFLICTING" or merge_state == "DIRTY":
         marker = f"<!-- leadorbit-bot:conflict:{head_sha[:12]} -->"
         if not has_comment_marker(comments, marker):
@@ -604,15 +628,15 @@ def evaluate_pr(
             )
         return False
 
-    if mergeable != "MERGEABLE" or merge_state != "CLEAN":
-        print(f"PR #{pr_num}: not ready yet (mergeable={mergeable}, mergeStateStatus={merge_state}).")
-        return False
-
     check_runs = client.get_check_runs(head_sha)
     required = () if is_pre_cutoff else REQUIRED_CI_CHECK_NAMES
     ci_ok, ci_msg = evaluate_ci_checks(check_runs, required_checks=required)
     if not ci_ok:
         print(f"PR #{pr_num}: {ci_msg}")
+        return False
+
+    if mergeable != "MERGEABLE" or merge_state not in ("CLEAN", "HAS_HOOKS", "UNSTABLE"):
+        print(f"PR #{pr_num}: not ready yet (mergeable={mergeable}, mergeStateStatus={merge_state}).")
         return False
 
     # Rule 5: 2 PRs merged per day cap per contributor (UTC day)
@@ -670,7 +694,7 @@ def process_open_prs(client: GitHubClient, pr_number: int | None = None) -> int:
             return 0
         prs = [pr]
     else:
-        prs = client.get_open_prs(limit=40)
+        prs = client.get_open_prs(limit=200)
         # Process oldest eligible PRs first so merge order is fair and deterministic.
         prs = sorted(prs, key=lambda item: item.get("number", 0))
 
@@ -679,7 +703,7 @@ def process_open_prs(client: GitHubClient, pr_number: int | None = None) -> int:
         num = pr["number"]
         # Re-fetch individual PR if a prior merge in this run advanced `main`.
         if merged_count > 0:
-            time.sleep(2)
+            client.wait_seconds(2)
             refreshed = client.get_pr(num)
             if not refreshed or refreshed.get("state") != "OPEN":
                 continue
@@ -697,10 +721,13 @@ def main() -> int:
     parser.add_argument("--user-type", type=str, default="User", help="GitHub account type")
     parser.add_argument("--comment-body", type=str, default="", help="Comment body text")
     parser.add_argument("--pr", type=int, help="Pull Request number (for pr mode)")
+    parser.add_argument("--starred-user", type=str, default="", help="GitHub login from watch/star event")
     parser.add_argument("--dry-run", action="store_true", help="Print actions without mutating GitHub")
     args = parser.parse_args()
 
-    client = GitHubClient(repo=DEFAULT_REPO, dry_run=args.dry_run)
+    starred_user = (args.starred_user or os.environ.get("STARRED_USER", "")).strip()
+    extra_stargazers = {starred_user} if starred_user else None
+    client = GitHubClient(repo=DEFAULT_REPO, dry_run=args.dry_run, extra_stargazers=extra_stargazers)
 
     if args.mode == "issue_comment":
         if not args.issue or not args.user:

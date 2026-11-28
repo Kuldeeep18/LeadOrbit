@@ -12,22 +12,26 @@ class FakeClient:
         self,
         *,
         stargazers=None,
+        extra_stargazers=None,
         contributors=None,
         issues=None,
         comments=None,
         open_assigned=None,
         open_prs=None,
+        pr_refresh_sequence=None,
         merged_today=None,
         check_runs=None,
         workflow_runs=None,
         repo_owner="kuldeeep18",
     ):
         self._stargazers = {u.lower() for u in (stargazers or [])}
+        self._stargazers.update(u.strip().lower() for u in (extra_stargazers or []) if u and u.strip())
         self._contributors = {u.lower() for u in (contributors or [])}
         self._issues = issues or {}
         self._comments = comments or {}
         self._open_assigned = open_assigned or {}
         self._open_prs = open_prs or []
+        self._pr_refresh_sequence = dict(pr_refresh_sequence or {})
         self._merged_today = {k.lower(): v for k, v in (merged_today or {}).items()}
         self._check_runs = check_runs or {}
         self._workflow_runs = workflow_runs or {}
@@ -37,6 +41,9 @@ class FakeClient:
         self.added_labels = []
         self.merged_prs = []
         self.closed_issues = []
+
+    def wait_seconds(self, seconds):
+        return None
 
     def is_stargazer(self, username):
         return username.lower() in self._stargazers
@@ -67,6 +74,9 @@ class FakeClient:
         return self._open_prs
 
     def get_pr(self, pr_number):
+        seq = self._pr_refresh_sequence.get(pr_number)
+        if seq:
+            return seq.pop(0)
         for pr in self._open_prs:
             if pr["number"] == pr_number:
                 return pr
@@ -341,6 +351,92 @@ class PrAutomationTests(unittest.TestCase):
         self.assertEqual(merged, 0)
         self.assertIn("`CI` checks failed", client.posted_comments[0][1])
         self.assertIn("https://github.com/run/999", client.posted_comments[0][1])
+
+    def test_pr_raised_before_starring_merges_when_author_stars_via_extra_stargazer(self):
+        pr = self._make_pr(number=768, author="late_star")
+        issues = {746: {"number": 746, "state": "open", "title": "LO-135 [Easy]: Title", "assignees": [{"login": "late_star"}], "labels": [], "user": {"login": "kuldeeep18"}}}
+        checks = {"abc123456789": self._passing_checks()}
+
+        first_client = FakeClient(stargazers=[], issues=issues, open_prs=[pr], check_runs=checks)
+        self.assertEqual(ca.process_open_prs(first_client), 0)
+        self.assertEqual(len(first_client.posted_comments), 1)
+        self.assertIn("haven't starred the repository yet", first_client.posted_comments[0][1])
+
+        # Author sees reminder and stars; watch passes sender via extra_stargazers immediately.
+        comments = {768: [{"body": first_client.posted_comments[0][1]}]}
+        second_client = FakeClient(
+            stargazers=[],
+            extra_stargazers={"late_star"},
+            issues=issues,
+            comments=comments,
+            open_prs=[pr],
+            check_runs=checks,
+        )
+        self.assertEqual(ca.process_open_prs(second_client), 1)
+        self.assertEqual(second_client.merged_prs, [768])
+
+    def test_pre_cutoff_pr_without_linked_issue_merges_once_author_stars(self):
+        pr = self._make_pr(
+            number=731,
+            author="srnsksyp",
+            body="## Summary\n\nImplements account deactivation functionality for the Settings page.",
+            created="2026-11-20T12:03:42Z",
+        )
+        client = FakeClient(
+            stargazers=["srnsksyp"],
+            open_prs=[pr],
+            check_runs={"abc123456789": [{"name": "CodeRabbit", "status": "completed", "conclusion": "success"}]},
+        )
+        self.assertEqual(ca.process_open_prs(client), 1)
+        self.assertEqual(client.added_labels, [(731, ["wocs", "level 1"])])
+        self.assertEqual(client.merged_prs, [731])
+
+    def test_unknown_mergeability_retries_and_merges(self):
+        pr_unknown = self._make_pr(number=769, author="alice", merge_state="UNKNOWN")
+        pr_unknown["mergeable"] = "UNKNOWN"
+        pr_ready = self._make_pr(number=769, author="alice", merge_state="CLEAN")
+        client = FakeClient(
+            stargazers=["alice"],
+            issues={746: {"number": 746, "state": "open", "title": "LO-135 [Easy]: Title", "assignees": [{"login": "alice"}], "labels": [], "user": {"login": "kuldeeep18"}}},
+            open_prs=[pr_unknown],
+            pr_refresh_sequence={769: [pr_ready]},
+            check_runs={"abc123456789": self._passing_checks()},
+        )
+        self.assertEqual(ca.process_open_prs(client), 1)
+        self.assertEqual(client.merged_prs, [769])
+
+    def test_unstable_merge_state_with_passing_required_ci_merges(self):
+        pr = self._make_pr(number=770, author="alice", merge_state="UNSTABLE")
+        client = FakeClient(
+            stargazers=["alice"],
+            issues={746: {"number": 746, "state": "open", "title": "LO-135 [Easy]: Title", "assignees": [{"login": "alice"}], "labels": [], "user": {"login": "kuldeeep18"}}},
+            open_prs=[pr],
+            check_runs={
+                "abc123456789": [
+                    {"name": "backend-tests", "status": "completed", "conclusion": "success"},
+                    {"name": "frontend-checks", "status": "completed", "conclusion": "success"},
+                    {"name": "CodeRabbit", "status": "completed", "conclusion": "failure"},
+                ]
+            },
+        )
+        self.assertEqual(ca.process_open_prs(client), 1)
+        self.assertEqual(client.merged_prs, [770])
+
+    def test_unstable_merge_state_with_pending_required_ci_waits(self):
+        pr = self._make_pr(number=771, author="alice", merge_state="UNSTABLE")
+        client = FakeClient(
+            stargazers=["alice"],
+            issues={746: {"number": 746, "state": "open", "title": "LO-135 [Easy]: Title", "assignees": [{"login": "alice"}], "labels": [], "user": {"login": "kuldeeep18"}}},
+            open_prs=[pr],
+            check_runs={
+                "abc123456789": [
+                    {"name": "backend-tests", "status": "in_progress", "conclusion": None},
+                    {"name": "frontend-checks", "status": "completed", "conclusion": "success"},
+                ]
+            },
+        )
+        self.assertEqual(ca.process_open_prs(client), 0)
+        self.assertEqual(client.merged_prs, [])
 
 
 if __name__ == "__main__":
