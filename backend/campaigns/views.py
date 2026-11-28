@@ -453,6 +453,7 @@ class WebhookView(APIView):
 
                 now = timezone.now()
                 from campaigns.tasks import (
+                    _campaign_tracking_enabled,
                     _execute_condition_click_step,
                     _execute_condition_open_step,
                     _handle_detected_campaign_reply,
@@ -470,12 +471,12 @@ class WebhookView(APIView):
                         )
                     elif event_type == 'reply':
                         _handle_detected_campaign_reply(cl, now=now)
-                    elif event_type == 'open':
+                    elif event_type == 'open' and _campaign_tracking_enabled(cl.campaign, 'track_opens'):
                         cl.last_opened_at = now
                         cl.save(update_fields=['last_opened_at'])
                         if cl.current_step and cl.current_step.channel_type == 'CONDITION_OPEN':
                             _execute_condition_open_step(cl, cl.current_step, now=now)
-                    elif event_type == 'click':
+                    elif event_type == 'click' and _campaign_tracking_enabled(cl.campaign, 'track_clicks'):
                         cl.last_clicked_at = now
                         cl.save(update_fields=['last_clicked_at'])
                         if cl.current_step and cl.current_step.channel_type == 'CONDITION_CLICK':
@@ -767,13 +768,17 @@ class ClickTrackingView(APIView):
         campaign_lead_id, _step_id, destination_verified = token
 
         try:
-            lead = CampaignLead.objects.select_related('current_step').get(id=campaign_lead_id)
-            lead.last_clicked_at = timezone.now()
-            lead.save(update_fields=['last_clicked_at'])
+            lead = CampaignLead.objects.select_related('campaign', 'current_step').get(id=campaign_lead_id)
+            from .tasks import _campaign_tracking_enabled
 
-            if lead.current_step and lead.current_step.channel_type == 'CONDITION_CLICK':
-                from .tasks import _execute_condition_click_step
-                _execute_condition_click_step(lead, lead.current_step, now=timezone.now())
+            if _campaign_tracking_enabled(lead.campaign, 'track_clicks'):
+                now = timezone.now()
+                lead.last_clicked_at = now
+                lead.save(update_fields=['last_clicked_at'])
+
+                if lead.current_step and lead.current_step.channel_type == 'CONDITION_CLICK':
+                    from .tasks import _execute_condition_click_step
+                    _execute_condition_click_step(lead, lead.current_step, now=now)
         except (CampaignLead.DoesNotExist, ValidationError):
             pass  # Still send the reader on even if the lead was deleted.
 

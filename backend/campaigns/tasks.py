@@ -550,6 +550,12 @@ def _mark_matching_account_leads_bounced(account, failed_recipients, now=None):
     return bounced
 
 
+def _campaign_tracking_enabled(campaign, setting_name):
+    """Return whether a campaign tracking setting is enabled (default: enabled)."""
+    settings = campaign.settings if isinstance(campaign.settings, dict) else {}
+    return bool(settings.get(setting_name, True))
+
+
 def rewrite_email_links(html_body, campaign_lead_id, step_id):
     """
     Parses the email body, finds all anchor tags, and replaces the href
@@ -622,8 +628,10 @@ def send_email_step(campaign_lead_id, step_id):
             return
 
         subject, body = personalize_email(step.template_subject, step.template_body, clead.lead)
-        # Builder bodies are plain text; keep their line breaks and make URLs clickable (and tracked).
-        body = rewrite_email_links(plain_text_to_html(body), campaign_lead_id, step_id)
+        # Always convert builder text to HTML; tracking is an independent campaign setting.
+        body = plain_text_to_html(body)
+        if _campaign_tracking_enabled(clead.campaign, 'track_clicks'):
+            body = rewrite_email_links(body, campaign_lead_id, step_id)
 
         account = clead.campaign.connected_account
         if account:

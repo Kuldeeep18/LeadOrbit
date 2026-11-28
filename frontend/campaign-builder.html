@@ -1933,6 +1933,33 @@ return data;
             return res.json();
         }
 
+        function conditionTrackingWarningText(stepType) {
+            if (
+                stepType === 'CONDITION_OPEN' &&
+                !document.getElementById('setting-track-opens').checked
+            ) {
+                return 'Open tracking is disabled in Campaign Settings. This condition will not detect opens.';
+            }
+
+            if (
+                stepType === 'CONDITION_CLICK' &&
+                !document.getElementById('setting-track-clicks').checked
+            ) {
+                return 'Click tracking is disabled in Campaign Settings. This condition will not detect clicks.';
+            }
+
+            return '';
+        }
+
+        function conditionTrackingWarningHtml(stepType) {
+            const warning = conditionTrackingWarningText(stepType);
+            if (!warning) return '';
+
+            return `<div class="alert alert-warning small py-2 px-2 mt-2 mb-0" role="alert">
+                <i class="bi bi-exclamation-triangle-fill me-1"></i>${warning}
+            </div>`;
+        }
+
         // ─── RENDER CANVAS ──────────────────
         function renderCanvas() {
             const canvas = document.getElementById('canvas');
@@ -2041,6 +2068,7 @@ return data;
                             <div class="node-icon ${info.cls}"><i class="bi ${info.icon}"></i></div>
                             <div class="flex-grow-1">
                                 <div class="node-label">${condLabel} within ${timeLabel}</div>
+                                ${conditionTrackingWarningHtml(step.type)}
                             </div>
                             <button class="btn btn-sm text-secondary p-0 ms-1" data-delete="${i}" title="Delete step"><i class="bi bi-x-lg"></i></button>
                         </div>
@@ -2452,6 +2480,7 @@ return data;
         function renderConditionEditor(panel, step) {
             const condName = step.type === 'CONDITION_OPEN' ? 'Opened email' :
                 step.type === 'CONDITION_REPLY' ? 'Replied to email' : 'Clicked link';
+            const trackingWarning = conditionTrackingWarningHtml(step.type);
             panel.innerHTML = `
                 <div class="d-flex align-items-center gap-2 mb-3">
                     <div class="node-icon condition"><i class="bi bi-signpost-split-fill"></i></div>
@@ -2460,6 +2489,7 @@ return data;
                         <div class="ep-subtitle">Branches based on lead behavior</div>
                     </div>
                 </div>
+                ${trackingWarning}
                 <div class="mb-3">
                     <div class="ep-label">Check within</div>
                     <select class="ep-input" id="ep-cond-time">
@@ -2778,6 +2808,14 @@ updateCampaignIdDisplay();
                 const modal = new bootstrap.Modal(document.getElementById('campaignSettingsModal'));
                 modal.show();
             });
+
+            ['setting-track-opens', 'setting-track-clicks'].forEach(settingId => {
+                document.getElementById(settingId).addEventListener('change', () => {
+                    renderCanvas();
+                    if (selectedNodeIndex !== null) renderEditor();
+                });
+            });
+
             // Load connected accounts
             try {
                 const res = await fetchWithAuth('/connected-accounts/');
