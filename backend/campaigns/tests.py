@@ -22,6 +22,7 @@ from campaigns.gmail_service import check_for_replies, send_gmail
 from campaigns.mailbox_service import find_imap_bounce_candidates, send_smtp_email
 from campaigns.tasks import (
     _execute_condition_event_step,
+    _execute_condition_reply_step,
     check_imap_bounces,
     _get_campaign_steps,
     poll_gmail_for_replies,
@@ -879,6 +880,7 @@ class CampaignWorkflowTests(APITestCase):
             name='Condition reply yes branch',
             status='ACTIVE',
             settings={
+                'stop_on_reply': False,
                 'steps': [
                     {'type': 'CONDITION_REPLY', 'condition_time': '1 day'},
                     {'type': 'EMAIL', 'subject': 'No path', 'body': 'no', 'condition_branch': 'no', 'condition_parent_index': 0},
@@ -944,6 +946,7 @@ class CampaignWorkflowTests(APITestCase):
         self.assertEqual(campaign_lead.current_step_id, yes_step.id)
         self.assertNotEqual(campaign_lead.current_step_id, no_step.id)
         self.assertGreaterEqual(campaign_lead.next_execution_time, timezone.now())
+        self.assertIsNotNone(campaign_lead.last_replied_at)
 
     def test_condition_reply_routes_to_no_branch_and_skips_yes_branch(self):
         campaign = Campaign.objects.create(
@@ -1176,6 +1179,270 @@ class CampaignWorkflowTests(APITestCase):
         self.assertEqual(campaign_lead.current_step_id, condition_step.id)
         self.assertEqual(campaign_lead.status, 'ACTIVE')
         self.assertEqual(campaign_lead.next_execution_time, next_check)
+
+    def _create_reply_setting_case(self, name, email, stop_on_reply):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name=name,
+            status='ACTIVE',
+            settings={'stop_on_reply': stop_on_reply},
+        )
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address=f'{name.lower().replace(" ", "-")}@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+        campaign.connected_account = account
+        campaign.save(update_fields=['connected_account'])
+        step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='WAIT',
+            delay_minutes=30,
+        )
+        lead = Lead.objects.create(organization=self.organization, email=email)
+        scheduled_at = timezone.now() + timedelta(minutes=20)
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=scheduled_at,
+            last_sent_message_id=f'{name.lower().replace(" ", "-")}-message',
+        )
+        return campaign_lead, step, scheduled_at
+
+    @override_settings(ENABLE_AUTO_REPLY_DETECTION=True)
+    def test_poll_replies_respects_stop_on_reply_true(self):
+        campaign_lead, _, _ = self._create_reply_setting_case(
+            'Poll stops on reply',
+            'poll-stop-true@acme.test',
+            True,
+        )
+        message_id = campaign_lead.last_sent_message_id
+        with patch('campaigns.tasks.check_for_replies', return_value={message_id: 'replied'}):
+            poll_gmail_for_replies()
+
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'REPLIED')
+        self.assertIsNone(campaign_lead.current_step_id)
+        self.assertIsNone(campaign_lead.next_execution_time)
+        self.assertIsNotNone(campaign_lead.last_replied_at)
+
+    @override_settings(ENABLE_AUTO_REPLY_DETECTION=True)
+    def test_poll_replies_preserves_schedule_when_stop_on_reply_false(self):
+        campaign_lead, step, scheduled_at = self._create_reply_setting_case(
+            'Poll continues on reply',
+            'poll-stop-false@acme.test',
+            False,
+        )
+        message_id = campaign_lead.last_sent_message_id
+        with patch('campaigns.tasks.check_for_replies', return_value={message_id: 'replied'}):
+            poll_gmail_for_replies()
+
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'ACTIVE')
+        self.assertEqual(campaign_lead.current_step_id, step.id)
+        self.assertEqual(campaign_lead.next_execution_time, scheduled_at)
+        self.assertIsNotNone(campaign_lead.last_replied_at)
+
+    def test_email_webhook_respects_stop_on_reply_true(self):
+        campaign_lead, _, _ = self._create_reply_setting_case(
+            'Webhook stops on reply',
+            'webhook-stop-true@acme.test',
+            True,
+        )
+        response = self._post_webhook({
+            'event': 'reply',
+            'email': 'webhook-stop-true@acme.test',
+            'message_id': campaign_lead.last_sent_message_id,
+        })
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'REPLIED')
+        self.assertIsNone(campaign_lead.current_step_id)
+        self.assertIsNone(campaign_lead.next_execution_time)
+        self.assertIsNotNone(campaign_lead.last_replied_at)
+
+    def test_email_webhook_preserves_schedule_when_stop_on_reply_false(self):
+        campaign_lead, step, scheduled_at = self._create_reply_setting_case(
+            'Webhook continues on reply',
+            'webhook-stop-false@acme.test',
+            False,
+        )
+        response = self._post_webhook({
+            'event': 'reply',
+            'email': 'webhook-stop-false@acme.test',
+            'message_id': campaign_lead.last_sent_message_id,
+        })
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'ACTIVE')
+        self.assertEqual(campaign_lead.current_step_id, step.id)
+        self.assertEqual(campaign_lead.next_execution_time, scheduled_at)
+        self.assertIsNotNone(campaign_lead.last_replied_at)
+
+    def test_email_webhook_routes_reply_to_yes_branch_before_stop_setting(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Webhook reply yes branch',
+            status='ACTIVE',
+            settings={
+                'stop_on_reply': True,
+                'steps': [
+                    {'type': 'CONDITION_REPLY', 'condition_time': '1 day'},
+                    {
+                        'type': 'EMAIL',
+                        'subject': 'No path',
+                        'body': 'no',
+                        'condition_branch': 'no',
+                        'condition_parent_index': 0,
+                    },
+                    {
+                        'type': 'EMAIL',
+                        'subject': 'Yes path',
+                        'body': 'yes',
+                        'condition_branch': 'yes',
+                        'condition_parent_index': 0,
+                    },
+                ],
+            },
+        )
+        condition_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='CONDITION_REPLY',
+            delay_minutes=0,
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=2,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='No path',
+            template_body='no',
+        )
+        yes_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=3,
+            channel_type='EMAIL',
+            delay_minutes=15,
+            template_subject='Yes path',
+            template_body='yes',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='webhook-yes-branch@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=condition_step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() + timedelta(minutes=5),
+            last_sent_message_id='webhook-yes-branch-message',
+        )
+
+        response = self._post_webhook({
+            'event': 'reply',
+            'email': 'webhook-yes-branch@acme.test',
+            'message_id': 'webhook-yes-branch-message',
+        })
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'ACTIVE')
+        self.assertEqual(campaign_lead.current_step_id, yes_step.id)
+        self.assertIsNotNone(campaign_lead.last_replied_at)
+
+    def test_condition_reply_continues_when_stop_on_reply_false_without_yes_branch(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Condition reply continues',
+            status='ACTIVE',
+            settings={
+                'stop_on_reply': False,
+                'steps': [
+                    {'type': 'CONDITION_REPLY'},
+                    {
+                        'type': 'EMAIL',
+                        'subject': 'No path',
+                        'body': 'no',
+                        'condition_branch': 'no',
+                        'condition_parent_index': 0,
+                    },
+                    {'type': 'WAIT', 'delay_value': 15, 'delay_unit': 'minutes'},
+                ],
+            },
+        )
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='condition-continue-sender@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+        campaign.connected_account = account
+        campaign.save(update_fields=['connected_account'])
+        condition_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='CONDITION_REPLY',
+            delay_minutes=0,
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=2,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='No path',
+            template_body='no',
+        )
+        next_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=3,
+            channel_type='WAIT',
+            delay_minutes=15,
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='condition-continue@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=condition_step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+            last_sent_message_id='condition-continue-message',
+        )
+
+        with patch(
+            'campaigns.tasks.check_for_replies',
+            return_value={'condition-continue-message': 'replied'},
+        ):
+            _execute_condition_reply_step(campaign_lead, condition_step, now=timezone.now())
+
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'ACTIVE')
+        self.assertEqual(campaign_lead.current_step_id, next_step.id)
+        self.assertGreater(campaign_lead.next_execution_time, timezone.now())
+        self.assertIsNotNone(campaign_lead.last_replied_at)
+
 
     @override_settings(ENABLE_AUTO_REPLY_DETECTION=True)
     def test_poll_replies_defers_terminal_status_when_reply_yes_branch_exists(self):

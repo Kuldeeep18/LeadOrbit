@@ -453,10 +453,9 @@ class WebhookView(APIView):
 
                 now = timezone.now()
                 from campaigns.tasks import (
-                    _campaign_has_condition_reply_yes_branch,
                     _execute_condition_click_step,
                     _execute_condition_open_step,
-                    _execute_condition_reply_step,
+                    _handle_detected_campaign_reply,
                     _mark_campaign_lead_bounced,
                 )
 
@@ -470,17 +469,7 @@ class WebhookView(APIView):
                             bounce_reason=bounce_details['bounce_reason'],
                         )
                     elif event_type == 'reply':
-                        cl.last_replied_at = now
-                        # Only hard-stop if there is no reply-yes branch configured.
-                        if not _campaign_has_condition_reply_yes_branch(cl.campaign):
-                            cl.status = 'REPLIED'
-                            cl.current_step = None
-                            cl.next_execution_time = None
-                            cl.save(update_fields=['status', 'current_step', 'next_execution_time', 'last_replied_at'])
-                        else:
-                            cl.save(update_fields=['last_replied_at'])
-                            if cl.current_step and cl.current_step.channel_type == 'CONDITION_REPLY':
-                                _execute_condition_reply_step(cl, cl.current_step, now=now)
+                        _handle_detected_campaign_reply(cl, now=now)
                     elif event_type == 'open':
                         cl.last_opened_at = now
                         cl.save(update_fields=['last_opened_at'])
