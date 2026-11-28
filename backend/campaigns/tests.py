@@ -58,6 +58,204 @@ class CampaignWorkflowTests(APITestCase):
                 HTTP_X_WEBHOOK_SECRET='hook-secret',
             )
 
+    def _create_tracking_campaign_lead(
+        self,
+        name,
+        email,
+        settings,
+        channel_type='EMAIL',
+        template_body='Visit https://example.test/resource',
+    ):
+        sender = name.lower().replace(' ', '-') + '@acme.test'
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address=sender,
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name=name,
+            status='ACTIVE',
+            settings=settings,
+            connected_account=account,
+        )
+        step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type=channel_type,
+            delay_minutes=0,
+            template_subject='Tracking test',
+            template_body=template_body,
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email=email,
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+        return campaign, campaign_lead, step
+
+    def test_send_email_step_only_rewrites_links_when_click_tracking_enabled(self):
+        cases = (
+            ('Click tracking disabled', {'track_clicks': False}, False),
+            ('Click tracking enabled', {'track_clicks': True}, True),
+            ('Click tracking default', {}, True),
+        )
+
+        for name, settings, should_rewrite in cases:
+            with self.subTest(name=name):
+                _, campaign_lead, step = self._create_tracking_campaign_lead(
+                    name,
+                    f'{name.lower().replace(" ", "-")}@recipient.test',
+                    settings,
+                    template_body='Visit https://example.test/resource',
+                )
+                with patch(
+                    'campaigns.tasks.personalize_email',
+                    return_value=('Tracking test', 'Visit https://example.test/resource'),
+                ), patch(
+                    'campaigns.tasks.rewrite_email_links',
+                    wraps=rewrite_email_links,
+                ) as rewrite_links, patch(
+                    'campaigns.tasks.send_gmail',
+                    return_value=f'{name}-message',
+                ) as send_email:
+                    send_email_step(campaign_lead.id, step.id)
+
+                sent_body = send_email.call_args.args[3]
+                if should_rewrite:
+                    rewrite_links.assert_called_once()
+                    self.assertIn('/api/v1/clicks/track/?t=', sent_body)
+                else:
+                    rewrite_links.assert_not_called()
+                    self.assertIn('href="https://example.test/resource"', sent_body)
+                    self.assertNotIn('/api/v1/clicks/track/', sent_body)
+
+    def test_email_webhook_ignores_open_and_click_when_tracking_disabled(self):
+        _, open_lead, _ = self._create_tracking_campaign_lead(
+            'Open tracking disabled',
+            'open-disabled@recipient.test',
+            {'track_opens': False},
+            channel_type='CONDITION_OPEN',
+        )
+        _, click_lead, _ = self._create_tracking_campaign_lead(
+            'Click tracking disabled',
+            'click-disabled@recipient.test',
+            {'track_clicks': False},
+            channel_type='CONDITION_CLICK',
+        )
+
+        with patch('campaigns.tasks._execute_condition_open_step') as open_condition, patch(
+            'campaigns.tasks._execute_condition_click_step'
+        ) as click_condition:
+            open_response = self._post_webhook({
+                'event': 'open',
+                'email': 'open-disabled@recipient.test',
+            })
+            click_response = self._post_webhook({
+                'event': 'click',
+                'email': 'click-disabled@recipient.test',
+            })
+
+        self.assertEqual(open_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(click_response.status_code, status.HTTP_200_OK)
+        open_lead.refresh_from_db()
+        click_lead.refresh_from_db()
+        self.assertIsNone(open_lead.last_opened_at)
+        self.assertIsNone(click_lead.last_clicked_at)
+        open_condition.assert_not_called()
+        click_condition.assert_not_called()
+
+    def test_email_webhook_records_open_and_click_when_tracking_enabled(self):
+        _, open_lead, _ = self._create_tracking_campaign_lead(
+            'Open tracking enabled',
+            'open-enabled@recipient.test',
+            {'track_opens': True},
+            channel_type='CONDITION_OPEN',
+        )
+        _, click_lead, _ = self._create_tracking_campaign_lead(
+            'Click tracking enabled webhook',
+            'click-enabled@recipient.test',
+            {'track_clicks': True},
+            channel_type='CONDITION_CLICK',
+        )
+
+        with patch('campaigns.tasks._execute_condition_open_step') as open_condition, patch(
+            'campaigns.tasks._execute_condition_click_step'
+        ) as click_condition:
+            open_response = self._post_webhook({
+                'event': 'open',
+                'email': 'open-enabled@recipient.test',
+            })
+            click_response = self._post_webhook({
+                'event': 'click',
+                'email': 'click-enabled@recipient.test',
+            })
+
+        self.assertEqual(open_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(click_response.status_code, status.HTTP_200_OK)
+        open_lead.refresh_from_db()
+        click_lead.refresh_from_db()
+        self.assertIsNotNone(open_lead.last_opened_at)
+        self.assertIsNotNone(click_lead.last_clicked_at)
+        open_condition.assert_called_once()
+        click_condition.assert_called_once()
+
+    def test_click_tracking_redirect_does_not_record_disabled_clicks(self):
+        _, campaign_lead, step = self._create_tracking_campaign_lead(
+            'Redirect tracking disabled',
+            'redirect-disabled@recipient.test',
+            {'track_clicks': False},
+            channel_type='CONDITION_CLICK',
+        )
+        destination = 'https://example.test/landing'
+        token = generate_click_token(campaign_lead.id, step.id, destination)
+
+        with patch('campaigns.tasks._execute_condition_click_step') as click_condition:
+            response = self.client.get(
+                '/api/v1/clicks/track/',
+                {'t': token, 'dest': destination},
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_302_FOUND)
+        self.assertEqual(response['Location'], destination)
+        campaign_lead.refresh_from_db()
+        self.assertIsNone(campaign_lead.last_clicked_at)
+        click_condition.assert_not_called()
+
+    def test_click_tracking_redirect_records_click_by_default(self):
+        _, campaign_lead, step = self._create_tracking_campaign_lead(
+            'Redirect tracking default',
+            'redirect-default@recipient.test',
+            {},
+            channel_type='CONDITION_CLICK',
+        )
+        destination = 'https://example.test/default'
+        token = generate_click_token(campaign_lead.id, step.id, destination)
+
+        with patch('campaigns.tasks._execute_condition_click_step') as click_condition:
+            response = self.client.get(
+                '/api/v1/clicks/track/',
+                {'t': token, 'dest': destination},
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_302_FOUND)
+        self.assertEqual(response['Location'], destination)
+        campaign_lead.refresh_from_db()
+        self.assertIsNotNone(campaign_lead.last_clicked_at)
+        click_condition.assert_called_once()
+
+
     def test_create_campaign_syncs_sequence_steps_from_builder_payload(self):
         account = ConnectedEmailAccount.objects.create(
             organization=self.organization,
