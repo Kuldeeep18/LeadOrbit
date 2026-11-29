@@ -255,6 +255,38 @@ class CampaignWorkflowTests(APITestCase):
         self.assertIsNotNone(campaign_lead.last_clicked_at)
         click_condition.assert_called_once()
 
+    def _make_campaign(self, status='ACTIVE', last_sent_days_ago=None, created_days_ago=0):
+        campaign = Campaign.objects.create(
+            organization=self.organization, name='Stale check', status=status,
+        )
+        updates = {'created_at': timezone.now() - timedelta(days=created_days_ago)}
+        if last_sent_days_ago is not None:
+            updates['last_sent_at'] = timezone.now() - timedelta(days=last_sent_days_ago)
+        Campaign.objects.filter(id=campaign.id).update(**updates)
+        return campaign
+
+    def _is_stale(self, campaign):
+        response = self.client.get(f'/api/v1/campaigns/{campaign.id}/')
+        self.assertEqual(response.status_code, 200)
+        return response.data['is_stale']
+
+    def test_active_campaign_with_no_send_for_over_14_days_is_stale(self):
+        campaign = self._make_campaign(last_sent_days_ago=15, created_days_ago=30)
+        self.assertTrue(self._is_stale(campaign))
+
+    def test_active_campaign_that_sent_recently_is_not_stale(self):
+        campaign = self._make_campaign(last_sent_days_ago=2, created_days_ago=30)
+        self.assertFalse(self._is_stale(campaign))
+
+    def test_new_active_campaign_that_has_not_sent_yet_is_not_stale(self):
+        self.assertFalse(self._is_stale(self._make_campaign()))
+
+    def test_old_active_campaign_that_never_sent_is_stale(self):
+        self.assertTrue(self._is_stale(self._make_campaign(created_days_ago=20)))
+
+    def test_paused_campaign_is_never_stale(self):
+        campaign = self._make_campaign(status='PAUSED', last_sent_days_ago=40, created_days_ago=60)
+        self.assertFalse(self._is_stale(campaign))
 
     def test_create_campaign_syncs_sequence_steps_from_builder_payload(self):
         account = ConnectedEmailAccount.objects.create(
@@ -2455,6 +2487,85 @@ class CampaignWorkflowTests(APITestCase):
         campaign_lead.refresh_from_db()
         self.assertEqual(campaign_lead.last_sent_message_id, 'smtp-msg-1')
         self.assertEqual(campaign_lead.status, 'FINISHED')
+        mocked_send.assert_called_once()
+
+    def test_send_email_step_sets_campaign_last_sent_at(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Send timestamp flow',
+            status='ACTIVE',
+        )
+        email_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hello',
+            template_body='Hi there',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='timestamp-recipient@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=email_step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+
+        send_email_step(campaign_lead.id, email_step.id)
+
+        campaign.refresh_from_db()
+        self.assertIsNotNone(campaign.last_sent_at)
+
+    def test_send_email_step_sets_last_sent_at_for_google_send(self):
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='gmail-sender@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Gmail timestamp flow',
+            status='ACTIVE',
+            connected_account=account,
+        )
+        email_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hello',
+            template_body='Hi there',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='gmail-recipient@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=email_step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+
+        with patch('campaigns.tasks.send_gmail', return_value='google-msg-1') as mocked_send:
+            send_email_step(campaign_lead.id, email_step.id)
+
+        campaign_lead.refresh_from_db()
+        campaign.refresh_from_db()
+        self.assertEqual(campaign_lead.last_sent_message_id, 'google-msg-1')
+        self.assertIsNotNone(campaign.last_sent_at)
         mocked_send.assert_called_once()
 
     def test_send_email_step_skips_blocked_domain_leads(self):
