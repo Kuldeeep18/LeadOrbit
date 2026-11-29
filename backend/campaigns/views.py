@@ -1,10 +1,13 @@
 import hmac
 import logging
 import urllib.parse
+from datetime import timedelta
 from html import escape
 
 from django.core.exceptions import ValidationError
+from django.db.models import BooleanField, ExpressionWrapper, Q
 from django.http import HttpResponseRedirect, HttpResponseBadRequest
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 
 from rest_framework import status, viewsets
@@ -19,6 +22,7 @@ from .models import Campaign, CampaignLead, SequenceStep, EmailTemplate
 from .serializers import CampaignSerializer, SequenceStepSerializer, EmailTemplateSerializer
 
 logger = logging.getLogger(__name__)
+STALE_AFTER_DAYS = 14
 
 
 def _secret_matches(expected, provided):
@@ -49,10 +53,21 @@ class CampaignViewSet(viewsets.ModelViewSet):
         return permissions
 
     def get_queryset(self):
+        cutoff = timezone.now() - timedelta(days=STALE_AFTER_DAYS)
         return (
             Campaign.objects.filter(organization=self.request.user.organization)
             .select_related('connected_account')
             .prefetch_related('steps', 'enrolled_leads')
+            .annotate(
+                is_stale=ExpressionWrapper(
+                    Q(status='ACTIVE')
+                    & (
+                        Q(last_sent_at__lt=cutoff)
+                        | Q(last_sent_at__isnull=True, created_at__lt=cutoff)
+                    ),
+                    output_field=BooleanField(),
+                )
+            )
         )
 
     def perform_create(self, serializer):

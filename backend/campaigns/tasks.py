@@ -24,7 +24,7 @@ from .mailbox_service import (
     send_smtp_email,
 )
 from .notifications import notify_email_bounced
-from .models import CampaignLead, ConnectedEmailAccount, SequenceStep
+from .models import Campaign, CampaignLead, ConnectedEmailAccount, SequenceStep
 from .utils import generate_click_token
 from leads.models import BlockedDomain, normalize_domain
 
@@ -666,6 +666,8 @@ def send_email_step(campaign_lead_id, step_id):
                 return
         else:
             logger.info(f"Mock SENDING EMAIL to {clead.lead.email} | Subject: {subject}")
+
+        Campaign.objects.filter(id=clead.campaign_id).update(last_sent_at=timezone.now())
 
         _advance_to_next_step(clead, step)
 

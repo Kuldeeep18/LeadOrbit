@@ -66,6 +66,11 @@ class Campaign(TenantModel):
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='DRAFT')
     settings = models.JSONField(default=dict, blank=True)
     connected_account = models.ForeignKey(ConnectedEmailAccount, on_delete=models.SET_NULL, null=True, blank=True, related_name='campaigns')
+    last_sent_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="When an email step was last dispatched for this campaign",
+    )
     
     # Cached counters for performance optimization
     leads_count = models.IntegerField(default=0, help_text="Total enrolled leads")

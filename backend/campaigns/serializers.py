@@ -29,6 +29,7 @@ class CampaignSerializer(serializers.ModelSerializer):
     enrolled_lead_ids = serializers.SerializerMethodField()
     connected_account = serializers.SerializerMethodField()
     connected_account_id = serializers.UUIDField(write_only=True, required=False, allow_null=True)
+    is_stale = serializers.SerializerMethodField()
 
     class Meta:
         model = Campaign
@@ -48,6 +49,7 @@ class CampaignSerializer(serializers.ModelSerializer):
             'created_at',
             'connected_account',
             'connected_account_id',
+            'is_stale',
         ]
 
     def get_steps(self, obj):
@@ -64,6 +66,11 @@ class CampaignSerializer(serializers.ModelSerializer):
             'email': obj.connected_account.email_address,
             'provider': obj.connected_account.provider,
         }
+
+    def get_is_stale(self, obj):
+        # Annotated in CampaignViewSet.get_queryset; objects not loaded through
+        # it (for example right after create) are treated as not stale.
+        return bool(getattr(obj, 'is_stale', False))
 
     def validate_connected_account_id(self, value):
         if value is None:
