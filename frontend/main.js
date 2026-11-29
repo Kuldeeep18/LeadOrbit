@@ -490,7 +490,7 @@ function backToTopButton () {
     button.className = 'back-to-top-button';
     button.setAttribute('aria-label', 'Back to top');
     button.title = 'Back to top';
-    button.innerHTML = '<i class="but but-arrow-up" aria-hidden="true"></i>';
+    button.innerHTML = '<i class="bi bi-arrow-up" aria-hidden="true"></i>';
     document.body.appendChild(button);
 
     const updateVisibility = () => {
