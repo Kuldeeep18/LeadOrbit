@@ -200,7 +200,10 @@
                             <i class="bi bi-funnel me-1" aria-hidden="true"></i>Filters
                             <span class="filter-dot" id="filter-active-dot" aria-hidden="true"></span>
                         </button>
-                        <button class="btn btn-sm btn-primary" data-bs-toggle="modal" data-bs-target="#uploadModal">
+                        <button class="btn btn-sm btn-primary" type="button" id="add-lead-btn">
+                            <i class="bi bi-person-plus me-1" aria-hidden="true"></i> Add Lead
+                        </button>
+                        <button class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#uploadModal">
                             <i class="bi bi-upload me-1" aria-hidden="true"></i> Import CSV
                         </button>
                         <button id="logout-btn" class="btn btn-sm btn-logout" aria-label="Log out">Logout</button>
@@ -220,6 +223,11 @@
             </nav>
 
             <section class="content-wrap">
+                <div id="lead-mutation-refresh-error" class="alert alert-warning d-none align-items-center justify-content-between gap-2" role="alert" aria-live="polite">
+                    <span id="lead-mutation-refresh-error-message"></span>
+                    <button type="button" id="retry-lead-mutation-refresh-btn" class="btn btn-sm btn-outline-warning flex-shrink-0">Retry refresh</button>
+                </div>
+
                 <!-- KPI Cards -->
                 <div class="kpi-grid mb-4">
                     <div class="kpi-card">
@@ -357,11 +365,12 @@
                                     <th>Tags</th>
                                     <th>Score</th>
                                     <th>Status</th>
+                                    <th class="text-end">Actions</th>
                                 </tr>
                             </thead>
                             <tbody id="leads-table-body">
                                 <tr>
-                                    <td colspan="7" class="text-center py-4 text-muted">
+                                    <td colspan="8" class="text-center py-4 text-muted">
                                         <div class="spinner-border spinner-border-sm text-primary me-2" role="status" aria-label="Loading leads"></div>
                                         Loading leads...
                                     </td>
@@ -437,6 +446,104 @@
         </div>
     </div>
 
+    <!-- Add / Edit Single Lead Modal -->
+    <div class="modal fade" id="leadModal" tabindex="-1" aria-labelledby="leadModalTitle" aria-hidden="true">
+        <div class="modal-dialog modal-lg modal-dialog-scrollable">
+            <div class="modal-content rounded-3 shadow">
+                <form id="lead-form">
+                    <div class="modal-header border-0">
+                        <div>
+                            <h5 class="modal-title fw-bold" id="leadModalTitle">Add Lead</h5>
+                            <p class="text-muted small mb-0">Enter contact details and optionally assign tags.</p>
+                        </div>
+                        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                    </div>
+                    <div class="modal-body">
+                        <div id="lead-form-error" class="alert alert-danger d-none" role="alert" aria-live="assertive"></div>
+                        <div class="row g-3">
+                            <div class="col-12">
+                                <label for="lead-email" class="form-label">Email <span class="text-danger">*</span></label>
+                                <input type="email" class="form-control" id="lead-email" name="email"
+                                    autocomplete="email" required maxlength="254" aria-invalid="false" aria-describedby="lead-email-error">
+                                <div class="invalid-feedback" id="lead-email-error"></div>
+                            </div>
+                            <div class="col-md-6">
+                                <label for="lead-first-name" class="form-label">First name</label>
+                                <input type="text" class="form-control" id="lead-first-name" name="first_name"
+                                    autocomplete="given-name" maxlength="100" aria-invalid="false" aria-describedby="lead-first-name-error">
+                                <div class="invalid-feedback" id="lead-first-name-error"></div>
+                            </div>
+                            <div class="col-md-6">
+                                <label for="lead-last-name" class="form-label">Last name</label>
+                                <input type="text" class="form-control" id="lead-last-name" name="last_name"
+                                    autocomplete="family-name" maxlength="100" aria-invalid="false" aria-describedby="lead-last-name-error">
+                                <div class="invalid-feedback" id="lead-last-name-error"></div>
+                            </div>
+                            <div class="col-md-6">
+                                <label for="lead-company" class="form-label">Company</label>
+                                <input type="text" class="form-control" id="lead-company" name="company"
+                                    autocomplete="organization" maxlength="255" aria-invalid="false" aria-describedby="lead-company-error">
+                                <div class="invalid-feedback" id="lead-company-error"></div>
+                            </div>
+                            <div class="col-md-6">
+                                <label for="lead-phone" class="form-label">Phone</label>
+                                <input type="tel" class="form-control" id="lead-phone" name="phone"
+                                    autocomplete="tel" maxlength="50" placeholder="+1 555 123 4567" aria-invalid="false" aria-describedby="lead-phone-error">
+                                <div class="invalid-feedback" id="lead-phone-error"></div>
+                            </div>
+                            <div class="col-12">
+                                <label for="lead-linkedin-url" class="form-label">LinkedIn URL</label>
+                                <input type="url" class="form-control" id="lead-linkedin-url" name="linkedin_url"
+                                    autocomplete="url" maxlength="255" placeholder="https://www.linkedin.com/in/..." aria-invalid="false" aria-describedby="lead-linkedin-url-error">
+                                <div class="invalid-feedback" id="lead-linkedin-url-error"></div>
+                            </div>
+                            <div class="col-12">
+                                <label for="lead-tags" class="form-label">Tags</label>
+                                <select id="lead-tags" name="tag_ids" class="form-select" multiple size="4"
+                                    aria-describedby="lead-tags-help lead-tags-error" aria-invalid="false"></select>
+                                <div class="form-text" id="lead-tags-help">Select one or more tags. Use Ctrl (Windows) or Command (Mac) to select multiple tags.</div>
+                                <div id="lead-tags-load-error" class="alert alert-warning d-none mt-2 mb-0" role="status" aria-live="polite">
+                                    <span id="lead-tags-load-error-message"></span>
+                                    <button type="button" id="retry-lead-tags-btn" class="btn btn-sm btn-outline-warning ms-2 d-none">Retry</button>
+                                </div>
+                                <div class="invalid-feedback" id="lead-tags-error"></div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="modal-footer border-0">
+                        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
+                        <button type="submit" class="btn btn-primary" id="save-lead-btn">
+                            <i class="bi bi-check-lg me-1" aria-hidden="true"></i> Save Lead
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <!-- Delete Single Lead Confirmation Modal -->
+    <div class="modal fade" id="deleteLeadModal" tabindex="-1" aria-labelledby="deleteLeadModalTitle" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content rounded-3 shadow">
+                <div class="modal-header border-0">
+                    <h5 class="modal-title fw-bold" id="deleteLeadModalTitle">Delete Lead?</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body">
+                    <p class="mb-2">This will permanently delete the selected lead.</p>
+                    <p class="fw-semibold mb-0" id="delete-lead-label"></p>
+                    <div id="delete-lead-error" class="alert alert-danger d-none mt-3 mb-0" role="alert" aria-live="polite"></div>
+                </div>
+                <div class="modal-footer border-0">
+                    <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
+                    <button type="button" class="btn btn-danger" id="confirm-delete-lead-btn">
+                        <i class="bi bi-trash me-1" aria-hidden="true"></i> Delete Lead
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <script type="module" src="./main.js"></script>
     <script type="module">
         import { fetchWithAuth } from './api.js';
@@ -447,6 +554,13 @@
         let allImportJobs = [];      // import job history
         let selectedTagIds = new Set(); // tags selected in the filter panel
         let activeFilters = {};      // last applied filter state
+        let editingLeadId = null;
+        let deletingLeadId = null;
+        let deleteModalSession = 0;
+        let tagsLoaded = false;
+        let tagsLoadFailureMessage = 'Unable to load tag options.';
+        let leadTagSelectionSafe = false;
+        let leadModalSelectedTagIds = [];
 
         // ─── Utilities ──────────────────────────────────────────────────────
 
@@ -546,7 +660,7 @@
                 if (hasSearchOrFilters) {
                     tbody.innerHTML = `
                         <tr>
-                            <td colspan="7" class="text-center py-5">
+                            <td colspan="8" class="text-center py-5">
                                 <div class="empty-state">
                                     <i class="bi bi-search display-4 text-secondary" aria-hidden="true"></i>
                                     <h5 class="mt-3 mb-2">No matching leads found</h5>
@@ -562,13 +676,13 @@
                 } else {
                     tbody.innerHTML = `
                         <tr>
-                            <td colspan="7" class="text-center py-5">
+                            <td colspan="8" class="text-center py-5">
                                 <div class="empty-state">
                                     <i class="bi bi-people display-4 text-secondary" aria-hidden="true"></i>
                                     <h5 class="mt-3 mb-2">No leads found</h5>
-                                    <p class="text-muted mb-3">Try clearing your filters or import your first CSV.</p>
-                                    <button class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#uploadModal">
-                                        <i class="bi bi-upload me-1" aria-hidden="true"></i> Import CSV
+                                    <p class="text-muted mb-3">Add a lead manually or import your contacts from a CSV file.</p>
+                                    <button class="btn btn-primary btn-sm" type="button" data-open-add-lead>
+                                        <i class="bi bi-person-plus me-1" aria-hidden="true"></i> Add Lead
                                     </button>
                                 </div>
                             </td>
@@ -585,7 +699,8 @@
                         <button
                             class="btn btn-sm btn-outline-secondary copy-email-btn"
                             data-email="${escapeHtml(lead.email)}"
-                            aria-label="Copy email address">
+                            aria-label="Copy email address"
+                            type="button">
                             <i class="bi bi-clipboard" aria-hidden="true"></i>
                         </button>
                     </td>
@@ -596,6 +711,16 @@
                     <td>${lead.global_unsubscribe
                         ? '<span class="chip" style="background:#fee2e2;color:#b91c1c;">Unsubscribed</span>'
                         : '<span class="chip" style="background:#dcfce7;color:#166534;">Active</span>'}</td>
+                    <td class="text-end text-nowrap">
+                        <button class="btn btn-sm btn-outline-primary me-1" type="button"
+                            data-edit-lead="${escapeHtml(lead.id)}" aria-label="Edit ${escapeHtml(lead.email)}" title="Edit lead">
+                            <i class="bi bi-pencil" aria-hidden="true"></i>
+                        </button>
+                        <button class="btn btn-sm btn-outline-danger" type="button"
+                            data-delete-lead="${escapeHtml(lead.id)}" aria-label="Delete ${escapeHtml(lead.email)}" title="Delete lead">
+                            <i class="bi bi-trash" aria-hidden="true"></i>
+                        </button>
+                    </td>
                 </tr>
             `).join('');
 
@@ -650,21 +775,338 @@
             document.getElementById('avg-score').textContent = avgScore;
         }
 
+        const leadFormFields = [
+            { name: 'email', id: 'lead-email', label: 'Email' },
+            { name: 'first_name', id: 'lead-first-name', label: 'First name' },
+            { name: 'last_name', id: 'lead-last-name', label: 'Last name' },
+            { name: 'company', id: 'lead-company', label: 'Company' },
+            { name: 'phone', id: 'lead-phone', label: 'Phone' },
+            { name: 'linkedin_url', id: 'lead-linkedin-url', label: 'LinkedIn URL' },
+            { name: 'tag_ids', id: 'lead-tags', label: 'Tags' },
+        ];
+
+        function clearLeadFormErrors() {
+            const summary = document.getElementById('lead-form-error');
+            summary.classList.add('d-none');
+            summary.textContent = '';
+            leadFormFields.forEach(field => {
+                const input = document.getElementById(field.id);
+                const error = document.getElementById(`${field.id}-error`);
+                input.classList.remove('is-invalid');
+                input.setAttribute('aria-invalid', 'false');
+                error.textContent = '';
+                error.classList.remove('d-block');
+            });
+        }
+
+        function formatValidationMessages(value) {
+            if (Array.isArray(value)) {
+                return value.map(formatValidationMessages).filter(Boolean).join(' ');
+            }
+            if (value && typeof value === 'object') {
+                return Object.values(value).map(formatValidationMessages).filter(Boolean).join(' ');
+            }
+            return String(value ?? '').trim();
+        }
+
+        function showLeadFormErrors(payload) {
+            clearLeadFormErrors();
+            const summaryMessages = [];
+            const fieldsByName = new Map(leadFormFields.map(field => [field.name, field]));
+
+            Object.entries(payload || {}).forEach(([name, value]) => {
+                const message = formatValidationMessages(value);
+                if (!message) return;
+
+                const field = fieldsByName.get(name);
+                if (field) {
+                    const input = document.getElementById(field.id);
+                    const error = document.getElementById(`${field.id}-error`);
+                    input.classList.add('is-invalid');
+                    input.setAttribute('aria-invalid', 'true');
+                    error.textContent = message;
+                    error.classList.add('d-block');
+                    summaryMessages.push(`${field.label}: ${message}`);
+                } else {
+                    summaryMessages.push(message);
+                }
+            });
+
+            const summary = document.getElementById('lead-form-error');
+            summary.textContent = summaryMessages.length
+                ? summaryMessages.join(' ')
+                : 'The lead could not be saved. Please review the details and try again.';
+            summary.classList.remove('d-none');
+        }
+
+        async function readApiError(response) {
+            const payload = await response.json().catch(() => null);
+            return payload && typeof payload === 'object'
+                ? payload
+                : { detail: 'The request could not be completed. Please try again.' };
+        }
+
+        function renderLeadTagOptions(selectedIds = []) {
+            const selected = new Set((selectedIds || []).map(String));
+            const select = document.getElementById('lead-tags');
+            const loadError = document.getElementById('lead-tags-load-error');
+            const loadErrorMessage = document.getElementById('lead-tags-load-error-message');
+            const retryButton = document.getElementById('retry-lead-tags-btn');
+            const missingSelectedTags = [...selected].filter(
+                id => !allTags.some(tag => String(tag.id) === id)
+            );
+
+            if (!tagsLoaded) {
+                leadTagSelectionSafe = false;
+                select.disabled = true;
+                select.innerHTML = '<option value="" disabled>Tag options unavailable</option>';
+                loadErrorMessage.textContent = `${tagsLoadFailureMessage} Existing tag assignments will be left unchanged.`;
+                loadError.classList.remove('d-none');
+                retryButton.classList.remove('d-none');
+                return;
+            }
+
+            if (missingSelectedTags.length) {
+                leadTagSelectionSafe = false;
+                select.disabled = true;
+                select.innerHTML = '<option value="" disabled selected>Some existing tags are unavailable</option>';
+                loadErrorMessage.textContent = 'Some existing tags are missing from the available options. Tag editing is disabled so those assignments are preserved.';
+                loadError.classList.remove('d-none');
+                retryButton.classList.add('d-none');
+                return;
+            }
+
+            leadTagSelectionSafe = true;
+            loadError.classList.add('d-none');
+            retryButton.classList.add('d-none');
+
+            if (!allTags.length) {
+                select.disabled = true;
+                select.innerHTML = '<option value="" disabled>No tags available</option>';
+                return;
+            }
+
+            select.disabled = false;
+            select.innerHTML = allTags.map(tag => `
+                <option value="${escapeHtml(tag.id)}" ${selected.has(String(tag.id)) ? 'selected' : ''}>
+                    ${escapeHtml(tag.name)}
+                </option>
+            `).join('');
+        }
+
+        function openLeadModal(lead = null) {
+            const form = document.getElementById('lead-form');
+            form.reset();
+            clearLeadFormErrors();
+            editingLeadId = lead ? lead.id : null;
+
+            document.getElementById('leadModalTitle').textContent = lead ? 'Edit Lead' : 'Add Lead';
+            document.getElementById('save-lead-btn').innerHTML = lead
+                ? '<i class="bi bi-check-lg me-1" aria-hidden="true"></i> Save Changes'
+                : '<i class="bi bi-check-lg me-1" aria-hidden="true"></i> Save Lead';
+
+            document.getElementById('lead-email').value = lead?.email || '';
+            document.getElementById('lead-first-name').value = lead?.first_name || '';
+            document.getElementById('lead-last-name').value = lead?.last_name || '';
+            document.getElementById('lead-company').value = lead?.company || '';
+            document.getElementById('lead-phone').value = lead?.phone || '';
+            document.getElementById('lead-linkedin-url').value = lead?.linkedin_url || '';
+            leadModalSelectedTagIds = (lead?.tags || []).map(tag => String(tag.id));
+            renderLeadTagOptions(leadModalSelectedTagIds);
+
+            bootstrap.Modal.getOrCreateInstance(document.getElementById('leadModal')).show();
+            document.getElementById('lead-email').focus();
+        }
+
+        async function refreshLeadsAfterMutation() {
+            const leads = await fetchLeadsWithFilters(activeFilters);
+            allLeads = leads;
+            renderStats(leads);
+            applySearch();
+            document.getElementById('lead-mutation-refresh-error').classList.add('d-none');
+            document.getElementById('lead-mutation-refresh-error').classList.remove('d-flex');
+        }
+
+        function showLeadMutationRefreshError(action, error) {
+            const alert = document.getElementById('lead-mutation-refresh-error');
+            const message = document.getElementById('lead-mutation-refresh-error-message');
+            const detail = error?.message ? ` ${error.message}` : '';
+            message.textContent = `${action} succeeded, but the leads list and KPI statistics could not be refreshed. Retry the refresh; the ${action.toLowerCase()} will not be submitted again.${detail}`;
+            alert.classList.remove('d-none');
+            alert.classList.add('d-flex');
+            console.error(`${action} succeeded, but refreshing the lead list failed:`, error);
+        }
+
+        async function retryLeadMutationRefresh() {
+            const button = document.getElementById('retry-lead-mutation-refresh-btn');
+            button.disabled = true;
+            button.textContent = 'Refreshing...';
+            try {
+                await refreshLeadsAfterMutation();
+            } catch (error) {
+                const message = document.getElementById('lead-mutation-refresh-error-message');
+                message.textContent = `The leads list and KPI statistics are still unavailable. Please retry.${error?.message ? ` ${error.message}` : ''}`;
+                console.error('Retrying the leads refresh failed:', error);
+            } finally {
+                button.disabled = false;
+                button.textContent = 'Retry refresh';
+            }
+        }
+
+        async function submitLeadForm(event) {
+            event.preventDefault();
+            clearLeadFormErrors();
+
+            const payload = {
+                email: document.getElementById('lead-email').value.trim(),
+                first_name: document.getElementById('lead-first-name').value.trim(),
+                last_name: document.getElementById('lead-last-name').value.trim(),
+                company: document.getElementById('lead-company').value.trim(),
+                phone: document.getElementById('lead-phone').value.trim(),
+                linkedin_url: document.getElementById('lead-linkedin-url').value.trim(),
+            };
+
+            if (leadTagSelectionSafe) {
+                payload.tag_ids = Array.from(
+                    document.getElementById('lead-tags').selectedOptions,
+                    option => option.value
+                ).filter(Boolean);
+            }
+
+            const saveButton = document.getElementById('save-lead-btn');
+            const originalButtonHtml = saveButton.innerHTML;
+            saveButton.disabled = true;
+            saveButton.innerHTML = '<span class="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true"></span> Saving...';
+
+            try {
+                const isEditing = Boolean(editingLeadId);
+                const endpoint = isEditing
+                    ? `/leads/${encodeURIComponent(editingLeadId)}/`
+                    : '/leads/';
+                const response = await fetchWithAuth(endpoint, {
+                    method: isEditing ? 'PATCH' : 'POST',
+                    body: JSON.stringify(payload),
+                });
+
+                if (!response.ok) {
+                    showLeadFormErrors(await readApiError(response));
+                    return;
+                }
+
+                bootstrap.Modal.getOrCreateInstance(document.getElementById('leadModal')).hide();
+                try {
+                    await refreshLeadsAfterMutation();
+                } catch (refreshError) {
+                    showLeadMutationRefreshError('Lead saved', refreshError);
+                }
+            } catch (error) {
+                showLeadFormErrors({ detail: error.message || 'Unable to save this lead. Please try again.' });
+            } finally {
+                saveButton.disabled = false;
+                saveButton.innerHTML = originalButtonHtml;
+            }
+        }
+
+        function openDeleteLeadModal(lead) {
+            deleteModalSession += 1;
+            deletingLeadId = lead.id;
+            document.getElementById('delete-lead-label').textContent =
+                [lead.first_name, lead.last_name].filter(Boolean).join(' ') || lead.email;
+            document.getElementById('delete-lead-error').textContent = '';
+            document.getElementById('delete-lead-error').classList.add('d-none');
+            bootstrap.Modal.getOrCreateInstance(document.getElementById('deleteLeadModal')).show();
+        }
+
+        async function confirmDeleteLead() {
+            const leadId = deletingLeadId;
+            if (!leadId) return;
+            const requestSession = deleteModalSession;
+
+            const button = document.getElementById('confirm-delete-lead-btn');
+            const errorBox = document.getElementById('delete-lead-error');
+            button.disabled = true;
+            errorBox.textContent = '';
+            errorBox.classList.add('d-none');
+
+            try {
+                const response = await fetchWithAuth(
+                    `/leads/${encodeURIComponent(leadId)}/`,
+                    { method: 'DELETE' }
+                );
+
+                if (requestSession !== deleteModalSession || deletingLeadId !== leadId) return;
+
+                if (!response.ok) {
+                    const payload = await readApiError(response);
+                    if (requestSession !== deleteModalSession || deletingLeadId !== leadId) return;
+                    errorBox.textContent = formatValidationMessages(payload) || 'Unable to delete this lead.';
+                    errorBox.classList.remove('d-none');
+                    return;
+                }
+
+                bootstrap.Modal.getOrCreateInstance(document.getElementById('deleteLeadModal')).hide();
+                deletingLeadId = null;
+                try {
+                    await refreshLeadsAfterMutation();
+                } catch (refreshError) {
+                    showLeadMutationRefreshError('Lead deleted', refreshError);
+                }
+            } catch (error) {
+                if (requestSession !== deleteModalSession || deletingLeadId !== leadId) return;
+                errorBox.textContent = error.message || 'Unable to delete this lead. Please try again.';
+                errorBox.classList.remove('d-none');
+            } finally {
+                if (requestSession === deleteModalSession && deletingLeadId === leadId) {
+                    button.disabled = false;
+                }
+            }
+        }
+
         // ─── Filter Panel ────────────────────────────────────────────────────
 
         async function loadTags() {
+            const loadErrorContainer = document.getElementById('tag-filter-chips');
             try {
                 const res = await fetchWithAuth('/tags/');
-                if (!res.ok) return;
-                allTags = await res.json();
+                if (!res.ok) {
+                    throw new Error('The tag service could not be reached.');
+                }
+
+                const tags = await res.json();
+                if (!Array.isArray(tags)) {
+                    throw new Error('The tag service returned an invalid response.');
+                }
+
+                allTags = tags;
+                tagsLoaded = true;
+                tagsLoadFailureMessage = '';
                 renderTagFilterChips();
-            } catch (e) {
-                console.error('Failed to load tags:', e);
+
+                const leadModal = document.getElementById('leadModal');
+                if (leadModal.classList.contains('show')) {
+                    renderLeadTagOptions(leadModalSelectedTagIds);
+                }
+                return true;
+            } catch (error) {
+                tagsLoaded = false;
+                tagsLoadFailureMessage = error?.message || 'Unable to load tag options.';
+                loadErrorContainer.innerHTML = '<span class="text-danger small">Unable to load tags. Retry from the Add/Edit Lead form.</span>';
+
+                const leadModal = document.getElementById('leadModal');
+                if (leadModal.classList.contains('show')) {
+                    renderLeadTagOptions(leadModalSelectedTagIds);
+                }
+                console.error('Failed to load tags:', error);
+                return false;
             }
         }
 
         function renderTagFilterChips() {
             const container = document.getElementById('tag-filter-chips');
+            if (!tagsLoaded) {
+                container.innerHTML = '<span class="text-danger small">Unable to load tags. Open Add Lead or Edit Lead to retry.</span>';
+                return;
+            }
             if (!allTags.length) {
                 container.innerHTML = '<span class="text-muted small">No tags yet. Create tags in Settings.</span>';
                 return;
@@ -854,11 +1296,6 @@
             await loadTags();
 
             document.getElementById('lead-search').addEventListener('input', applySearch);
-        document.getElementById('leads-table-body').addEventListener('click', (event) => {
-            if (event.target.closest('[data-clear-search-filters]')) {
-                clearSearchAndFilters();
-            }
-        });
             document.getElementById('refresh-history-btn').addEventListener('click', loadImportHistory);
 
             const filterPanel = document.getElementById('filter-panel');
@@ -877,6 +1314,42 @@
                     renderLeadRows(leads);
                 } catch (e) {
                     console.error('Error clearing filters:', e);
+                }
+            });
+
+            document.getElementById('add-lead-btn').addEventListener('click', () => openLeadModal());
+            document.getElementById('lead-form').addEventListener('submit', submitLeadForm);
+            document.getElementById('confirm-delete-lead-btn').addEventListener('click', confirmDeleteLead);
+            document.getElementById('retry-lead-mutation-refresh-btn').addEventListener('click', retryLeadMutationRefresh);
+            document.getElementById('retry-lead-tags-btn').addEventListener('click', loadTags);
+            document.getElementById('deleteLeadModal').addEventListener('hidden.bs.modal', () => {
+                deleteModalSession += 1;
+                deletingLeadId = null;
+                document.getElementById('confirm-delete-lead-btn').disabled = false;
+            });
+
+            document.getElementById('leads-table-body').addEventListener('click', (event) => {
+                if (event.target.closest('[data-clear-search-filters]')) {
+                    clearSearchAndFilters();
+                    return;
+                }
+
+                const editButton = event.target.closest('[data-edit-lead]');
+                if (editButton) {
+                    const lead = allLeads.find(item => String(item.id) === editButton.dataset.editLead);
+                    if (lead) openLeadModal(lead);
+                    return;
+                }
+
+                const deleteButton = event.target.closest('[data-delete-lead]');
+                if (deleteButton) {
+                    const lead = allLeads.find(item => String(item.id) === deleteButton.dataset.deleteLead);
+                    if (lead) openDeleteLeadModal(lead);
+                    return;
+                }
+
+                if (event.target.closest('[data-open-add-lead]')) {
+                    openLeadModal();
                 }
             });
 
