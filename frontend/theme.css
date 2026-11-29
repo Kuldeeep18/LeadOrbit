@@ -1325,6 +1325,7 @@ body.auth-page {
     box-shadow: 0 0.5rem 1.25rem var(--shadow-color-strong);
     font-size: 1.25rem;
     opacity: 0;
+    visibility: hidden;
     pointer-events: none;
     transform: translateY(0.5rem);
     transition: opacity 0.2s ease, transform 0.2s ease, background-color 0.2s ease;
@@ -1332,6 +1333,7 @@ body.auth-page {
 
 .back-to-top-button.is-visible {
     opacity: 1;
+    visibility: visible;
     pointer-events: auto;
     transform: translateY(0);
 }
