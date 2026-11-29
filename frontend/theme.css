@@ -1305,3 +1305,49 @@ body.auth-page {
 .password-toggle-btn i {
   pointer-events: none;
 }
+
+
+/* back to top button */
+
+.back-to-top-button {
+    position: fixed;
+    right: 1.5rem;
+    bottom: 1.5rem;
+    z-index: 1020;
+    display: grid;
+    width: 3rem;
+    height: 3rem;
+    place-items: center;
+    border: 1px solid var(--primary-dark);
+    border-radius: 50%;
+    background: linear-gradient(135deg, var(--primary), var(--primary-hover));
+    color: #fff;
+    box-shadow: 0 0.5rem 1.25rem var(--shadow-color-strong);
+    font-size: 1.25rem;
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(0.5rem);
+    transition: opacity 0.2s ease, transform 0.2s ease, background-color 0.2s ease;
+}
+
+.back-to-top-button.is-visible {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateY(0);
+}
+
+.back-to-top-button:hover {
+    background: linear-gradient(135deg, var(--primary-hover), var(--primary));
+}
+
+.back-to-top-button:focus-visible {
+    outline: 3px solid var(--focus-ring);
+    outline-offset: 3px;
+}
+
+@media (max-width: 767px) {
+    .back-to-top-button {
+        right: 1rem;
+        bottom: 1rem;
+    }
+}
