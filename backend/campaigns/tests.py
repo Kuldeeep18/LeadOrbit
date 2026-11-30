@@ -1,4 +1,5 @@
 import itertools
+import uuid
 from base64 import urlsafe_b64decode
 from datetime import timedelta
 from email import message_from_bytes, message_from_string
@@ -1988,6 +1989,15 @@ class CampaignWorkflowTests(APITestCase):
             name='Launch flow',
             status='DRAFT',
         )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hello',
+            template_body='Hello there',
+        )
         lead = Lead.objects.create(
             organization=self.organization,
             email='launchlead@acme.test',
@@ -2007,11 +2017,104 @@ class CampaignWorkflowTests(APITestCase):
         self.assertEqual(campaign.status, 'ACTIVE')
         mocked_delay.assert_called_once()
 
+    def test_enroll_rejects_non_list_lead_ids(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Invalid enrollment payload',
+            status='DRAFT',
+        )
+
+        response = self.client.post(
+            f'/api/v1/campaigns/{campaign.id}/enroll/',
+            {'lead_ids': 'not-a-list'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('lead_ids', response.data['error'])
+        self.assertFalse(CampaignLead.objects.filter(campaign=campaign).exists())
+
+    def test_enroll_rejects_invalid_uuid_before_enrolling_any_leads(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Invalid enrollment UUID',
+            status='DRAFT',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='valid-enrollment@acme.test',
+        )
+
+        response = self.client.post(
+            f'/api/v1/campaigns/{campaign.id}/enroll/',
+            {'lead_ids': [str(lead.id), 'not-a-valid-uuid']},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('lead_ids', response.data['error'])
+        self.assertFalse(CampaignLead.objects.filter(campaign=campaign).exists())
+
+    def test_enroll_rejects_non_string_uuid_values(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Non-string enrollment UUID',
+            status='DRAFT',
+        )
+
+        response = self.client.post(
+            f'/api/v1/campaigns/{campaign.id}/enroll/',
+            {'lead_ids': [123]},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(CampaignLead.objects.filter(campaign=campaign).exists())
+
+    def test_launch_rejects_campaign_without_sequence_steps(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Campaign without steps',
+            status='DRAFT',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='no-steps@acme.test',
+        )
+        CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            status='ENROLLED',
+        )
+
+        with patch('campaigns.tasks.process_active_leads.delay') as mocked_delay:
+            response = self.client.post(
+                f'/api/v1/campaigns/{campaign.id}/launch/',
+                {},
+                format='json',
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('sequence steps', response.data['error'])
+        campaign.refresh_from_db()
+        self.assertEqual(campaign.status, 'DRAFT')
+        mocked_delay.assert_not_called()
+
     def test_launch_requires_enrolled_leads(self):
         campaign = Campaign.objects.create(
             organization=self.organization,
             name='Launch flow empty',
             status='DRAFT',
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hello',
+            template_body='Hello there',
         )
         response = self.client.post(f'/api/v1/campaigns/{campaign.id}/launch/', {}, format='json')
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
