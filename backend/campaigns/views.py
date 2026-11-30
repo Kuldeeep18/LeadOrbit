@@ -1,6 +1,7 @@
 import hmac
 import logging
 import urllib.parse
+import uuid
 from datetime import timedelta
 from html import escape
 
@@ -77,7 +78,23 @@ class CampaignViewSet(viewsets.ModelViewSet):
     def enroll(self, request, pk=None):
         campaign = self.get_object()
         lead_ids = request.data.get('lead_ids', [])
-        
+        if not isinstance(lead_ids, list):
+            return Response(
+                {"error": "lead_ids must be a list of valid UUID strings."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            for lead_id in lead_ids:
+                if not isinstance(lead_id, str):
+                    raise ValueError("lead_ids must contain UUID strings.")
+                uuid.UUID(lead_id)
+        except (ValueError, TypeError, AttributeError):
+            return Response(
+                {"error": "lead_ids must be a list of valid UUID strings."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         enrolled_count = 0
         for lead_id in lead_ids:
             try:
@@ -153,6 +170,15 @@ class CampaignViewSet(viewsets.ModelViewSet):
                     },
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+
+        if not campaign.steps.exists():
+            return Response(
+                {
+                    "error": "Campaign has no sequence steps. Add at least one step before launching.",
+                    "campaign_id": str(campaign.id),
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         enrolled_count = campaign.leads_count
         if enrolled_count == 0:

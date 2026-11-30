@@ -404,7 +404,13 @@
                         });
 
                         if (!res.ok) {
-                            throw new Error('Failed to update campaign status.');
+                            const errorPayload = await res.json().catch(() => null);
+                            const backendMessage = errorPayload?.error || errorPayload?.detail;
+                            throw new Error(
+                                typeof backendMessage === 'string' && backendMessage.trim()
+                                    ? backendMessage
+                                    : 'Failed to update campaign status.'
+                            );
                         }
 
                         allCampaigns = allCampaigns.map(campaign => {
