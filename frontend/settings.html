@@ -101,8 +101,17 @@
                                 <input type="text" class="form-control" id="profile-role" disabled>
                             </div>
                             <div class="mb-3">
-                                <label class="form-label small text-muted fw-semibold">New Password</label>
-                                <input type="password" class="form-control" id="new-password" placeholder="Leave blank to keep current">
+                                <label class="form-label small text-muted fw-semibold" for="current-password">Current Password</label>
+                                <div class="input-group">
+                                    <input type="password" class="form-control" id="current-password" autocomplete="current-password" placeholder="Required only to change your password">
+                                    <button class="btn btn-outline-secondary" type="button" id="toggle-current-password" aria-label="Show current password">
+                                        <i class="bi bi-eye" aria-hidden="true"></i>
+                                    </button>
+                                </div>
+                            </div>
+                            <div class="mb-3">
+                                <label class="form-label small text-muted fw-semibold" for="new-password">New Password</label>
+                                <input type="password" class="form-control" id="new-password" autocomplete="new-password" placeholder="Leave blank to keep current">
                             </div>
                             <button class="btn btn-primary" id="save-profile-btn">Save Changes</button>
                         </div>
@@ -463,6 +472,15 @@
                 copyToClipboard(orgId, copyOrgBtn);
             });
 
+            const toggleCurrentBtn = document.getElementById('toggle-current-password');
+            toggleCurrentBtn?.addEventListener('click', () => {
+                const input = document.getElementById('current-password');
+                const show = input.type === 'password';
+                input.type = show ? 'text' : 'password';
+                toggleCurrentBtn.querySelector('i').className = show ? 'bi bi-eye-slash' : 'bi bi-eye';
+                toggleCurrentBtn.setAttribute('aria-label', show ? 'Hide current password' : 'Show current password');
+            });
+
             const clearKeyBtn = document.getElementById('clear-gemini-key-btn');
             clearKeyBtn?.addEventListener('click', () => {
                 showConfirmModal('Clear Gemini API Key', 'Remove the saved Gemini API key from this organization? AI personalization will stop working until a new key is added.', 'Clear Key', async () => {
@@ -486,11 +504,21 @@
                 saveBtn.addEventListener('click', async () => {
                     const organization_name = document.getElementById('org-name').value.trim();
                     const new_password = document.getElementById('new-password').value;
+                    const current_password = document.getElementById('current-password').value;
+                    // The API requires the current password whenever a new one is set.
+                    if (new_password && !current_password) {
+                        alert('Enter your current password to set a new password.');
+                        document.getElementById('current-password').focus();
+                        return;
+                    }
                     const gemini_api_key = document.getElementById('gemini-api-key').value.trim();
                     const enable_ai_personalization = document.getElementById('enable-ai-personalization').checked;
                     const payload = {};
                     if (organization_name) payload.organization_name = organization_name;
-                    if (new_password) payload.new_password = new_password;
+                    if (new_password) {
+                        payload.new_password = new_password;
+                        payload.current_password = current_password;
+                    }
                     // Only send a key when the user typed a new one. An empty field means
                     // "keep the saved key", so the field is left out entirely.
                     if (gemini_api_key) payload.gemini_api_key = gemini_api_key;
@@ -512,7 +540,7 @@
                         });
                         if (!res.ok) {
                             const err = await res.json().catch(() => ({}));
-                            const msg = err.new_password?.[0] || err.organization_name?.[0] || err.detail || 'Failed to save settings.';
+                            const msg = err.current_password?.[0] || err.new_password?.[0] || err.organization_name?.[0] || err.detail || 'Failed to save settings.';
                             alert(msg);
                         } else {
                             const updated = await res.json();
@@ -521,6 +549,7 @@
                                 updateGeminiKeyStatus(updated.organization.has_gemini_api_key === true);
                                 initialAiPersonalization = updated.organization.enable_ai_personalization !== false;
                             }
+                            document.getElementById('current-password').value = '';
                             document.getElementById('new-password').value = '';
                             document.getElementById('gemini-api-key').value = '';
                             alert('Settings saved.');
@@ -688,3 +717,4 @@
 </body>
 
 </html>
+
