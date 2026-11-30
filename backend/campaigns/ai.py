@@ -9,21 +9,33 @@ logger = logging.getLogger(__name__)
 MERGE_TAG_PATTERN = re.compile(r'{{\s*([a-zA-Z0-9_]+)\s*}}')
 
 
-def _get_gemini_api_key():
-    return (getattr(settings, 'GEMINI_API_KEY', '') or '').strip()
+def _get_gemini_api_key(organization=None):
+    """Prefer a tenant's Gemini key, falling back to the server-wide key."""
+    organization_key = (getattr(organization, 'gemini_api_key', '') or '').strip()
+    return organization_key or (getattr(settings, 'GEMINI_API_KEY', '') or '').strip()
 
 
-def get_ai_provider():
-    """Which LLM personalizes emails: 'ollama' (self-hosted), 'gemini' or 'none'."""
-    return (getattr(settings, 'AI_PROVIDER', '') or 'none').strip().lower()
+def get_ai_provider(organization=None):
+    """Which LLM personalizes emails: 'ollama' (self-hosted), 'gemini' or 'none'.
+
+    An explicitly configured organization Gemini key enables Gemini when the
+    global provider is unset/disabled, without changing other provider choices.
+    """
+    provider = (getattr(settings, 'AI_PROVIDER', '') or 'none').strip().lower()
+    if provider == 'none' and _get_gemini_api_key(organization):
+        return 'gemini'
+    return provider
 
 
-def ai_is_configured():
-    provider = get_ai_provider()
+def ai_is_configured(organization=None):
+    if organization and not getattr(organization, 'enable_ai_personalization', True):
+        return False
+
+    provider = get_ai_provider(organization)
     if provider == 'ollama':
         return bool((getattr(settings, 'OLLAMA_BASE_URL', '') or '').strip())
     if provider == 'gemini':
-        return bool(_get_gemini_api_key())
+        return bool(_get_gemini_api_key(organization))
     return False
 
 
@@ -153,14 +165,13 @@ def personalize_email(template_subject, template_body, lead):
     """
     merged_subject = _apply_merge_tags(template_subject, lead)
     merged_body = _apply_merge_tags(template_body, lead)
-    if not template_body or not ai_is_configured():
-        return merged_subject, merged_body
 
     try:
         organization = lead.organization
     except Exception:
         organization = None
-    if organization and not getattr(organization, 'enable_ai_personalization', True):
+
+    if not template_body or not ai_is_configured(organization):
         return merged_subject, merged_body
 
     prompt = f"""
@@ -183,7 +194,7 @@ Requirements:
 - Return ONLY a JSON object with 'subject' and 'body' keys.
 """
 
-    provider = get_ai_provider()
+    provider = get_ai_provider(organization)
     # Two attempts: small local models occasionally ignore instructions, so a
     # rejected draft gets one retry before falling back to the plain template.
     for attempt in range(2):
@@ -193,7 +204,7 @@ Requirements:
             elif provider == 'gemini':
                 import google.generativeai as genai
                 # A tenant-level key takes precedence over the global one.
-                genai.configure(api_key=getattr(organization, 'gemini_api_key', None) or _get_gemini_api_key())
+                genai.configure(api_key=_get_gemini_api_key(organization))
                 # Model is configurable because Google retires model versions (gemini-2.0-flash now 404s)
                 model = genai.GenerativeModel(getattr(settings, 'GEMINI_MODEL', 'gemini-3.8-flash'))
                 text = model.generate_content(prompt).text
