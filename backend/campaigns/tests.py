@@ -2008,12 +2008,21 @@ class CampaignWorkflowTests(APITestCase):
             status='ENROLLED',
         )
 
-        with patch('campaigns.tasks.process_active_leads.delay') as mocked_delay:
-            response = self.client.post(f'/api/v1/campaigns/{campaign.id}/launch/', {}, format='json')
+        with patch(
+            'campaigns.tasks.process_active_leads_once',
+            return_value=0,
+        ) as mocked_process_once:
+            with patch('campaigns.tasks.process_active_leads.delay') as mocked_delay:
+                response = self.client.post(
+                    f'/api/v1/campaigns/{campaign.id}/launch/',
+                    {},
+                    format='json',
+                )
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         campaign.refresh_from_db()
         self.assertEqual(campaign.status, 'ACTIVE')
+        mocked_process_once.assert_called_once()
         mocked_delay.assert_called_once()
 
     def test_enroll_rejects_non_list_lead_ids(self):
