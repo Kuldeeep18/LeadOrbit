@@ -1,5 +1,4 @@
 import itertools
-import uuid
 from base64 import urlsafe_b64decode
 from datetime import timedelta
 from email import message_from_bytes, message_from_string
