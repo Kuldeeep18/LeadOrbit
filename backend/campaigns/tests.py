@@ -557,6 +557,67 @@ class CampaignWorkflowTests(APITestCase):
         post.assert_not_called()
         self.assertEqual(subject, 'Hello Casey')
 
+    def _mock_gemini_module(self):
+        google_module = MagicMock()
+        google_module.__path__ = []
+        gemini_module = MagicMock()
+        gemini_module.GenerativeModel.return_value.generate_content.return_value.text = (
+            '{"subject": "Tailored subject", "body": "Personalized body"}'
+        )
+        google_module.generativeai = gemini_module
+        return google_module, gemini_module
+
+    def test_personalize_email_uses_org_gemini_key_without_global_key(self):
+        self.organization.gemini_api_key = 'organization-gemini-key'
+        self.organization.save(update_fields=['gemini_api_key'])
+        lead = Lead.objects.create(organization=self.organization, email='org-key@acme.test')
+
+        google_module, gemini_module = self._mock_gemini_module()
+        with self.settings(AI_PROVIDER='none', GEMINI_API_KEY=''):
+            with patch.dict('sys.modules', {
+                'google': google_module,
+                'google.generativeai': gemini_module,
+            }):
+                subject, body = personalize_email('Generic subject', 'Generic body', lead)
+
+        self.assertEqual((subject, body), ('Tailored subject', 'Personalized body'))
+        gemini_module.configure.assert_called_once_with(api_key='organization-gemini-key')
+        gemini_module.GenerativeModel.assert_called_once()
+
+    def test_personalize_email_prefers_org_gemini_key_over_global_key(self):
+        self.organization.gemini_api_key = 'organization-gemini-key'
+        self.organization.save(update_fields=['gemini_api_key'])
+        lead = Lead.objects.create(organization=self.organization, email='org-override@acme.test')
+
+        google_module, gemini_module = self._mock_gemini_module()
+        with self.settings(AI_PROVIDER='gemini', GEMINI_API_KEY='global-gemini-key'):
+            with patch.dict('sys.modules', {
+                'google': google_module,
+                'google.generativeai': gemini_module,
+            }):
+                subject, body = personalize_email('Generic subject', 'Generic body', lead)
+
+        self.assertEqual((subject, body), ('Tailored subject', 'Personalized body'))
+        gemini_module.configure.assert_called_once_with(api_key='organization-gemini-key')
+
+    def test_personalize_email_respects_disabled_org_toggle_with_global_gemini(self):
+        self.organization.gemini_api_key = 'organization-gemini-key'
+        self.organization.enable_ai_personalization = False
+        self.organization.save(update_fields=['gemini_api_key', 'enable_ai_personalization'])
+        lead = Lead.objects.create(organization=self.organization, email='disabled-ai@acme.test')
+
+        google_module, gemini_module = self._mock_gemini_module()
+        with self.settings(AI_PROVIDER='gemini', GEMINI_API_KEY='global-gemini-key'):
+            with patch.dict('sys.modules', {
+                'google': google_module,
+                'google.generativeai': gemini_module,
+            }):
+                subject, body = personalize_email('Generic subject', 'Generic body', lead)
+
+        self.assertEqual((subject, body), ('Generic subject', 'Generic body'))
+        gemini_module.configure.assert_not_called()
+        gemini_module.GenerativeModel.assert_not_called()
+
     def test_process_active_leads_advances_all_non_email_step_types(self):
         campaign = Campaign.objects.create(
             organization=self.organization,
