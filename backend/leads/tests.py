@@ -374,6 +374,20 @@ class LeadTagAssignTests(APITestCase):
         resp = self.client.post(self._url(), {'tag_ids': 'not-a-list'}, format='json')
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
 
+    def test_assign_tags_invalid_uuid_returns_400_and_keeps_tags(self):
+        LeadTag.objects.create(lead=self.lead, tag=self.tag_a, organization=self.org)
+        self.client.force_authenticate(self.user)
+        resp = self.client.post(
+            self._url(),
+            {'tag_ids': [str(self.tag_b.id), 'not-a-uuid']},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            list(LeadTag.objects.filter(lead=self.lead).values_list('tag_id', flat=True)),
+            [self.tag_a.id],
+        )
+
     def test_lead_serializer_returns_tag_colors(self):
         LeadTag.objects.create(lead=self.lead, tag=self.tag_a, organization=self.org)
         self.client.force_authenticate(self.user)

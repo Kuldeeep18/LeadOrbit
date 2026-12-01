@@ -176,8 +176,10 @@ class LeadViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        tag_ids = [_parse_tag_id(str(raw_id)) for raw_id in raw_ids]
+
         org = request.user.organization
-        tags = Tag.objects.filter(id__in=raw_ids, organization=org)
+        tags = Tag.objects.filter(id__in=tag_ids, organization=org)
 
         # Remove tags not in the new set
         LeadTag.objects.filter(lead=lead).exclude(tag__in=tags).delete()
