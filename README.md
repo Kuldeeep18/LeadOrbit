@@ -12,6 +12,8 @@ This README is based on the current codebase, not the older planning documents i
 
 ## 📑 Table of Contents
 - [LeadOrbit](#leadorbit)
+- [Code of Conduct](#code-of-conduct)
+- [Contributing](#contributing)
 - [What Works Today](#what-works-today)
 - [Stack](#stack)
 - [Repo Layout](#repo-layout)
@@ -32,7 +34,13 @@ This project adheres to the Contributor Covenant [Code of Conduct](CODE_OF_CONDU
 
 ## Contributing
 
-... existing contributing content ...
+Contributions are welcome. The full workflow is in [CONTRIBUTING.md](CONTRIBUTING.md). In short:
+
+1. Star and fork this repository.
+2. Open an issue first, or comment `/assign` on an existing one. Contributors are assigned one open issue at a time.
+3. Open a pull request that links the issue with `Closes #<issue-number>`. Pull requests without an approved, assigned issue are not merged.
+4. Test your changes locally and make sure CI passes.
+5. At most 2 pull requests per contributor are merged per day (UTC).
 
 ## What Works Today
 
