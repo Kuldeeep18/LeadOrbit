@@ -206,6 +206,9 @@
                         <button class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#uploadModal">
                             <i class="bi bi-upload me-1" aria-hidden="true"></i> Import CSV
                         </button>
+                        <button class="btn btn-sm btn-outline-success" id="open-ai-scrape-btn" data-bs-toggle="modal" data-bs-target="#aiScrapeModal">
+                            🤖 Generate Leads with AI
+                        </button>
                         <button id="logout-btn" class="btn btn-sm btn-logout" aria-label="Log out">Logout</button>
                     </div>
                 </div>
@@ -1389,6 +1392,195 @@
                 }
             });
         });
+    </script>
+    <!-- AI Lead Scrape Modal -->
+    <div class="modal fade" id="aiScrapeModal" tabindex="-1" aria-labelledby="aiScrapeModalLabel" aria-hidden="true">
+        <div class="modal-dialog modal-lg">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title" id="aiScrapeModalLabel">🤖 Generate Leads with AI</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body">
+                    <ul class="nav nav-tabs mb-3" id="aiScrapeTabs" role="tablist">
+                        <li class="nav-item" role="presentation">
+                            <button class="nav-link active" id="scrape-new-tab" data-bs-toggle="tab" data-bs-target="#scrape-new-pane" type="button" role="tab">New Scrape</button>
+                        </li>
+                        <li class="nav-item" role="presentation">
+                            <button class="nav-link" id="scrape-history-tab" data-bs-toggle="tab" data-bs-target="#scrape-history-pane" type="button" role="tab">Scrape History</button>
+                        </li>
+                    </ul>
+                    <div class="tab-content">
+                        <div class="tab-pane fade show active" id="scrape-new-pane" role="tabpanel">
+                            <form id="ai-scrape-form">
+                                <div class="mb-3">
+                                    <label for="scrape-query" class="form-label">Search Query</label>
+                                    <input type="text" class="form-control" id="scrape-query" placeholder="e.g. Real estate agents in Miami" required>
+                                </div>
+                                <div class="mb-3">
+                                    <label for="scrape-limit" class="form-label">Target Limit (max 200)</label>
+                                    <input type="number" class="form-control" id="scrape-limit" value="50" min="1" max="200" required>
+                                </div>
+                                <div class="mb-3">
+                                    <label class="form-label d-block">Sources</label>
+                                    <div class="form-check form-check-inline">
+                                        <input class="form-check-input scrape-source-cb" type="checkbox" id="src-gmaps" value="google_maps">
+                                        <label class="form-check-label" for="src-gmaps">Google Maps</label>
+                                    </div>
+                                    <div class="form-check form-check-inline">
+                                        <input class="form-check-input scrape-source-cb" type="checkbox" id="src-yp" value="yellowpages" checked>
+                                        <label class="form-check-label" for="src-yp">YellowPages</label>
+                                    </div>
+                                    <div class="form-check form-check-inline">
+                                        <input class="form-check-input scrape-source-cb" type="checkbox" id="src-web" value="web_search" checked>
+                                        <label class="form-check-label" for="src-web">Web Search</label>
+                                    </div>
+                                </div>
+                                <button type="submit" class="btn btn-primary" id="start-scrape-btn">Start Scraping</button>
+                            </form>
+                            <div id="scrape-progress-container" class="mt-3 d-none">
+                                <div class="progress mb-2" style="height: 10px;">
+                                    <div id="scrape-progress-bar" class="progress-bar progress-bar-striped progress-bar-animated" role="progressbar" style="width: 10%"></div>
+                                </div>
+                                <div id="scrape-status-text" class="small text-muted">Starting...</div>
+                                <button type="button" class="btn btn-sm btn-outline-danger mt-2 d-none" id="retry-scrape-btn">Retry</button>
+                            </div>
+                        </div>
+                        <div class="tab-pane fade" id="scrape-history-pane" role="tabpanel">
+                            <div id="scrape-history-list" class="list-group small">
+                                <div class="text-muted">Loading scrape history...</div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        (function () {
+            const form = document.getElementById('ai-scrape-form');
+            const startBtn = document.getElementById('start-scrape-btn');
+            const progressBox = document.getElementById('scrape-progress-container');
+            const progressBar = document.getElementById('scrape-progress-bar');
+            const statusText = document.getElementById('scrape-status-text');
+            const retryBtn = document.getElementById('retry-scrape-btn');
+            const historyTab = document.getElementById('scrape-history-tab');
+            const historyList = document.getElementById('scrape-history-list');
+            let pollTimer = null;
+
+            function authHeaders() {
+                const token = localStorage.getItem('access_token');
+                return {
+                    'Content-Type': 'application/json',
+                    ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
+                };
+            }
+
+            async function startScrape(query, limit, sources) {
+                if (pollTimer) clearInterval(pollTimer);
+                retryBtn.classList.add('d-none');
+                progressBox.classList.remove('d-none');
+                progressBar.style.width = '15%';
+                progressBar.classList.add('progress-bar-animated');
+                statusText.textContent = 'Submitting scrape job...';
+                startBtn.disabled = true;
+
+                try {
+                    const res = await fetch(`${API_BASE}/leads/scrape/`, {
+                        method: 'POST',
+                        headers: authHeaders(),
+                        body: JSON.stringify({ query, limit, sources }),
+                    });
+                    const data = await res.json();
+                    if (!res.ok) {
+                        throw new Error(data.detail || 'Failed to start scrape job.');
+                    }
+                    pollStatus(data.id);
+                    pollTimer = setInterval(() => pollStatus(data.id), 3000);
+                } catch (err) {
+                    progressBar.classList.remove('progress-bar-animated');
+                    statusText.innerHTML = `<span class="text-danger">${err.message}</span>`;
+                    retryBtn.classList.remove('d-none');
+                    startBtn.disabled = false;
+                }
+            }
+
+            async function pollStatus(jobId) {
+                try {
+                    const res = await fetch(`${API_BASE}/leads/scrape/${jobId}/status/`, {
+                        headers: authHeaders(),
+                    });
+                    const job = await res.json();
+                    statusText.textContent = job.progress_message || `${job.status}... ${job.leads_found} leads found`;
+                    if (job.status === 'RUNNING') {
+                        progressBar.style.width = '60%';
+                    } else if (job.status === 'COMPLETED') {
+                        clearInterval(pollTimer);
+                        progressBar.style.width = '100%';
+                        progressBar.classList.remove('progress-bar-animated');
+                        statusText.innerHTML = `<span class="text-success">Completed! ${job.leads_found} new leads added.</span>`;
+                        startBtn.disabled = false;
+                        if (typeof fetchLeads === 'function') fetchLeads();
+                    } else if (job.status === 'FAILED') {
+                        clearInterval(pollTimer);
+                        progressBar.classList.remove('progress-bar-animated');
+                        statusText.innerHTML = `<span class="text-danger">Failed: ${job.error_message || 'Unknown error'}</span>`;
+                        retryBtn.classList.remove('d-none');
+                        startBtn.disabled = false;
+                    }
+                } catch (err) {
+                    clearInterval(pollTimer);
+                    statusText.innerHTML = `<span class="text-danger">Polling error: ${err.message}</span>`;
+                    startBtn.disabled = false;
+                }
+            }
+
+            async function loadHistory() {
+                historyList.innerHTML = '<div class="text-muted">Loading...</div>';
+                try {
+                    const res = await fetch(`${API_BASE}/leads/scrape/history/`, {
+                        headers: authHeaders(),
+                    });
+                    const jobs = await res.json();
+                    if (!Array.isArray(jobs) || jobs.length === 0) {
+                        historyList.innerHTML = '<div class="text-muted">No scrape jobs yet.</div>';
+                        return;
+                    }
+                    historyList.innerHTML = jobs.map(j => `
+                        <div class="list-group-item d-flex justify-content-between align-items-center">
+                            <div>
+                                <strong>${j.query}</strong>
+                                <div class="text-muted">${new Date(j.created_at).toLocaleString()} · ${j.leads_found} leads</div>
+                            </div>
+                            <div class="d-flex align-items-center gap-2">
+                                <span class="badge bg-${j.status === 'COMPLETED' ? 'success' : j.status === 'FAILED' ? 'danger' : 'secondary'}">${j.status}</span>
+                                <button class="btn btn-sm btn-outline-primary rerun-scrape-btn" data-query="${j.query}" data-limit="${j.limit}">Re-run</button>
+                            </div>
+                        </div>
+                    `).join('');
+                    historyList.querySelectorAll('.rerun-scrape-btn').forEach(btn => {
+                        btn.addEventListener('click', () => {
+                            document.getElementById('scrape-query').value = btn.dataset.query;
+                            document.getElementById('scrape-limit').value = btn.dataset.limit;
+                            document.getElementById('scrape-new-tab').click();
+                        });
+                    });
+                } catch (err) {
+                    historyList.innerHTML = `<div class="text-danger">Error: ${err.message}</div>`;
+                }
+            }
+
+            form.addEventListener('submit', (e) => {
+                e.preventDefault();
+                const query = document.getElementById('scrape-query').value.trim();
+                const limit = parseInt(document.getElementById('scrape-limit').value, 10) || 50;
+                const sources = Array.from(document.querySelectorAll('.scrape-source-cb:checked')).map(cb => cb.value);
+                startScrape(query, limit, sources);
+            });
+            retryBtn.addEventListener('click', () => form.dispatchEvent(new Event('submit')));
+            historyTab.addEventListener('shown.bs.tab', loadHistory);
+        })();
     </script>
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
 </body>

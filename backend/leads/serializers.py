@@ -3,7 +3,7 @@ import re
 from rest_framework import serializers
 from django.core.exceptions import ValidationError as DjangoValidationError
 
-from .models import BlockedDomain, Lead, LeadImportJob, Tag, LeadTag, validate_domain
+from .models import BlockedDomain, Lead, LeadImportJob, LeadScrapeJob, Tag, LeadTag, validate_domain
 
 # Matches common phone formats: +1234567890, (123) 456-7890, 123-456-7890,
 # 123.456.7890, 123 456 7890, +1 (123) 456-7890, +1-123-456-7890,
@@ -169,3 +169,39 @@ class BlockedDomainSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({'domain': 'This domain is already blocked.'})
 
         return attrs
+
+
+class LeadScrapeJobSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = LeadScrapeJob
+        fields = [
+            'id',
+            'query',
+            'limit',
+            'sources',
+            'status',
+            'leads_found',
+            'progress_message',
+            'error_message',
+            'started_at',
+            'completed_at',
+            'created_at',
+        ]
+        read_only_fields = fields
+
+
+class LeadScrapeCreateSerializer(serializers.Serializer):
+    ALLOWED_SOURCES = ('google_maps', 'yellowpages', 'web_search')
+
+    query = serializers.CharField(max_length=255, trim_whitespace=True)
+    limit = serializers.IntegerField(min_value=1, max_value=200, default=50)
+    sources = serializers.ListField(
+        child=serializers.ChoiceField(choices=ALLOWED_SOURCES),
+        required=False,
+        default=list,
+    )
+
+    def validate_query(self, value):
+        if not value or len(value.strip()) < 2:
+            raise serializers.ValidationError('Search query must be at least 2 characters.')
+        return value.strip()

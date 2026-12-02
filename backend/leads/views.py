@@ -3,6 +3,7 @@ import uuid
 from django.db.models import Q
 from django.utils.dateparse import parse_date
 from rest_framework import viewsets, parsers, status
+from rest_framework.views import APIView
 from rest_framework.exceptions import ValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.decorators import action
@@ -232,3 +233,76 @@ class BlockedDomainViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         serializer.save(organization=self.request.user.organization)
+
+
+class LeadScrapeStartView(APIView):
+    """POST /api/v1/leads/scrape/ — Start an AI browser lead-scraping job."""
+
+    COOLDOWN_SECONDS = 300  # 5 minutes between scrape jobs per organization
+
+    def post(self, request):
+        from datetime import timedelta
+        from django.utils import timezone
+        from .models import LeadScrapeJob
+        from .serializers import LeadScrapeCreateSerializer, LeadScrapeJobSerializer
+        from .tasks import scrape_leads_task
+
+        org = request.user.organization
+
+        if LeadScrapeJob.objects.filter(
+            organization=org,
+            status__in=['PENDING', 'RUNNING'],
+        ).exists():
+            return Response(
+                {'detail': 'A lead scrape job is already in progress for your organization.'},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        cooldown_cutoff = timezone.now() - timedelta(seconds=self.COOLDOWN_SECONDS)
+        if LeadScrapeJob.objects.filter(
+            organization=org,
+            created_at__gte=cooldown_cutoff,
+        ).exists():
+            return Response(
+                {'detail': 'Please wait 5 minutes between lead scrape jobs.'},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        serializer = LeadScrapeCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        job = LeadScrapeJob.objects.create(
+            organization=org,
+            query=serializer.validated_data['query'],
+            limit=serializer.validated_data['limit'],
+            sources=serializer.validated_data.get('sources') or ['yellowpages', 'web_search'],
+        )
+        scrape_leads_task.delay(str(job.id))
+        return Response(LeadScrapeJobSerializer(job).data, status=status.HTTP_202_ACCEPTED)
+
+
+class LeadScrapeStatusView(APIView):
+    """GET /api/v1/leads/scrape/<job_id>/status/ — Poll scrape job progress."""
+
+    def get(self, request, job_id):
+        from django.shortcuts import get_object_or_404
+        from .models import LeadScrapeJob
+        from .serializers import LeadScrapeJobSerializer
+
+        job = get_object_or_404(
+            LeadScrapeJob,
+            id=job_id,
+            organization=request.user.organization,
+        )
+        return Response(LeadScrapeJobSerializer(job).data, status=status.HTTP_200_OK)
+
+
+class LeadScrapeHistoryView(APIView):
+    """GET /api/v1/leads/scrape/history/ — List past scrape jobs for the organization."""
+
+    def get(self, request):
+        from .models import LeadScrapeJob
+        from .serializers import LeadScrapeJobSerializer
+
+        jobs = LeadScrapeJob.objects.filter(organization=request.user.organization)[:50]
+        return Response(LeadScrapeJobSerializer(jobs, many=True).data, status=status.HTTP_200_OK)
