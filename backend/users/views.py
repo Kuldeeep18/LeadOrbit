@@ -32,7 +32,7 @@ def send_verification_email(user):
         message=f'Click the link below to verify your email:\n\n{verify_url}',
         from_email=getattr(settings, 'DEFAULT_FROM_EMAIL', 'noreply@leadorbit.local'),
         recipient_list=[user.email],
-        fail_silently=True,
+        fail_silently=False,
     )
     return token
 
@@ -43,17 +43,50 @@ class AuthViewSet(viewsets.GenericViewSet):
         serializer = RegisterSerializer(data=request.data)
         if serializer.is_valid():
             user = serializer.save()
-            if user.is_email_verified:
-                user.is_email_verified = False
-                user.save(update_fields=['is_email_verified'])
-            send_verification_email(user)
+            email_sent = True
+            try:
+                send_verification_email(user)
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).warning(
+                    'Failed to send verification email to %s: %s', user.email, exc
+                )
+                email_sent = False
             refresh = RefreshToken.for_user(user)
             return Response({
                 'user': UserSerializer(user).data,
                 'refresh': str(refresh),
                 'access': str(refresh.access_token),
+                'verification_email_sent': email_sent,
             }, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    @action(
+        detail=False,
+        methods=['post'],
+        url_path='resend-verification',
+        permission_classes=[AllowAny],
+    )
+    def resend_verification(self, request):
+        email = str((request.data or {}).get('email') or '').strip()
+        if not email:
+            return Response(
+                {'detail': 'Email is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        user = User.objects.filter(email__iexact=email).first()
+        if user and not user.is_email_verified:
+            try:
+                send_verification_email(user)
+            except Exception as exc:
+                return Response(
+                    {'detail': f'Failed to send verification email: {exc}'},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+        return Response(
+            {'detail': 'If an unverified account exists for this email, a verification link has been sent.'},
+            status=status.HTTP_200_OK,
+        )
 
     @action(
         detail=False,

@@ -50,5 +50,6 @@ class RegisterSerializer(serializers.Serializer):
             password=validated_data['password'],
             organization=org,
             role='ADMIN',  # First user in org is admin
+            is_email_verified=False,
         )
         return user
