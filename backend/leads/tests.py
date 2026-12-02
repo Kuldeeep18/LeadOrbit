@@ -733,3 +733,94 @@ class LeadNameCapitalizationTests(APITestCase):
         lead = Lead.objects.get(organization=self.org, email='lee@example.com')
         self.assertEqual(lead.first_name, 'Lee')
         self.assertEqual(lead.last_name, 'Chen')
+
+
+class LeadScrapeTests(APITestCase):
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        from tenants.models import Organization
+        User = get_user_model()
+        self.org = Organization.objects.create(name='Scrape Org')
+        self.other_org = Organization.objects.create(name='Other Org')
+        self.user = User.objects.create_user(
+            email='scraper@example.com',
+            password='password123',
+            organization=self.org,
+        )
+        self.client.force_authenticate(user=self.user)
+
+    def test_start_scrape_job_and_status_and_history(self):
+        from unittest.mock import patch
+        from leads.models import LeadScrapeJob
+
+        with patch('leads.tasks.scrape_leads_task.delay') as mocked_delay:
+            res = self.client.post(
+                '/api/v1/leads/scrape/',
+                {'query': 'Software startups in Austin', 'limit': 25, 'sources': ['yellowpages']},
+                format='json',
+            )
+        self.assertEqual(res.status_code, 202)
+        job_id = res.data['id']
+        mocked_delay.assert_called_once_with(job_id)
+
+        status_res = self.client.get(f'/api/v1/leads/scrape/{job_id}/status/')
+        self.assertEqual(status_res.status_code, 200)
+        self.assertEqual(status_res.data['query'], 'Software startups in Austin')
+
+        history_res = self.client.get('/api/v1/leads/scrape/history/')
+        self.assertEqual(history_res.status_code, 200)
+        self.assertEqual(len(history_res.data), 1)
+
+        # Tenant isolation: cannot view another org's job
+        other_job = LeadScrapeJob.objects.create(organization=self.other_org, query='Other')
+        iso_res = self.client.get(f'/api/v1/leads/scrape/{other_job.id}/status/')
+        self.assertEqual(iso_res.status_code, 404)
+
+    def test_scrape_rate_limits_and_max_limit(self):
+        from leads.models import LeadScrapeJob
+
+        # Max 200 leads validation
+        res_max = self.client.post(
+            '/api/v1/leads/scrape/',
+            {'query': 'Dentists', 'limit': 201},
+            format='json',
+        )
+        self.assertEqual(res_max.status_code, 400)
+
+        # Concurrent job blocked
+        LeadScrapeJob.objects.create(organization=self.org, query='Running', status='RUNNING')
+        res_concurrent = self.client.post(
+            '/api/v1/leads/scrape/',
+            {'query': 'Plumbers', 'limit': 10},
+            format='json',
+        )
+        self.assertEqual(res_concurrent.status_code, 429)
+
+    def test_scrape_leads_task_deduplicates_and_inserts(self):
+        from unittest.mock import patch
+        from leads.models import Lead, LeadScrapeJob
+        from leads.tasks import scrape_leads_task
+
+        Lead.objects.create(organization=self.org, email='existing@acme.com', first_name='Old')
+        job = LeadScrapeJob.objects.create(
+            organization=self.org,
+            query='Acme leads',
+            limit=10,
+            sources=['yellowpages'],
+        )
+
+        extracted_payload = [
+            {'first_name': 'Old', 'last_name': 'Dup', 'email': 'existing@acme.com', 'company': 'Acme'},
+            {'first_name': 'Jane', 'last_name': 'Doe', 'email': 'jane@acme.com', 'company': 'Acme', 'phone': '555-0100'},
+        ]
+
+        with patch('leads.tasks._is_allowed_by_robots', return_value=True), \
+             patch('leads.tasks._fetch_page_html', return_value='<html><body>Acme</body></html>'), \
+             patch('leads.tasks._extract_leads_with_gemini', return_value=extracted_payload):
+            count = scrape_leads_task(str(job.id))
+
+        self.assertEqual(count, 1)
+        job.refresh_from_db()
+        self.assertEqual(job.status, 'COMPLETED')
+        self.assertEqual(job.leads_found, 1)
+        self.assertTrue(Lead.objects.filter(organization=self.org, email='jane@acme.com').exists())
