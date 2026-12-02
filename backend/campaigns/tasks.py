@@ -6,6 +6,7 @@ from datetime import timedelta
 from bs4 import BeautifulSoup
 from celery import shared_task
 from django.conf import settings as django_settings
+from django.core.cache import cache
 from django.db.models import Q
 from django.utils import timezone
 
@@ -587,8 +588,29 @@ def rewrite_email_links(html_body, campaign_lead_id, step_id):
     return str(soup)
 
 
-@shared_task
-def send_email_step(campaign_lead_id, step_id):
+def _check_org_email_rate_limit(organization_id, campaign_id=None):
+    """
+    Enforce a per-organization sliding/fixed-window email rate limit using Django's cache (Redis).
+    Returns True if the send is within quota, False if throttled.
+    """
+    limit = int(getattr(django_settings, 'ORG_EMAIL_RATE_LIMIT', 60))
+    window = int(getattr(django_settings, 'ORG_EMAIL_RATE_WINDOW_SECONDS', 60))
+    if limit <= 0 or window <= 0:
+        return True
+
+    scope_id = organization_id if organization_id is not None else f"campaign:{campaign_id}"
+    key = f"email_rate_limit:org:{scope_id}"
+    cache.add(key, 0, timeout=window)
+    try:
+        count = cache.incr(key)
+    except ValueError:
+        cache.set(key, 1, timeout=window)
+        count = 1
+    return count <= limit
+
+
+@shared_task(bind=True, max_retries=5)
+def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=None):
     """
     Dispatch an email through the selected connected account or fall back to mock logging.
     """
@@ -612,6 +634,17 @@ def send_email_step(campaign_lead_id, step_id):
             return
 
         if _skip_blocked_domain_lead(clead):
+            return
+
+        if not _check_org_email_rate_limit(clead.campaign.organization_id, clead.campaign_id):
+            logger.warning(
+                f"Rate limit exceeded for organization {clead.campaign.organization_id}; "
+                f"deferring email to {clead.lead.email}"
+            )
+            if not getattr(django_settings, 'CELERY_TASK_ALWAYS_EAGER', False):
+                window = int(getattr(django_settings, 'ORG_EMAIL_RATE_WINDOW_SECONDS', 60))
+                target_queue = 'fast' if (is_manual or priority == 'fast') else 'bulk'
+                raise self.retry(countdown=min(window, 10), queue=target_queue)
             return
 
         # Atomic guard: claim this send by nullifying next_execution_time.
