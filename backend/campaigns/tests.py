@@ -2876,3 +2876,43 @@ class GoogleOAuthStateTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_302_FOUND)
         self.assertIn('google_auth=error', response['Location'])
         self.assertIn('reason=no_user', response['Location'])
+
+
+class MultiTenantQueueAndRateLimitTests(APITestCase):
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    def test_route_task_prioritizes_manual_over_bulk(self):
+        from backend.celery import route_task
+
+        self.assertEqual(
+            route_task('campaigns.tasks.send_email_step', [], {'is_manual': True}, {}),
+            {'queue': 'fast', 'routing_key': 'fast'},
+        )
+        self.assertEqual(
+            route_task('campaigns.tasks.send_email_step', [], {'priority': 'fast'}, {}),
+            {'queue': 'fast', 'routing_key': 'fast'},
+        )
+        self.assertEqual(
+            route_task('campaigns.tasks.send_email_step', [], {}, {}),
+            {'queue': 'bulk', 'routing_key': 'bulk'},
+        )
+        self.assertEqual(
+            route_task('campaigns.tasks.process_active_leads', [], {}, {}),
+            {'queue': 'bulk', 'routing_key': 'bulk'},
+        )
+
+    def test_org_rate_limit_isolates_tenants(self):
+        from django.test import override_settings
+        from campaigns.tasks import _check_org_email_rate_limit
+
+        with override_settings(ORG_EMAIL_RATE_LIMIT=2, ORG_EMAIL_RATE_WINDOW_SECONDS=60):
+            # Tenant A hits its limit of 2
+            self.assertTrue(_check_org_email_rate_limit(101))
+            self.assertTrue(_check_org_email_rate_limit(101))
+            self.assertFalse(_check_org_email_rate_limit(101))
+
+            # Tenant B is unaffected
+            self.assertTrue(_check_org_email_rate_limit(202))
+            self.assertTrue(_check_org_email_rate_limit(202))
