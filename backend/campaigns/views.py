@@ -13,6 +13,7 @@ from django.views.decorators.csrf import csrf_exempt
 
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
+from users.permissions import IsEmailVerified
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
@@ -402,7 +403,7 @@ class SequenceStepViewSet(viewsets.ModelViewSet):
         serializer.save(campaign=campaign, organization=self.request.user.organization)
 
 class EmailTemplateViewSet(viewsets.ModelViewSet):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsEmailVerified]
     serializer_class = EmailTemplateSerializer
     queryset = EmailTemplate.objects.all()
 

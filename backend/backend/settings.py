@@ -267,7 +267,12 @@ ENABLE_AUTO_BOUNCE_DETECTION = os.getenv(
 LAUNCH_IMMEDIATE_PASSES = int(os.getenv('LAUNCH_IMMEDIATE_PASSES', '1' if DEBUG else '0'))
 
 # Email backend (console for dev)
-EMAIL_BACKEND = 'django.core.mail.backends.console.EmailBackend'
+EMAIL_BACKEND = os.getenv(
+    'EMAIL_BACKEND',
+    'django.core.mail.backends.console.EmailBackend'
+    if DEBUG
+    else 'django.core.mail.backends.smtp.EmailBackend',
+)
 
 # ─── Google OAuth2 / Gmail API ─────────────────────
 BACKEND_BASE_URL = os.getenv(
