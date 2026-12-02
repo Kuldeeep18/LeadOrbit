@@ -96,6 +96,36 @@ class LeadImportTests(APITestCase):
         self.assertEqual(job.error_log[0]['error'], 'Invalid email format')
         self.assertEqual(job.error_log[1]['error'], 'Missing email address')
 
+    def test_import_placeholder_phone_is_not_saved_as_plus(self):
+        csv_data = (
+            "email,first_name,phone\n"
+            "na@example.com,NoPhone,N/A\n"
+            "dashes@example.com,Dashes,---\n"
+            "unknown@example.com,Unknown,unknown\n"
+        )
+        import_leads_from_csv(csv_data, str(self.organization.id))
+        for email in ('na@example.com', 'dashes@example.com', 'unknown@example.com'):
+            lead = Lead.objects.get(organization=self.organization, email=email)
+            self.assertIsNone(lead.phone)
+
+    def test_import_ten_digit_phone_gets_india_prefix(self):
+        csv_data = (
+            "email,first_name,phone\n"
+            "ten@example.com,Ten,9876543210\n"
+        )
+        import_leads_from_csv(csv_data, str(self.organization.id))
+        lead = Lead.objects.get(organization=self.organization, email='ten@example.com')
+        self.assertEqual(lead.phone, '+919876543210')
+
+    def test_import_international_phone_is_normalized(self):
+        csv_data = (
+            "email,first_name,phone\n"
+            "intl@example.com,Intl,+1 (555) 123-4567\n"
+        )
+        import_leads_from_csv(csv_data, str(self.organization.id))
+        lead = Lead.objects.get(organization=self.organization, email='intl@example.com')
+        self.assertEqual(lead.phone, '+15551234567')
+
 
 class LeadIsolationAPITests(APITestCase):
     def setUp(self):
