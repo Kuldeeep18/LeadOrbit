@@ -8,7 +8,7 @@ from django.core import signing
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.mail import send_mail
 from .models import User
-from .permissions import IsOrgAdmin
+from .permissions import IsEmailVerified, IsOrgAdmin
 from .serializers import UserSerializer, RegisterSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
 
@@ -25,7 +25,7 @@ def generate_email_verification_token(user):
 
 def send_verification_email(user):
     token = generate_email_verification_token(user)
-    frontend_base = getattr(settings, 'FRONTEND_URL', 'http://127.0.0.1:8080').rstrip('/')
+    frontend_base = getattr(settings, 'FRONTEND_BASE_URL', 'http://127.0.0.1:8080').rstrip('/')
     verify_url = f"{frontend_base}/email-verification.html?token={token}"
     send_mail(
         subject='Verify your LeadOrbit email address',
@@ -126,7 +126,7 @@ class AuthViewSet(viewsets.GenericViewSet):
             status=status.HTTP_200_OK,
         )
 
-    @action(detail=False, methods=['get', 'patch'], permission_classes=[IsAuthenticated])
+    @action(detail=False, methods=['get', 'patch'], permission_classes=[IsAuthenticated, IsEmailVerified])
     def me(self, request):
         if request.method == 'PATCH':
             payload = request.data or {}
