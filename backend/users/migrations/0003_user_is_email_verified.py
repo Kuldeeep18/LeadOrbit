@@ -3,6 +3,11 @@
 from django.db import migrations, models
 
 
+def mark_existing_users_verified(apps, schema_editor):
+    User = apps.get_model('users', 'User')
+    User.objects.update(is_email_verified=True)
+
+
 class Migration(migrations.Migration):
 
     dependencies = [
@@ -15,4 +20,5 @@ class Migration(migrations.Migration):
             name='is_email_verified',
             field=models.BooleanField(default=False),
         ),
+        migrations.RunPython(mark_existing_users_verified, migrations.RunPython.noop),
     ]
