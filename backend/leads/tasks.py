@@ -160,15 +160,23 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None):
         phone = _get_field(normalized_row, 'phone', 'phoneNumber', 'phone_number', 'mobile', 'phone number')
         custom_variables = _extract_custom_variables(row)
 
-        # Normalize phone to E.164 format (add +91 for 10-digit Indian numbers)
-        if phone and not phone.startswith('+'):
-            phone = re.sub(r'[^0-9]', '', phone)  # strip non-digits
-            if len(phone) == 10:
-                phone = '+91' + phone
-            elif len(phone) == 12 and phone.startswith('91'):
-                phone = '+' + phone
+        # Normalize phone to E.164 format (add +91 for 10-digit Indian numbers).
+        # A value with no digits at all (e.g. a "N/A" placeholder) stays empty
+        # so it is stored as None instead of a literal '+'.
+        if phone:
+            if phone.startswith('+'):
+                # Strip separators from an international number, keeping the
+                # leading '+' only when digits remain.
+                digits = re.sub(r'[^0-9]', '', phone)
+                phone = '+' + digits if digits else ''
             else:
-                phone = '+' + phone  # best-effort prefix
+                phone = re.sub(r'[^0-9]', '', phone)  # strip non-digits
+                if len(phone) == 10:
+                    phone = '+91' + phone
+                elif len(phone) == 12 and phone.startswith('91'):
+                    phone = '+' + phone
+                elif phone:
+                    phone = '+' + phone  # best-effort prefix
 
         try:
             # Create or update the Lead for this organization. Matching is case-insensitive
