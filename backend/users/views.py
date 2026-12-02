@@ -2,12 +2,40 @@ from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
+from django.conf import settings
 from django.contrib.auth.password_validation import validate_password
+from django.core import signing
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.mail import send_mail
 from .models import User
 from .permissions import IsOrgAdmin
 from .serializers import UserSerializer, RegisterSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
+
+EMAIL_VERIFICATION_SALT = 'email-verification'
+EMAIL_VERIFICATION_MAX_AGE = 60 * 60 * 24  # 24 hours
+
+
+def generate_email_verification_token(user):
+    return signing.dumps(
+        {'user_id': str(user.id), 'email': user.email},
+        salt=EMAIL_VERIFICATION_SALT,
+    )
+
+
+def send_verification_email(user):
+    token = generate_email_verification_token(user)
+    frontend_base = getattr(settings, 'FRONTEND_URL', 'http://127.0.0.1:8080').rstrip('/')
+    verify_url = f"{frontend_base}/email-verification.html?token={token}"
+    send_mail(
+        subject='Verify your LeadOrbit email address',
+        message=f'Click the link below to verify your email:\n\n{verify_url}',
+        from_email=getattr(settings, 'DEFAULT_FROM_EMAIL', 'noreply@leadorbit.local'),
+        recipient_list=[user.email],
+        fail_silently=True,
+    )
+    return token
+
 
 class AuthViewSet(viewsets.GenericViewSet):
     @action(detail=False, methods=['post'], permission_classes=[AllowAny])
@@ -15,6 +43,7 @@ class AuthViewSet(viewsets.GenericViewSet):
         serializer = RegisterSerializer(data=request.data)
         if serializer.is_valid():
             user = serializer.save()
+            send_verification_email(user)
             refresh = RefreshToken.for_user(user)
             return Response({
                 'user': UserSerializer(user).data,
@@ -22,6 +51,44 @@ class AuthViewSet(viewsets.GenericViewSet):
                 'access': str(refresh.access_token),
             }, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    @action(
+        detail=False,
+        methods=['get'],
+        url_path=r'verify-email/(?P<token>[^/]+)',
+        permission_classes=[AllowAny],
+    )
+    def verify_email(self, request, token=None):
+        try:
+            payload = signing.loads(
+                token,
+                salt=EMAIL_VERIFICATION_SALT,
+                max_age=EMAIL_VERIFICATION_MAX_AGE,
+            )
+        except (signing.SignatureExpired, signing.BadSignature):
+            return Response(
+                {'detail': 'Invalid or expired verification token.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        user = User.objects.filter(
+            id=payload.get('user_id'),
+            email=payload.get('email'),
+        ).first()
+        if not user:
+            return Response(
+                {'detail': 'Invalid or expired verification token.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not user.is_email_verified:
+            user.is_email_verified = True
+            user.save(update_fields=['is_email_verified'])
+
+        return Response(
+            {'detail': 'Email verified successfully.', 'is_email_verified': True},
+            status=status.HTTP_200_OK,
+        )
 
     @action(detail=False, methods=['get', 'patch'], permission_classes=[IsAuthenticated])
     def me(self, request):

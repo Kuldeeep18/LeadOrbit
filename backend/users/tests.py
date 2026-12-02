@@ -206,3 +206,49 @@ class RegistrationAndLoginTests(APITestCase):
         )
 
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+
+class EmailVerificationFlowTests(APITestCase):
+    def test_full_email_verification_flow(self):
+        from django.core import mail
+        from django.test import override_settings
+        from users.models import User
+
+        with override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend'):
+            reg_res = self.client.post(
+                '/api/v1/auth/register/',
+                {
+                    'email': 'verifyme@example.com',
+                    'password': 'StrongPassword123!',
+                    'organization_name': 'Verify Org',
+                },
+                format='json',
+            )
+        self.assertEqual(reg_res.status_code, 201)
+        self.assertFalse(reg_res.data['user']['is_email_verified'])
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn('token=', mail.outbox[0].body)
+
+        token = mail.outbox[0].body.split('token=')[1].strip()
+        access_token = reg_res.data['access']
+
+        # Unverified user is blocked from protected API endpoints
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {access_token}')
+        blocked_res = self.client.get('/api/v1/leads/')
+        self.assertEqual(blocked_res.status_code, 403)
+
+        # Verify email with signed token
+        verify_res = self.client.get(f'/api/v1/auth/verify-email/{token}/')
+        self.assertEqual(verify_res.status_code, 200)
+        self.assertTrue(verify_res.data['is_email_verified'])
+
+        user = User.objects.get(email='verifyme@example.com')
+        self.assertTrue(user.is_email_verified)
+
+        # Verified user can now access protected API endpoints
+        allowed_res = self.client.get('/api/v1/leads/')
+        self.assertEqual(allowed_res.status_code, 200)
+
+    def test_invalid_verification_token_returns_400(self):
+        res = self.client.get('/api/v1/auth/verify-email/invalid-token/')
+        self.assertEqual(res.status_code, 400)
