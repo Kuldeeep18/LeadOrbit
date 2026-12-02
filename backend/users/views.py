@@ -43,6 +43,9 @@ class AuthViewSet(viewsets.GenericViewSet):
         serializer = RegisterSerializer(data=request.data)
         if serializer.is_valid():
             user = serializer.save()
+            if user.is_email_verified:
+                user.is_email_verified = False
+                user.save(update_fields=['is_email_verified'])
             send_verification_email(user)
             refresh = RefreshToken.for_user(user)
             return Response({
