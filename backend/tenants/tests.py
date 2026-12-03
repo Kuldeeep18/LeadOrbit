@@ -49,3 +49,45 @@ class RateLimitMiddlewareTests(TestCase):
     def test_zero_disables_the_limit(self):
         for _ in range(5):
             self.assertNotEqual(self.client.get('/api/v1/').status_code, 429)
+
+
+class RedisRateLimitMiddlewareTests(TestCase):
+    def setUp(self):
+        from django.core.cache import cache
+        from tenants.security import RateLimitMiddleware
+        cache.clear()
+        RateLimitMiddleware._requests.clear()
+
+    def test_per_endpoint_rate_limits(self):
+        from django.test import RequestFactory, override_settings
+        from tenants.security import RateLimitMiddleware
+
+        rf = RequestFactory()
+        mw = RateLimitMiddleware(lambda req: None)
+
+        with override_settings(API_RATE_LIMIT_PER_MINUTE=5, AUTH_RATE_LIMIT_PER_MINUTE=2):
+            # Auth endpoint hits stricter limit of 2
+            self.assertIsNone(mw.process_request(rf.post('/api/v1/token/')))
+            self.assertIsNone(mw.process_request(rf.post('/api/v1/token/')))
+            blocked = mw.process_request(rf.post('/api/v1/token/'))
+            self.assertIsNotNone(blocked)
+            self.assertEqual(blocked.status_code, 429)
+
+            # General API endpoint still has its own quota
+            self.assertIsNone(mw.process_request(rf.get('/api/v1/leads/')))
+
+    def test_graceful_fallback_when_cache_unavailable(self):
+        from unittest.mock import patch
+        from django.test import RequestFactory, override_settings
+        from tenants.security import RateLimitMiddleware
+
+        rf = RequestFactory()
+        mw = RateLimitMiddleware(lambda req: None)
+
+        with override_settings(API_RATE_LIMIT_PER_MINUTE=2):
+            with patch('tenants.security.cache.add', side_effect=ConnectionError('Redis down')):
+                self.assertIsNone(mw.process_request(rf.get('/api/v1/leads/')))
+                self.assertIsNone(mw.process_request(rf.get('/api/v1/leads/')))
+                blocked = mw.process_request(rf.get('/api/v1/leads/'))
+                self.assertIsNotNone(blocked)
+                self.assertEqual(blocked.status_code, 429)
