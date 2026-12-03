@@ -29,3 +29,16 @@ class IsOrgAdmin(RolePermission):
 class IsOrgManager(RolePermission):
     allowed_roles = frozenset({User.ROLE_ADMIN, User.ROLE_MANAGER})
     message = 'Only organization admins or managers can perform this action.'
+
+
+class IsEmailVerified(BasePermission):
+    """Restrict API access until the user's email address is verified."""
+
+    message = 'Please verify your email address before accessing this resource.'
+
+    def has_permission(self, request, view):
+        return bool(
+            request.user
+            and request.user.is_authenticated
+            and getattr(request.user, 'is_email_verified', False)
+        )
