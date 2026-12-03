@@ -543,7 +543,7 @@ class DashboardAnalyticsView(APIView):
     Returns high-level aggregated metrics for the analytics page.
     Accepts ?days=N query param (default 30).
     """
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsEmailVerified]
 
     def get(self, request, *args, **kwargs):
         from django.utils import timezone
