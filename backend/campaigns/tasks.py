@@ -7,7 +7,7 @@ from bs4 import BeautifulSoup
 from celery import shared_task
 from django.conf import settings as django_settings
 from django.core.cache import cache
-from django.db.models import Q
+from django.db.models import F, Q
 from django.utils import timezone
 
 from .ai import personalize_email
@@ -25,7 +25,7 @@ from .mailbox_service import (
     send_smtp_email,
 )
 from .notifications import notify_email_bounced
-from .models import Campaign, CampaignLead, ConnectedEmailAccount, SequenceStep
+from .models import Campaign, CampaignLead, ConnectedEmailAccount, DailySendCount, SequenceStep
 from .utils import generate_click_token
 from leads.models import BlockedDomain, normalize_domain
 
@@ -609,6 +609,37 @@ def _check_org_email_rate_limit(organization_id, campaign_id=None):
     return count <= limit
 
 
+def _reserve_daily_send(organization):
+    """
+    Take one email from the organization's budget for today (all campaigns combined).
+
+    Returns True when the send may go ahead and False once the daily limit is reached.
+    The conditional UPDATE is atomic, so two workers can never both take the last slot.
+    """
+    today = timezone.now().date()
+    DailySendCount.objects.get_or_create(organization=organization, date=today)
+    taken = DailySendCount.objects.filter(
+        organization=organization,
+        date=today,
+        count__lt=organization.global_daily_send_limit,
+    ).update(count=F('count') + 1)
+    return taken == 1
+
+
+def _release_daily_send(organization):
+    """Give back a slot taken by _reserve_daily_send when the email was not actually sent."""
+    DailySendCount.objects.filter(
+        organization=organization,
+        date=timezone.now().date(),
+        count__gt=0,
+    ).update(count=F('count') - 1)
+
+
+def _start_of_next_day(now=None):
+    now = now or timezone.now()
+    return (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
 @shared_task(bind=True, max_retries=5)
 def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=None):
     """
@@ -660,6 +691,16 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
             )
             return
 
+        organization = clead.campaign.organization
+        if not _reserve_daily_send(organization):
+            clead.next_execution_time = _start_of_next_day()
+            clead.save(update_fields=['next_execution_time'])
+            logger.info(
+                f"Daily send limit ({organization.global_daily_send_limit}) reached for "
+                f"organization {organization.id}; deferring {clead.lead.email} to tomorrow."
+            )
+            return
+
         subject, body = personalize_email(step.template_subject, step.template_body, clead.lead)
         # Always convert builder text to HTML; tracking is an independent campaign setting.
         body = plain_text_to_html(body)
@@ -693,6 +734,8 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                 clead.save(update_fields=['last_sent_message_id'])
             except Exception as send_err:
                 logger.error(f"Email send failed for {clead.lead.email}: {send_err}")
+                # The email was not sent, so it must not use up today's limit.
+                _release_daily_send(organization)
                 # Restore next_execution_time so the lead can be retried later.
                 clead.next_execution_time = timezone.now() + timedelta(minutes=15)
                 clead.save(update_fields=['next_execution_time'])
