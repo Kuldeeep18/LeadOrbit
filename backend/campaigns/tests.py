@@ -14,7 +14,7 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from campaigns.models import Campaign, CampaignLead, ConnectedEmailAccount, SequenceStep
+from campaigns.models import Campaign, CampaignLead, ConnectedEmailAccount, DailySendCount, SequenceStep
 from campaigns.fields import decrypt_mailbox_credential, encrypt_mailbox_credential
 from campaigns.ai import personalize_email
 from campaigns.email_rendering import html_to_text, plain_text_to_html
@@ -23,6 +23,7 @@ from campaigns.mailbox_service import find_imap_bounce_candidates, send_smtp_ema
 from campaigns.tasks import (
     _execute_condition_event_step,
     _execute_condition_reply_step,
+    _reserve_daily_send,
     check_imap_bounces,
     _get_campaign_steps,
     poll_gmail_for_replies,
@@ -104,6 +105,96 @@ class CampaignWorkflowTests(APITestCase):
             next_execution_time=timezone.now() - timedelta(minutes=1),
         )
         return campaign, campaign_lead, step
+
+    def _send_with_mocks(self, campaign_lead, step, send_result='message-id'):
+        side_effect = send_result if isinstance(send_result, Exception) else None
+        return_value = None if side_effect else send_result
+        with patch(
+            'campaigns.tasks.personalize_email', return_value=('Subject', 'Body'),
+        ), patch(
+            'campaigns.tasks.send_gmail', return_value=return_value, side_effect=side_effect,
+        ) as send_email:
+            send_email_step(campaign_lead.id, step.id)
+        return send_email
+
+    def _daily_count(self, organization=None):
+        row = DailySendCount.objects.filter(
+            organization=organization or self.organization, date=timezone.now().date(),
+        ).first()
+        return row.count if row else 0
+
+    def test_organization_daily_send_limit_defaults_to_1000(self):
+        self.assertEqual(Organization.objects.create(name='Fresh org').global_daily_send_limit, 1000)
+
+    def test_reserve_daily_send_stops_at_the_limit(self):
+        self.organization.global_daily_send_limit = 2
+        self.organization.save(update_fields=['global_daily_send_limit'])
+
+        results = [_reserve_daily_send(self.organization) for _ in range(3)]
+
+        self.assertEqual(results, [True, True, False])
+        self.assertEqual(self._daily_count(), 2)
+
+    def test_daily_limit_is_shared_by_all_campaigns_of_the_organization(self):
+        self.organization.global_daily_send_limit = 2
+        self.organization.save(update_fields=['global_daily_send_limit'])
+        leads = [
+            self._create_tracking_campaign_lead(f'Limit {n}', f'limit-{n}@recipient.test', {})
+            for n in 'ABC'
+        ]
+
+        sent = [self._send_with_mocks(clead, step).called for _, clead, step in leads]
+
+        self.assertEqual(sent, [True, True, False])
+        _, blocked_lead, blocked_step = leads[2]
+        blocked_lead.refresh_from_db()
+        self.assertEqual(blocked_lead.status, 'ACTIVE')
+        self.assertEqual(blocked_lead.current_step_id, blocked_step.id)
+        tomorrow = timezone.now().date() + timedelta(days=1)
+        self.assertEqual(blocked_lead.next_execution_time.date(), tomorrow)
+        self.assertEqual(blocked_lead.next_execution_time.hour, 0)
+
+    def test_deferred_lead_is_sent_when_a_new_day_starts(self):
+        self.organization.global_daily_send_limit = 1
+        self.organization.save(update_fields=['global_daily_send_limit'])
+        DailySendCount.objects.create(
+            organization=self.organization,
+            date=timezone.now().date() - timedelta(days=1),
+            count=1,
+        )
+        _, clead, step = self._create_tracking_campaign_lead('Next day', 'next-day@recipient.test', {})
+
+        self.assertTrue(self._send_with_mocks(clead, step).called)
+        self.assertEqual(self._daily_count(), 1)
+
+    def test_daily_limit_is_counted_per_organization(self):
+        self.organization.global_daily_send_limit = 1
+        self.organization.save(update_fields=['global_daily_send_limit'])
+        full_org = Organization.objects.create(name='Full org', global_daily_send_limit=1)
+        quiet_org = Organization.objects.create(name='Quiet org', global_daily_send_limit=5)
+        today = timezone.now().date()
+        DailySendCount.objects.create(organization=full_org, date=today, count=1)
+        DailySendCount.objects.create(organization=quiet_org, date=today, count=0)
+        _, clead, step = self._create_tracking_campaign_lead('Own org', 'own-org@recipient.test', {})
+
+        self.assertTrue(self._send_with_mocks(clead, step).called)
+        self.assertEqual(self._daily_count(), 1)
+        self.assertEqual(self._daily_count(full_org), 1)
+        self.assertEqual(self._daily_count(quiet_org), 0)
+
+    def test_failed_send_does_not_use_up_the_daily_limit(self):
+        self.organization.global_daily_send_limit = 1
+        self.organization.save(update_fields=['global_daily_send_limit'])
+        _, clead, step = self._create_tracking_campaign_lead('Failing', 'failing@recipient.test', {})
+
+        self._send_with_mocks(clead, step, send_result=RuntimeError('smtp down'))
+
+        self.assertEqual(self._daily_count(), 0)
+        clead.refresh_from_db()
+        clead.next_execution_time = timezone.now() - timedelta(minutes=1)
+        clead.save(update_fields=['next_execution_time'])
+        self.assertTrue(self._send_with_mocks(clead, step).called)
+        self.assertEqual(self._daily_count(), 1)
 
     def test_send_email_step_only_rewrites_links_when_click_tracking_enabled(self):
         cases = (

@@ -152,3 +152,19 @@ class CampaignLead(TenantModel):
 
     def __str__(self):
         return f"{self.lead.email} in {self.campaign.name}"
+
+class DailySendCount(TenantModel):
+    """How many emails an organization has sent on one day, all campaigns combined."""
+    date = models.DateField()
+    count = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['organization', 'date'],
+                name='unique_daily_send_count_per_organization',
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.organization_id} {self.date}: {self.count}"
