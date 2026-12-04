@@ -1275,6 +1275,47 @@
   </div>
 </div>
 
+<div class="modal fade" id="activationErrorModal" tabindex="-1" aria-labelledby="activationErrorModalLabel" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="activationErrorModalLabel">
+          <i class="bi bi-exclamation-triangle-fill text-danger me-2" aria-hidden="true"></i>
+          Cannot Activate
+        </h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        Cannot activate campaign with no sequence steps.
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="modal fade" id="activationWarningModal" tabindex="-1" aria-labelledby="activationWarningModalLabel" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="activationWarningModalLabel">
+          <i class="bi bi-exclamation-triangle-fill text-warning me-2" aria-hidden="true"></i>
+          Confirm Activation
+        </h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        You are activating a campaign with 0 leads. Are you sure?
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
+        <button type="button" class="btn btn-primary" id="confirm-activation-btn">Yes, activate</button>
+      </div>
+    </div>
+  </div>
+</div>
+
     <script type="module" src="/main.js"></script>
     <script type="module">
         import { fetchWithAuth } from './api.js';
@@ -2734,6 +2775,33 @@ return data;
         }
 
         statusToggle.addEventListener('click', function () {
+            if (this.classList.contains('off')) {
+                if (steps.length === 0) {
+                    bootstrap.Modal.getOrCreateInstance(
+                        document.getElementById('activationErrorModal')
+                    ).show();
+                    return;
+                }
+
+                if (selectedLeadIds.size === 0) {
+                    const warningModal = bootstrap.Modal.getOrCreateInstance(
+                        document.getElementById('activationWarningModal')
+                    );
+                    const confirmButton = document.getElementById('confirm-activation-btn');
+
+                    confirmButton.onclick = () => {
+                        warningModal.hide();
+                        this.classList.remove('off');
+                        this.classList.add('on');
+                        updateStatusToggleTooltip();
+                        if (activeTab === 'launch') renderLaunchTab();
+                    };
+
+                    warningModal.show();
+                    return;
+                }
+            }
+
             this.classList.toggle('on');
             this.classList.toggle('off');
             updateStatusToggleTooltip();
