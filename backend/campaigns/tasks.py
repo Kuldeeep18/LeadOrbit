@@ -64,7 +64,7 @@ def _is_safe_outgoing_webhook_url(url):
         return False
 
 
-@shared_task(bind=True, max_retries=2)
+@shared_task(bind=True, max_retries=3)
 def dispatch_outgoing_webhook(self, org_id, event_type, payload):
     """POST a signed campaign event to the organization's configured webhook."""
     try:
@@ -113,7 +113,7 @@ def dispatch_outgoing_webhook(self, org_id, event_type, payload):
         )
     except (requests.ConnectionError, requests.Timeout) as exc:
         logger.warning(
-            "Outgoing webhook connection failed for organization %s (attempt %s/3)",
+            "Outgoing webhook connection failed for organization %s (attempt %s/4)",
             org_id,
             self.request.retries + 1,
         )
