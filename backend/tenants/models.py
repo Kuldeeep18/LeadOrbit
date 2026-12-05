@@ -13,6 +13,8 @@ class Organization(models.Model):
         default=1000,
         help_text="Maximum emails sent per day across all campaigns of this organization",
     )
+    webhook_url = models.URLField(blank=True, default='')
+    webhook_secret = models.CharField(max_length=128, blank=True, default='')
 
     def __str__(self):
         return self.name
