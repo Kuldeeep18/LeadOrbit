@@ -94,6 +94,7 @@ class OutgoingWebhookDispatcherTests(TestCase):
                 throw=False,
             )
 
-        post.assert_called_once()
+        # Eager mode immediately executes one retry before surfacing Retry.
+        self.assertEqual(post.call_count, 2)
         self.assertEqual(dispatch_outgoing_webhook.max_retries, 3)
 
