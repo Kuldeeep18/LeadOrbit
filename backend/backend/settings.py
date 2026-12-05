@@ -203,6 +203,10 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'campaigns.tasks.poll_gmail_for_replies',
         'schedule': 300.0,
     },
+    'verify-oauth-tokens-health-daily': {
+        'task': 'campaigns.tasks.verify_oauth_tokens_health',
+        'schedule': 86400.0,
+    },
 }
 
 # SimpleJWT Configuration
