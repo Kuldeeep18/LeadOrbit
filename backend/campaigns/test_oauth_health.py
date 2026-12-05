@@ -16,6 +16,7 @@ class OAuthTokenHealthTests(TestCase):
             email="owner@example.test",
             password="StrongPass123!",
             organization=self.organization,
+            role='ADMIN',
         )
         self.account = ConnectedEmailAccount.objects.create(
             organization=self.organization,
@@ -59,9 +60,8 @@ class OAuthTokenHealthTests(TestCase):
         profile_request = MagicMock()
         build_service_mock.return_value.users.return_value.getProfile.return_value = profile_request
         self.account.oauth_health_status = "DISCONNECTED"
-        self.account.oauth_health_notified_at = __import__(
-            "django.utils.timezone", fromlist=["now"]
-        ).now()
+        from django.utils import timezone
+        self.account.oauth_health_notified_at = timezone.now()
         self.account.save(update_fields=["oauth_health_status", "oauth_health_notified_at"])
 
         result = verify_oauth_tokens_health()
