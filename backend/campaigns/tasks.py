@@ -13,6 +13,7 @@ from bs4 import BeautifulSoup
 from celery import shared_task
 from django.conf import settings as django_settings
 from django.core.cache import cache
+from django.db import transaction
 from django.db.models import F, Q
 from django.utils import timezone
 
@@ -580,19 +581,24 @@ def _handle_detected_campaign_reply(clead, now=None):
     first_detected_reply = clead.last_replied_at is None
     clead.last_replied_at = now
     update_fields = ['last_replied_at']
-    if first_detected_reply:
-        from django.db import transaction
-        transaction.on_commit(lambda: _queue_outgoing_webhook(clead, 'lead.replied', now=now))
+
+    def queue_first_reply_event():
+        if first_detected_reply:
+            transaction.on_commit(
+                lambda: _queue_outgoing_webhook(clead, 'lead.replied', now=now)
+            )
 
     has_reply_yes_branch = _campaign_has_condition_reply_yes_branch(clead.campaign)
 
     if clead.current_step and clead.current_step.channel_type == 'CONDITION_REPLY':
         clead.save(update_fields=update_fields)
+        queue_first_reply_event()
         _execute_condition_reply_step(clead, clead.current_step, now=now)
         return
 
     if has_reply_yes_branch:
         clead.save(update_fields=update_fields)
+        queue_first_reply_event()
 
         # Recover leads that were closed before the reply was detected.
         if clead.status in {'FINISHED', 'REPLIED'}:
@@ -618,6 +624,7 @@ def _handle_detected_campaign_reply(clead, now=None):
         clead.next_execution_time = None
         update_fields.extend(['status', 'current_step', 'next_execution_time'])
         clead.save(update_fields=update_fields)
+        queue_first_reply_event()
         _maybe_mark_campaign_completed(clead.campaign)
         return
 
@@ -627,6 +634,7 @@ def _handle_detected_campaign_reply(clead, now=None):
         clead.status = 'ACTIVE'
         update_fields.append('status')
     clead.save(update_fields=update_fields)
+    queue_first_reply_event()
 
 
 def _domain_lookup_candidates(domain):
