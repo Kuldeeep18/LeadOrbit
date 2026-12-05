@@ -128,9 +128,9 @@ def dispatch_outgoing_webhook(self, org_id, event_type, payload):
             exc=error,
             countdown=2 ** (self.request.retries + 1),
         )
-    if response.status_code >= 400:
+    if response.status_code >= 300:
         logger.warning(
-            "Outgoing webhook rejected by endpoint for organization %s (HTTP %s)",
+            "Outgoing webhook did not receive a successful response for organization %s (HTTP %s)",
             org_id,
             response.status_code,
         )
