@@ -93,7 +93,7 @@ class OutgoingWebhookDispatcherTests(TestCase):
         )
 
         self.assertTrue(result.failed())
-        self.assertEqual(post.call_count, 3)
+        self.assertEqual(post.call_count, 4)
 
 
 
