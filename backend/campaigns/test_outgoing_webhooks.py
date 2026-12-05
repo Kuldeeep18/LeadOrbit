@@ -3,6 +3,7 @@ import hmac
 import json
 from unittest.mock import Mock, patch
 
+import requests
 from django.test import TestCase
 
 from campaigns.tasks import dispatch_outgoing_webhook
@@ -79,7 +80,7 @@ class OutgoingWebhookDispatcherTests(TestCase):
 
     @patch(
         "campaigns.tasks.requests.post",
-        side_effect=__import__("requests").ConnectionError("connection refused"),
+        side_effect=requests.ConnectionError("connection refused"),
     )
     def test_retries_connection_failures_up_to_three_attempts(self, post):
         result = dispatch_outgoing_webhook.apply(
