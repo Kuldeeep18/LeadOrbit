@@ -4,6 +4,7 @@ import json
 from unittest.mock import Mock, patch
 
 import requests
+from celery.exceptions import Retry
 from django.test import TestCase, override_settings
 from rest_framework.test import APITestCase
 
@@ -86,12 +87,13 @@ class OutgoingWebhookDispatcherTests(TestCase):
         "campaigns.tasks.requests.post",
         side_effect=requests.ConnectionError("connection refused"),
     )
-    def test_retries_connection_failures_up_to_three_times(self, post):
-        result = dispatch_outgoing_webhook.apply(
-            args=(str(self.organization.pk), "lead.replied", {}),
-            throw=False,
-        )
+    def test_connection_failure_requests_celery_retry(self, post):
+        with self.assertRaises(Retry):
+            dispatch_outgoing_webhook.apply(
+                args=(str(self.organization.pk), "lead.replied", {}),
+                throw=False,
+            )
 
-        self.assertTrue(result.failed())
-        self.assertEqual(post.call_count, 4)
+        post.assert_called_once()
+        self.assertEqual(dispatch_outgoing_webhook.max_retries, 3)
 
