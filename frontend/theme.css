@@ -748,6 +748,11 @@ body.auth-page {
     color: var(--completed-fg);
 }
 
+.status-pill.STALE {
+    background: var(--paused-bg);
+    color: var(--paused-fg);
+}
+
 .campaign-metrics {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));

@@ -1275,6 +1275,47 @@
   </div>
 </div>
 
+<div class="modal fade" id="activationErrorModal" tabindex="-1" aria-labelledby="activationErrorModalLabel" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="activationErrorModalLabel">
+          <i class="bi bi-exclamation-triangle-fill text-danger me-2" aria-hidden="true"></i>
+          Cannot Activate
+        </h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        Cannot activate campaign with no sequence steps.
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="modal fade" id="activationWarningModal" tabindex="-1" aria-labelledby="activationWarningModalLabel" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="activationWarningModalLabel">
+          <i class="bi bi-exclamation-triangle-fill text-warning me-2" aria-hidden="true"></i>
+          Confirm Activation
+        </h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        You are activating a campaign with 0 leads. Are you sure?
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
+        <button type="button" class="btn btn-primary" id="confirm-activation-btn">Yes, activate</button>
+      </div>
+    </div>
+  </div>
+</div>
+
     <script type="module" src="/main.js"></script>
     <script type="module">
         import { fetchWithAuth } from './api.js';
@@ -1933,6 +1974,33 @@ return data;
             return res.json();
         }
 
+        function conditionTrackingWarningText(stepType) {
+            if (
+                stepType === 'CONDITION_OPEN' &&
+                !document.getElementById('setting-track-opens').checked
+            ) {
+                return 'Open tracking is disabled in Campaign Settings. This condition will not detect opens.';
+            }
+
+            if (
+                stepType === 'CONDITION_CLICK' &&
+                !document.getElementById('setting-track-clicks').checked
+            ) {
+                return 'Click tracking is disabled in Campaign Settings. This condition will not detect clicks.';
+            }
+
+            return '';
+        }
+
+        function conditionTrackingWarningHtml(stepType) {
+            const warning = conditionTrackingWarningText(stepType);
+            if (!warning) return '';
+
+            return `<div class="alert alert-warning small py-2 px-2 mt-2 mb-0" role="alert">
+                <i class="bi bi-exclamation-triangle-fill me-1"></i>${warning}
+            </div>`;
+        }
+
         // ─── RENDER CANVAS ──────────────────
         function renderCanvas() {
             const canvas = document.getElementById('canvas');
@@ -2041,6 +2109,7 @@ return data;
                             <div class="node-icon ${info.cls}"><i class="bi ${info.icon}"></i></div>
                             <div class="flex-grow-1">
                                 <div class="node-label">${condLabel} within ${timeLabel}</div>
+                                ${conditionTrackingWarningHtml(step.type)}
                             </div>
                             <button class="btn btn-sm text-secondary p-0 ms-1" data-delete="${i}" title="Delete step"><i class="bi bi-x-lg"></i></button>
                         </div>
@@ -2452,6 +2521,7 @@ return data;
         function renderConditionEditor(panel, step) {
             const condName = step.type === 'CONDITION_OPEN' ? 'Opened email' :
                 step.type === 'CONDITION_REPLY' ? 'Replied to email' : 'Clicked link';
+            const trackingWarning = conditionTrackingWarningHtml(step.type);
             panel.innerHTML = `
                 <div class="d-flex align-items-center gap-2 mb-3">
                     <div class="node-icon condition"><i class="bi bi-signpost-split-fill"></i></div>
@@ -2460,6 +2530,7 @@ return data;
                         <div class="ep-subtitle">Branches based on lead behavior</div>
                     </div>
                 </div>
+                ${trackingWarning}
                 <div class="mb-3">
                     <div class="ep-label">Check within</div>
                     <select class="ep-input" id="ep-cond-time">
@@ -2704,6 +2775,33 @@ return data;
         }
 
         statusToggle.addEventListener('click', function () {
+            if (this.classList.contains('off')) {
+                if (steps.length === 0) {
+                    bootstrap.Modal.getOrCreateInstance(
+                        document.getElementById('activationErrorModal')
+                    ).show();
+                    return;
+                }
+
+                if (selectedLeadIds.size === 0) {
+                    const warningModal = bootstrap.Modal.getOrCreateInstance(
+                        document.getElementById('activationWarningModal')
+                    );
+                    const confirmButton = document.getElementById('confirm-activation-btn');
+
+                    confirmButton.onclick = () => {
+                        warningModal.hide();
+                        this.classList.remove('off');
+                        this.classList.add('on');
+                        updateStatusToggleTooltip();
+                        if (activeTab === 'launch') renderLaunchTab();
+                    };
+
+                    warningModal.show();
+                    return;
+                }
+            }
+
             this.classList.toggle('on');
             this.classList.toggle('off');
             updateStatusToggleTooltip();
@@ -2778,6 +2876,14 @@ updateCampaignIdDisplay();
                 const modal = new bootstrap.Modal(document.getElementById('campaignSettingsModal'));
                 modal.show();
             });
+
+            ['setting-track-opens', 'setting-track-clicks'].forEach(settingId => {
+                document.getElementById(settingId).addEventListener('change', () => {
+                    renderCanvas();
+                    if (selectedNodeIndex !== null) renderEditor();
+                });
+            });
+
             // Load connected accounts
             try {
                 const res = await fetchWithAuth('/connected-accounts/');

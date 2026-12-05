@@ -6,7 +6,8 @@ from datetime import timedelta
 from bs4 import BeautifulSoup
 from celery import shared_task
 from django.conf import settings as django_settings
-from django.db.models import Q
+from django.core.cache import cache
+from django.db.models import F, Q
 from django.utils import timezone
 
 from .ai import personalize_email
@@ -24,7 +25,7 @@ from .mailbox_service import (
     send_smtp_email,
 )
 from .notifications import notify_email_bounced
-from .models import CampaignLead, ConnectedEmailAccount, SequenceStep
+from .models import Campaign, CampaignLead, ConnectedEmailAccount, DailySendCount, SequenceStep
 from .utils import generate_click_token
 from leads.models import BlockedDomain, normalize_domain
 
@@ -104,6 +105,12 @@ def _campaign_has_condition_reply_yes_branch(campaign):
         if _find_branch_step_order(raw_steps, index + 1, 'yes'):
             return True
     return False
+
+
+def _campaign_stops_on_reply(campaign):
+    settings = campaign.settings if isinstance(campaign.settings, dict) else {}
+    # Fail safe: only an explicit boolean False disables stopping.
+    return settings.get('stop_on_reply', True) is not False
 
 
 def _activate_step(clead, step, now=None):
@@ -213,6 +220,41 @@ def _advance_to_next_step(clead, completed_step, now=None):
     _maybe_mark_campaign_completed(clead.campaign)
 
 
+def _advance_after_reply_without_yes_branch(clead, completed_step, now=None):
+    """
+    Continue after a positive reply condition without entering its no-reply branch.
+    """
+    now = now or timezone.now()
+    raw_steps = _get_campaign_raw_steps(clead.campaign)
+    condition_index = completed_step.step_order - 1
+    branch_step_orders = {
+        index + 1
+        for index, raw_step in enumerate(raw_steps)
+        if isinstance(raw_step, dict)
+        and _coerce_int(raw_step.get('condition_parent_index')) == condition_index
+        and str(raw_step.get('condition_branch') or '').strip().lower() in {'yes', 'no'}
+    }
+
+    next_step = next(
+        (
+            candidate
+            for candidate in _get_campaign_steps(clead.campaign)
+            if candidate.step_order > completed_step.step_order
+            and candidate.step_order not in branch_step_orders
+        ),
+        None,
+    )
+    if next_step:
+        _activate_step(clead, next_step, now=now)
+        return
+
+    clead.current_step = None
+    clead.next_execution_time = None
+    clead.status = 'FINISHED'
+    clead.save(update_fields=['current_step', 'next_execution_time', 'status'])
+    _maybe_mark_campaign_completed(clead.campaign)
+
+
 def _execute_non_email_step(clead, step, now=None):
     if step.channel_type == 'CONDITION_REPLY':
         _execute_condition_reply_step(clead, step, now=now)
@@ -301,8 +343,9 @@ def _execute_condition_click_step(clead, step, now=None):
 def _execute_condition_reply_step(clead, step, now=None):
     """
     CONDITION_REPLY behavior:
-    - If a reply to the last sent email is detected, mark lead as REPLIED and stop sequence.
-    - Otherwise, continue to the next step (no-reply path).
+    - Route detected replies through an explicit yes-branch when one exists.
+    - Otherwise, stop or continue according to the campaign's stop_on_reply setting.
+    - When no reply is detected, follow the configured no-reply path after its wait window.
     """
     now = now or timezone.now()
     raw_steps = _get_campaign_raw_steps(clead.campaign)
@@ -343,12 +386,19 @@ def _execute_condition_reply_step(clead, step, now=None):
             )
             return
 
-        clead.status = "REPLIED"
-        clead.current_step = None
-        clead.next_execution_time = None
-        clead.save(update_fields=['status', 'current_step', 'next_execution_time'])
-        logger.info(f"Reply condition matched for {clead.lead.email}; sequence stopped.")
-        _maybe_mark_campaign_completed(clead.campaign)
+        if _campaign_stops_on_reply(clead.campaign):
+            clead.status = "REPLIED"
+            clead.current_step = None
+            clead.next_execution_time = None
+            clead.save(update_fields=['status', 'current_step', 'next_execution_time'])
+            logger.info(f"Reply condition matched for {clead.lead.email}; sequence stopped.")
+            _maybe_mark_campaign_completed(clead.campaign)
+        else:
+            _advance_after_reply_without_yes_branch(clead, step, now=now)
+            logger.info(
+                f"Reply condition matched for {clead.lead.email}; "
+                "continuing because stop_on_reply is disabled."
+            )
         return
 
     # Respect the configured condition window (step.delay_minutes).
@@ -379,6 +429,63 @@ def _execute_condition_reply_step(clead, step, now=None):
     clead.save(update_fields=['current_step', 'next_execution_time', 'status'])
     _maybe_mark_campaign_completed(clead.campaign)
     return
+
+
+def _handle_detected_campaign_reply(clead, now=None):
+    """
+    Persist a detected reply and apply the campaign stop/branching policy.
+
+    A CONDITION_REPLY yes-branch takes precedence over stop_on_reply. Without
+    a yes-branch, disabling stop_on_reply leaves ordinary sequence scheduling
+    untouched.
+    """
+    now = now or timezone.now()
+    clead.last_replied_at = now
+    update_fields = ['last_replied_at']
+
+    has_reply_yes_branch = _campaign_has_condition_reply_yes_branch(clead.campaign)
+
+    if clead.current_step and clead.current_step.channel_type == 'CONDITION_REPLY':
+        clead.save(update_fields=update_fields)
+        _execute_condition_reply_step(clead, clead.current_step, now=now)
+        return
+
+    if has_reply_yes_branch:
+        clead.save(update_fields=update_fields)
+
+        # Recover leads that were closed before the reply was detected.
+        if clead.status in {'FINISHED', 'REPLIED'}:
+            condition_step = (
+                SequenceStep.objects.filter(
+                    campaign=clead.campaign,
+                    channel_type='CONDITION_REPLY',
+                )
+                .order_by('step_order')
+                .first()
+            )
+            if condition_step:
+                clead.current_step = condition_step
+                clead.status = 'ACTIVE'
+                clead.next_execution_time = now
+                clead.save(update_fields=['current_step', 'status', 'next_execution_time'])
+                _execute_condition_reply_step(clead, condition_step, now=now)
+        return
+
+    if _campaign_stops_on_reply(clead.campaign):
+        clead.status = 'REPLIED'
+        clead.current_step = None
+        clead.next_execution_time = None
+        update_fields.extend(['status', 'current_step', 'next_execution_time'])
+        clead.save(update_fields=update_fields)
+        _maybe_mark_campaign_completed(clead.campaign)
+        return
+
+    # Keep an enrolled lead eligible for the active sequence. For an already
+    # active lead, do not disturb its current step or scheduled execution time.
+    if clead.status == 'ENROLLED':
+        clead.status = 'ACTIVE'
+        update_fields.append('status')
+    clead.save(update_fields=update_fields)
 
 
 def _domain_lookup_candidates(domain):
@@ -444,6 +551,12 @@ def _mark_matching_account_leads_bounced(account, failed_recipients, now=None):
     return bounced
 
 
+def _campaign_tracking_enabled(campaign, setting_name):
+    """Return whether a campaign tracking setting is enabled (default: enabled)."""
+    settings = campaign.settings if isinstance(campaign.settings, dict) else {}
+    return bool(settings.get(setting_name, True))
+
+
 def rewrite_email_links(html_body, campaign_lead_id, step_id):
     """
     Parses the email body, finds all anchor tags, and replaces the href
@@ -475,8 +588,60 @@ def rewrite_email_links(html_body, campaign_lead_id, step_id):
     return str(soup)
 
 
-@shared_task
-def send_email_step(campaign_lead_id, step_id):
+def _check_org_email_rate_limit(organization_id, campaign_id=None):
+    """
+    Enforce a per-organization sliding/fixed-window email rate limit using Django's cache (Redis).
+    Returns True if the send is within quota, False if throttled.
+    """
+    limit = int(getattr(django_settings, 'ORG_EMAIL_RATE_LIMIT', 60))
+    window = int(getattr(django_settings, 'ORG_EMAIL_RATE_WINDOW_SECONDS', 60))
+    if limit <= 0 or window <= 0:
+        return True
+
+    scope_id = organization_id if organization_id is not None else f"campaign:{campaign_id}"
+    key = f"email_rate_limit:org:{scope_id}"
+    cache.add(key, 0, timeout=window)
+    try:
+        count = cache.incr(key)
+    except ValueError:
+        cache.set(key, 1, timeout=window)
+        count = 1
+    return count <= limit
+
+
+def _reserve_daily_send(organization):
+    """
+    Take one email from the organization's budget for today (all campaigns combined).
+
+    Returns True when the send may go ahead and False once the daily limit is reached.
+    The conditional UPDATE is atomic, so two workers can never both take the last slot.
+    """
+    today = timezone.now().date()
+    DailySendCount.objects.get_or_create(organization=organization, date=today)
+    taken = DailySendCount.objects.filter(
+        organization=organization,
+        date=today,
+        count__lt=organization.global_daily_send_limit,
+    ).update(count=F('count') + 1)
+    return taken == 1
+
+
+def _release_daily_send(organization):
+    """Give back a slot taken by _reserve_daily_send when the email was not actually sent."""
+    DailySendCount.objects.filter(
+        organization=organization,
+        date=timezone.now().date(),
+        count__gt=0,
+    ).update(count=F('count') - 1)
+
+
+def _start_of_next_day(now=None):
+    now = now or timezone.now()
+    return (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+@shared_task(bind=True, max_retries=5)
+def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=None):
     """
     Dispatch an email through the selected connected account or fall back to mock logging.
     """
@@ -502,6 +667,17 @@ def send_email_step(campaign_lead_id, step_id):
         if _skip_blocked_domain_lead(clead):
             return
 
+        if not _check_org_email_rate_limit(clead.campaign.organization_id, clead.campaign_id):
+            logger.warning(
+                f"Rate limit exceeded for organization {clead.campaign.organization_id}; "
+                f"deferring email to {clead.lead.email}"
+            )
+            if not getattr(django_settings, 'CELERY_TASK_ALWAYS_EAGER', False):
+                window = int(getattr(django_settings, 'ORG_EMAIL_RATE_WINDOW_SECONDS', 60))
+                target_queue = 'fast' if (is_manual or priority == 'fast') else 'bulk'
+                raise self.retry(countdown=min(window, 10), queue=target_queue)
+            return
+
         # Atomic guard: claim this send by nullifying next_execution_time.
         # Only one concurrent caller can win; prevents duplicate sends.
         claimed = CampaignLead.objects.filter(
@@ -515,9 +691,21 @@ def send_email_step(campaign_lead_id, step_id):
             )
             return
 
+        organization = clead.campaign.organization
+        if not _reserve_daily_send(organization):
+            clead.next_execution_time = _start_of_next_day()
+            clead.save(update_fields=['next_execution_time'])
+            logger.info(
+                f"Daily send limit ({organization.global_daily_send_limit}) reached for "
+                f"organization {organization.id}; deferring {clead.lead.email} to tomorrow."
+            )
+            return
+
         subject, body = personalize_email(step.template_subject, step.template_body, clead.lead)
-        # Builder bodies are plain text; keep their line breaks and make URLs clickable (and tracked).
-        body = rewrite_email_links(plain_text_to_html(body), campaign_lead_id, step_id)
+        # Always convert builder text to HTML; tracking is an independent campaign setting.
+        body = plain_text_to_html(body)
+        if _campaign_tracking_enabled(clead.campaign, 'track_clicks'):
+            body = rewrite_email_links(body, campaign_lead_id, step_id)
 
         account = clead.campaign.connected_account
         if account:
@@ -546,12 +734,16 @@ def send_email_step(campaign_lead_id, step_id):
                 clead.save(update_fields=['last_sent_message_id'])
             except Exception as send_err:
                 logger.error(f"Email send failed for {clead.lead.email}: {send_err}")
+                # The email was not sent, so it must not use up today's limit.
+                _release_daily_send(organization)
                 # Restore next_execution_time so the lead can be retried later.
                 clead.next_execution_time = timezone.now() + timedelta(minutes=15)
                 clead.save(update_fields=['next_execution_time'])
                 return
         else:
             logger.info(f"Mock SENDING EMAIL to {clead.lead.email} | Subject: {subject}")
+
+        Campaign.objects.filter(id=clead.campaign_id).update(last_sent_at=timezone.now())
 
         _advance_to_next_step(clead, step)
 
@@ -672,7 +864,6 @@ def poll_gmail_for_replies():
         account_map[acct.id]['leads'].append(clead)
 
     total_replies = 0
-    campaign_branching_cache = {}
     for data in account_map.values():
         account = data['account']
         leads = data['leads']
@@ -686,49 +877,14 @@ def poll_gmail_for_replies():
 
         for clead in leads:
             if clead.last_sent_message_id in replies:
-                campaign_id = clead.campaign_id
-                uses_reply_yes_branch = campaign_branching_cache.get(campaign_id)
-                if uses_reply_yes_branch is None:
-                    uses_reply_yes_branch = _campaign_has_condition_reply_yes_branch(clead.campaign)
-                    campaign_branching_cache[campaign_id] = uses_reply_yes_branch
-
-                if uses_reply_yes_branch:
-                    clead.last_replied_at = timezone.now()
-                    clead.save(update_fields=['last_replied_at'])
-                    total_replies += 1
-                    logger.info(
-                        f"Reply detected for {clead.lead.email} in campaign {clead.campaign.name}; "
-                        "marked last_replied_at for CONDITION_REPLY branch."
-                    )
-
-                    # If currently parked on CONDITION_REPLY, execute branch routing now
-                    # so the follow-up email can be sent immediately.
-                    if clead.current_step and clead.current_step.channel_type == 'CONDITION_REPLY':
-                        _execute_condition_reply_step(clead, clead.current_step, now=timezone.now())
-                    elif clead.status in {'FINISHED', 'REPLIED'}:
-                        # Recovery path: if the lead was already closed before reply was detected,
-                        # re-open it at CONDITION_REPLY and evaluate the yes/no routing.
-                        condition_step = (
-                            SequenceStep.objects.filter(
-                                campaign=clead.campaign,
-                                channel_type='CONDITION_REPLY',
-                            )
-                            .order_by('step_order')
-                            .first()
-                        )
-                        if condition_step:
-                            clead.current_step = condition_step
-                            clead.status = 'ACTIVE'
-                            clead.next_execution_time = timezone.now()
-                            clead.save(update_fields=['current_step', 'status', 'next_execution_time'])
-                            _execute_condition_reply_step(clead, condition_step, now=timezone.now())
-                    continue
-
-                clead.status = 'REPLIED'
-                clead.save(update_fields=['status'])
+                detected_at = timezone.now()
+                _handle_detected_campaign_reply(clead, now=detected_at)
                 total_replies += 1
-                logger.info(f"Reply detected for {clead.lead.email} in campaign {clead.campaign.name}")
-                _maybe_mark_campaign_completed(clead.campaign)
+                logger.info(
+                    "Reply detected for %s in campaign %s",
+                    clead.lead.email,
+                    clead.campaign.name,
+                )
 
     return f"Detected {total_replies} new replies."
 

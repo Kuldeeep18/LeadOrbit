@@ -68,6 +68,11 @@ class Campaign(TenantModel):
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='DRAFT')
     settings = models.JSONField(default=dict, blank=True)
     connected_account = models.ForeignKey(ConnectedEmailAccount, on_delete=models.SET_NULL, null=True, blank=True, related_name='campaigns')
+    last_sent_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="When an email step was last dispatched for this campaign",
+    )
     
     # Cached counters for performance optimization
     leads_count = models.IntegerField(default=0, help_text="Total enrolled leads")
@@ -149,3 +154,19 @@ class CampaignLead(TenantModel):
 
     def __str__(self):
         return f"{self.lead.email} in {self.campaign.name}"
+
+class DailySendCount(TenantModel):
+    """How many emails an organization has sent on one day, all campaigns combined."""
+    date = models.DateField()
+    count = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['organization', 'date'],
+                name='unique_daily_send_count_per_organization',
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.organization_id} {self.date}: {self.count}"

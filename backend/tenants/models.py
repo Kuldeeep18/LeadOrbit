@@ -9,6 +9,10 @@ class Organization(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     gemini_api_key = models.CharField(max_length=255, blank=True, null=True)
     enable_ai_personalization = models.BooleanField(default=True)
+    global_daily_send_limit = models.PositiveIntegerField(
+        default=1000,
+        help_text="Maximum emails sent per day across all campaigns of this organization",
+    )
 
     def __str__(self):
         return self.name

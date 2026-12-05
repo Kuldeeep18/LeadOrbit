@@ -10,7 +10,15 @@ class CustomTokenObtainPairView(BaseTokenObtainPairView):
     serializer_class = CustomTokenObtainSerializer
 
 from users.views import AuthViewSet
-from leads.views import BlockedDomainViewSet, LeadImportJobViewSet, LeadViewSet, TagViewSet
+from leads.views import (
+    BlockedDomainViewSet,
+    LeadImportJobViewSet,
+    LeadScrapeHistoryView,
+    LeadScrapeStartView,
+    LeadScrapeStatusView,
+    LeadViewSet,
+    TagViewSet,
+)
 
 
 from campaigns.views import (
@@ -56,6 +64,9 @@ urlpatterns = [
     path('api/v1/webhooks/email/', WebhookView.as_view(), name='email_webhook'),
     path('api/v1/analytics/dashboard/', DashboardAnalyticsView.as_view(), name='dashboard_analytics'),
     path('api/v1/cron/tick/', CronTickView.as_view(), name='cron_tick'),
+    path('api/v1/leads/scrape/', LeadScrapeStartView.as_view(), name='lead_scrape_start'),
+    path('api/v1/leads/scrape/history/', LeadScrapeHistoryView.as_view(), name='lead_scrape_history'),
+    path('api/v1/leads/scrape/<uuid:job_id>/status/', LeadScrapeStatusView.as_view(), name='lead_scrape_status'),
     
     
     path('api/v1/clicks/track/', ClickTrackingView.as_view(), name='click-tracking'),

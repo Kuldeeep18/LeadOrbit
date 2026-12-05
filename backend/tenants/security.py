@@ -7,6 +7,7 @@ import threading
 import time
 
 from django.conf import settings
+from django.core.cache import cache
 from django.http import JsonResponse
 from django.utils.deprecation import MiddlewareMixin
 
@@ -49,44 +50,69 @@ def get_client_ip(request):
 
 class RateLimitMiddleware(MiddlewareMixin):
     """
-    Simple in-memory, per-process rate limiter for API endpoints.
-    Limits each client IP to API_RATE_LIMIT_PER_MINUTE requests per minute
-    (0 disables it).
+    Redis-backed (via Django cache) rate limiter for API endpoints with
+    per-endpoint limits and graceful in-memory fallback if Redis is unavailable.
     """
     WINDOW_SECONDS = 60
-    # { ip_address: [timestamp1, timestamp2, ...] }
+    AUTH_PATH_PREFIXES = (
+        '/api/v1/token/',
+        '/api/v1/auth/register/',
+        '/api/v1/auth/login/',
+    )
+    # Fallback in-memory store used only when cache/Redis is unavailable
     _requests = {}
     _lock = threading.Lock()
     _last_sweep = 0.0
+
+    def _get_limit_and_scope(self, path):
+        if any(path.startswith(prefix) for prefix in self.AUTH_PATH_PREFIXES):
+            limit = int(getattr(settings, 'AUTH_RATE_LIMIT_PER_MINUTE', 20) or 0)
+            return limit, 'auth'
+        limit = int(getattr(settings, 'API_RATE_LIMIT_PER_MINUTE', 100) or 0)
+        return limit, 'api'
 
     def process_request(self, request):
         if not request.path.startswith('/api/'):
             return None
 
-        max_requests = int(getattr(settings, 'API_RATE_LIMIT_PER_MINUTE', 100) or 0)
+        max_requests, scope = self._get_limit_and_scope(request.path)
         if max_requests <= 0:
             return None
 
         ip = get_client_ip(request)
-        now = time.time()
-        with self._lock:
-            self._sweep_idle_clients(now)
-            recent = [t for t in self._requests.get(ip, []) if now - t < self.WINDOW_SECONDS]
-            if len(recent) >= max_requests:
-                self._requests[ip] = recent
-                limited = True
-            else:
-                recent.append(now)
-                self._requests[ip] = recent
-                limited = False
+        cache_key = f"rl:{scope}:{ip}"
+
+        try:
+            cache.add(cache_key, 0, timeout=self.WINDOW_SECONDS)
+            try:
+                count = cache.incr(cache_key)
+            except ValueError:
+                cache.set(cache_key, 1, timeout=self.WINDOW_SECONDS)
+                count = 1
+            limited = count > max_requests
+        except Exception as exc:
+            logger.warning("Redis/cache rate-limit error (%s); using in-memory fallback.", exc)
+            limited = self._fallback_is_limited(f"{scope}:{ip}", max_requests)
 
         if limited:
-            logger.warning("Rate limit exceeded for IP: %s", ip)
+            logger.warning("Rate limit exceeded for IP: %s (scope=%s)", ip, scope)
             return JsonResponse(
                 {'error': 'Too many requests. Please slow down.'},
                 status=429,
             )
         return None
+
+    def _fallback_is_limited(self, key, max_requests):
+        now = time.time()
+        with self._lock:
+            self._sweep_idle_clients(now)
+            recent = [t for t in self._requests.get(key, []) if now - t < self.WINDOW_SECONDS]
+            if len(recent) >= max_requests:
+                self._requests[key] = recent
+                return True
+            recent.append(now)
+            self._requests[key] = recent
+            return False
 
     @classmethod
     def _sweep_idle_clients(cls, now):

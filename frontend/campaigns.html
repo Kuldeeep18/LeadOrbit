@@ -294,6 +294,10 @@
             return `<span class="status-pill ${safeStatus}" data-bs-toggle="tooltip" data-bs-placement="top" title="${description}">${label}</span>`;
         }
 
+        function buildStalePill() {
+            return `<span class="status-pill STALE" data-bs-toggle="tooltip" data-bs-placement="top" title="No emails were sent in the last 14 days. Review the lead list or sequence.">Stale</span>`;
+        }
+
         function renderCampaignGrid() {
             const visibleCampaigns = getFilteredCampaigns();
             const grid = document.getElementById('campaigns-grid');
@@ -345,7 +349,10 @@
                                         <div class="campaign-title">${escapeHtml(campaign.name || 'Untitled campaign')}</div>
                                         <div class="campaign-created">${formatDate(campaign.created_at)}</div>
                                     </div>
-                                    ${buildStatusPill(status)}
+                                    <div class="d-flex flex-column align-items-end gap-1">
+                                        ${buildStatusPill(status)}
+                                        ${campaign.is_stale ? buildStalePill() : ''}
+                                    </div>
                                 </div>
 
                                 <div class="campaign-metrics">
@@ -397,7 +404,13 @@
                         });
 
                         if (!res.ok) {
-                            throw new Error('Failed to update campaign status.');
+                            const errorPayload = await res.json().catch(() => null);
+                            const backendMessage = errorPayload?.error || errorPayload?.detail;
+                            throw new Error(
+                                typeof backendMessage === 'string' && backendMessage.trim()
+                                    ? backendMessage
+                                    : 'Failed to update campaign status.'
+                            );
                         }
 
                         allCampaigns = allCampaigns.map(campaign => {

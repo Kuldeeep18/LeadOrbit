@@ -1,14 +1,19 @@
 import hmac
 import logging
 import urllib.parse
+import uuid
+from datetime import timedelta
 from html import escape
 
 from django.core.exceptions import ValidationError
+from django.db.models import BooleanField, ExpressionWrapper, Q
 from django.http import HttpResponseRedirect, HttpResponseBadRequest
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
+from users.permissions import IsEmailVerified
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
@@ -19,6 +24,7 @@ from .models import Campaign, CampaignLead, SequenceStep, EmailTemplate
 from .serializers import CampaignSerializer, SequenceStepSerializer, EmailTemplateSerializer
 
 logger = logging.getLogger(__name__)
+STALE_AFTER_DAYS = 14
 
 
 def _secret_matches(expected, provided):
@@ -49,10 +55,21 @@ class CampaignViewSet(viewsets.ModelViewSet):
         return permissions
 
     def get_queryset(self):
+        cutoff = timezone.now() - timedelta(days=STALE_AFTER_DAYS)
         return (
             Campaign.objects.filter(organization=self.request.user.organization)
             .select_related('connected_account')
             .prefetch_related('steps', 'enrolled_leads')
+            .annotate(
+                is_stale=ExpressionWrapper(
+                    Q(status='ACTIVE')
+                    & (
+                        Q(last_sent_at__lt=cutoff)
+                        | Q(last_sent_at__isnull=True, created_at__lt=cutoff)
+                    ),
+                    output_field=BooleanField(),
+                )
+            )
         )
 
     def perform_create(self, serializer):
@@ -62,7 +79,23 @@ class CampaignViewSet(viewsets.ModelViewSet):
     def enroll(self, request, pk=None):
         campaign = self.get_object()
         lead_ids = request.data.get('lead_ids', [])
-        
+        if not isinstance(lead_ids, list):
+            return Response(
+                {"error": "lead_ids must be a list of valid UUID strings."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            for lead_id in lead_ids:
+                if not isinstance(lead_id, str):
+                    raise ValueError("lead_ids must contain UUID strings.")
+                uuid.UUID(lead_id)
+        except (ValueError, TypeError, AttributeError):
+            return Response(
+                {"error": "lead_ids must be a list of valid UUID strings."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         enrolled_count = 0
         for lead_id in lead_ids:
             try:
@@ -138,6 +171,15 @@ class CampaignViewSet(viewsets.ModelViewSet):
                     },
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+
+        if not campaign.steps.exists():
+            return Response(
+                {
+                    "error": "Campaign has no sequence steps. Add at least one step before launching.",
+                    "campaign_id": str(campaign.id),
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         enrolled_count = campaign.leads_count
         if enrolled_count == 0:
@@ -361,7 +403,7 @@ class SequenceStepViewSet(viewsets.ModelViewSet):
         serializer.save(campaign=campaign, organization=self.request.user.organization)
 
 class EmailTemplateViewSet(viewsets.ModelViewSet):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsEmailVerified]
     serializer_class = EmailTemplateSerializer
     queryset = EmailTemplate.objects.all()
 
@@ -453,10 +495,10 @@ class WebhookView(APIView):
 
                 now = timezone.now()
                 from campaigns.tasks import (
-                    _campaign_has_condition_reply_yes_branch,
+                    _campaign_tracking_enabled,
                     _execute_condition_click_step,
                     _execute_condition_open_step,
-                    _execute_condition_reply_step,
+                    _handle_detected_campaign_reply,
                     _mark_campaign_lead_bounced,
                 )
 
@@ -470,23 +512,13 @@ class WebhookView(APIView):
                             bounce_reason=bounce_details['bounce_reason'],
                         )
                     elif event_type == 'reply':
-                        cl.last_replied_at = now
-                        # Only hard-stop if there is no reply-yes branch configured.
-                        if not _campaign_has_condition_reply_yes_branch(cl.campaign):
-                            cl.status = 'REPLIED'
-                            cl.current_step = None
-                            cl.next_execution_time = None
-                            cl.save(update_fields=['status', 'current_step', 'next_execution_time', 'last_replied_at'])
-                        else:
-                            cl.save(update_fields=['last_replied_at'])
-                            if cl.current_step and cl.current_step.channel_type == 'CONDITION_REPLY':
-                                _execute_condition_reply_step(cl, cl.current_step, now=now)
-                    elif event_type == 'open':
+                        _handle_detected_campaign_reply(cl, now=now)
+                    elif event_type == 'open' and _campaign_tracking_enabled(cl.campaign, 'track_opens'):
                         cl.last_opened_at = now
                         cl.save(update_fields=['last_opened_at'])
                         if cl.current_step and cl.current_step.channel_type == 'CONDITION_OPEN':
                             _execute_condition_open_step(cl, cl.current_step, now=now)
-                    elif event_type == 'click':
+                    elif event_type == 'click' and _campaign_tracking_enabled(cl.campaign, 'track_clicks'):
                         cl.last_clicked_at = now
                         cl.save(update_fields=['last_clicked_at'])
                         if cl.current_step and cl.current_step.channel_type == 'CONDITION_CLICK':
@@ -511,7 +543,7 @@ class DashboardAnalyticsView(APIView):
     Returns high-level aggregated metrics for the analytics page.
     Accepts ?days=N query param (default 30).
     """
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsEmailVerified]
 
     def get(self, request, *args, **kwargs):
         from django.utils import timezone
@@ -778,13 +810,17 @@ class ClickTrackingView(APIView):
         campaign_lead_id, _step_id, destination_verified = token
 
         try:
-            lead = CampaignLead.objects.select_related('current_step').get(id=campaign_lead_id)
-            lead.last_clicked_at = timezone.now()
-            lead.save(update_fields=['last_clicked_at'])
+            lead = CampaignLead.objects.select_related('campaign', 'current_step').get(id=campaign_lead_id)
+            from .tasks import _campaign_tracking_enabled
 
-            if lead.current_step and lead.current_step.channel_type == 'CONDITION_CLICK':
-                from .tasks import _execute_condition_click_step
-                _execute_condition_click_step(lead, lead.current_step, now=timezone.now())
+            if _campaign_tracking_enabled(lead.campaign, 'track_clicks'):
+                now = timezone.now()
+                lead.last_clicked_at = now
+                lead.save(update_fields=['last_clicked_at'])
+
+                if lead.current_step and lead.current_step.channel_type == 'CONDITION_CLICK':
+                    from .tasks import _execute_condition_click_step
+                    _execute_condition_click_step(lead, lead.current_step, now=now)
         except (CampaignLead.DoesNotExist, ValidationError):
             pass  # Still send the reader on even if the lead was deleted.
 

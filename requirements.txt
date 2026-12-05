@@ -17,3 +17,4 @@ gunicorn>=23.0,<24.0
 beautifulsoup4>=4.12,<5.0
 psycopg[binary]>=3.2,<4.0
 whitenoise>=6.9,<7.0
+playwright>=1.49,<2.0

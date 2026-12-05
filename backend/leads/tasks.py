@@ -160,15 +160,23 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None):
         phone = _get_field(normalized_row, 'phone', 'phoneNumber', 'phone_number', 'mobile', 'phone number')
         custom_variables = _extract_custom_variables(row)
 
-        # Normalize phone to E.164 format (add +91 for 10-digit Indian numbers)
-        if phone and not phone.startswith('+'):
-            phone = re.sub(r'[^0-9]', '', phone)  # strip non-digits
-            if len(phone) == 10:
-                phone = '+91' + phone
-            elif len(phone) == 12 and phone.startswith('91'):
-                phone = '+' + phone
+        # Normalize phone to E.164 format (add +91 for 10-digit Indian numbers).
+        # A value with no digits at all (e.g. a "N/A" placeholder) stays empty
+        # so it is stored as None instead of a literal '+'.
+        if phone:
+            if phone.startswith('+'):
+                # Strip separators from an international number, keeping the
+                # leading '+' only when digits remain.
+                digits = re.sub(r'[^0-9]', '', phone)
+                phone = '+' + digits if digits else ''
             else:
-                phone = '+' + phone  # best-effort prefix
+                phone = re.sub(r'[^0-9]', '', phone)  # strip non-digits
+                if len(phone) == 10:
+                    phone = '+91' + phone
+                elif len(phone) == 12 and phone.startswith('91'):
+                    phone = '+' + phone
+                elif phone:
+                    phone = '+' + phone  # best-effort prefix
 
         try:
             # Create or update the Lead for this organization. Matching is case-insensitive
@@ -215,3 +223,215 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None):
     summary = f"Processed {leads_created} new, {leads_updated} updated, {failed_count} failed for organization {org.name}"
     logger.info(summary)
     return summary
+
+
+# ==============================================================================
+# AI-Driven Browser Agent for Automated Lead Generation (Issue #53)
+# ==============================================================================
+
+MAX_HTML_CHUNK_CHARS = 24000
+CAPTCHA_MARKERS = (
+    'captcha',
+    'verify you are human',
+    'are you a robot',
+    'g-recaptcha',
+    'h-captcha',
+    'cf-turnstile',
+)
+
+
+def _is_allowed_by_robots(url, user_agent='LeadOrbitBot'):
+    """Check robots.txt for the target URL; fail open on network errors."""
+    import urllib.parse
+    import urllib.robotparser
+
+    try:
+        parsed = urllib.parse.urlparse(url)
+        robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
+        rp = urllib.robotparser.RobotFileParser()
+        rp.set_url(robots_url)
+        rp.read()
+        return rp.can_fetch(user_agent, url)
+    except Exception:
+        return True
+
+
+def _build_source_urls(query, sources):
+    """Build directory search URLs for the requested sources."""
+    import urllib.parse
+
+    encoded = urllib.parse.quote_plus(query)
+    selected = sources or ['yellowpages', 'web_search']
+    urls = []
+    for source in selected:
+        if source == 'google_maps':
+            urls.append(('google_maps', f"https://www.google.com/maps/search/{encoded}"))
+        elif source == 'yellowpages':
+            urls.append(('yellowpages', f"https://www.yellowpages.com/search?search_terms={encoded}"))
+        elif source == 'web_search':
+            urls.append(('web_search', f"https://html.duckduckgo.com/html/?q={encoded}"))
+    return urls
+
+
+def _extract_leads_with_gemini(html_content, query):
+    """Use Gemini 2.0 Flash structured output to extract lead records from raw HTML."""
+    import json
+    import os
+    from bs4 import BeautifulSoup
+
+    api_key = os.getenv('GEMINI_API_KEY', '').strip()
+    if not api_key:
+        raise RuntimeError('GEMINI_API_KEY is not configured for AI lead extraction.')
+
+    soup = BeautifulSoup(html_content, 'html.parser')
+    for tag in soup(['script', 'style', 'noscript', 'svg']):
+        tag.decompose()
+    cleaned_text = soup.get_text(separator=' ', strip=True)[:MAX_HTML_CHUNK_CHARS]
+    if not cleaned_text:
+        return []
+
+    import google.generativeai as genai
+
+    genai.configure(api_key=api_key)
+    model = genai.GenerativeModel('gemini-2.0-flash')
+    prompt = (
+        f"Extract business/contact leads matching the query '{query}' from the following "
+        "directory page text. Return ONLY a JSON array of objects, each with keys: "
+        "first_name, last_name, email, company, phone, linkedin_url. "
+        "Skip entries without a valid email address. Use empty string for missing fields.\n\n"
+        f"{cleaned_text}"
+    )
+    response = model.generate_content(
+        prompt,
+        generation_config={'response_mime_type': 'application/json'},
+    )
+    raw_text = getattr(response, 'text', '') or '[]'
+    parsed = json.loads(raw_text)
+    if not isinstance(parsed, list):
+        return []
+    return [item for item in parsed if isinstance(item, dict)]
+
+
+def _fetch_page_html(url):
+    """Fetch rendered HTML using headless Playwright with polite timeout."""
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            context = browser.new_context(
+                user_agent=(
+                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                    'AppleWebKit/537.36 (KHTML, like Gecko) '
+                    'Chrome/124.0.0.0 Safari/537.36'
+                )
+            )
+            page = context.new_page()
+            page.goto(url, wait_until='domcontentloaded', timeout=25000)
+            page.wait_for_timeout(1500)
+            return page.content()
+        finally:
+            browser.close()
+
+
+@shared_task(bind=True)
+def scrape_leads_task(self, job_id):
+    """
+    Background Celery task that navigates directory sites via Playwright,
+    extracts structured leads with Gemini, deduplicates per organization,
+    and bulk-inserts new Lead records.
+    """
+    import logging
+    import random
+    import time
+    from django.utils import timezone
+    from .models import Lead, LeadScrapeJob
+
+    task_logger = logging.getLogger(__name__)
+    job = LeadScrapeJob.objects.select_related('organization').get(id=job_id)
+    job.status = 'RUNNING'
+    job.started_at = timezone.now()
+    job.progress_message = 'Starting browser agent...'
+    job.save(update_fields=['status', 'started_at', 'progress_message'])
+
+    try:
+        target_urls = _build_source_urls(job.query, job.sources)
+        existing_emails = set(
+            Lead.objects.filter(organization=job.organization)
+            .values_list('email', flat=True)
+        )
+        existing_emails = {e.lower() for e in existing_emails if e}
+
+        new_leads = []
+        seen_in_job = set()
+
+        for idx, (source_name, url) in enumerate(target_urls, start=1):
+            if len(new_leads) >= job.limit:
+                break
+
+            job.progress_message = (
+                f"Scraping {source_name} (source {idx}/{len(target_urls)})... "
+                f"{len(new_leads)} leads found so far"
+            )
+            job.leads_found = len(new_leads)
+            job.save(update_fields=['progress_message', 'leads_found'])
+
+            if not _is_allowed_by_robots(url):
+                task_logger.info(f"Skipping {url} due to robots.txt")
+                continue
+
+            try:
+                html = _fetch_page_html(url)
+            except Exception as nav_err:
+                task_logger.warning(f"Navigation failed for {url}: {nav_err}")
+                continue
+
+            lower_html = html.lower()
+            if any(marker in lower_html for marker in CAPTCHA_MARKERS):
+                task_logger.warning(f"CAPTCHA/anti-bot challenge detected on {source_name}; skipping.")
+                continue
+
+            extracted = _extract_leads_with_gemini(html, job.query)
+            for item in extracted:
+                if len(new_leads) >= job.limit:
+                    break
+                email = str(item.get('email') or '').strip().lower()
+                if not email or '@' not in email:
+                    continue
+                if email in existing_emails or email in seen_in_job:
+                    continue
+
+                seen_in_job.add(email)
+                new_leads.append(
+                    Lead(
+                        organization=job.organization,
+                        first_name=str(item.get('first_name') or '')[:100],
+                        last_name=str(item.get('last_name') or '')[:100],
+                        email=email[:254],
+                        company=str(item.get('company') or '')[:150],
+                        phone=str(item.get('phone') or '')[:30],
+                        linkedin_url=str(item.get('linkedin_url') or '')[:500] or None,
+                    )
+                )
+
+            if idx < len(target_urls) and len(new_leads) < job.limit:
+                time.sleep(random.uniform(2.0, 5.0))
+
+        if new_leads:
+            Lead.objects.bulk_create(new_leads, ignore_conflicts=True)
+
+        job.status = 'COMPLETED'
+        job.leads_found = len(new_leads)
+        job.progress_message = f"Completed: {len(new_leads)} new leads added."
+        job.completed_at = timezone.now()
+        job.save(update_fields=['status', 'leads_found', 'progress_message', 'completed_at'])
+        return len(new_leads)
+
+    except Exception as exc:
+        task_logger.exception(f"LeadScrapeJob {job_id} failed: {exc}")
+        job.status = 'FAILED'
+        job.error_message = str(exc)
+        job.progress_message = 'Scraping failed.'
+        job.completed_at = timezone.now()
+        job.save(update_fields=['status', 'error_message', 'progress_message', 'completed_at'])
+        raise
