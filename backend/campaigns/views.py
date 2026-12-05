@@ -500,6 +500,7 @@ class WebhookView(APIView):
                     _execute_condition_open_step,
                     _handle_detected_campaign_reply,
                     _mark_campaign_lead_bounced,
+                    _queue_outgoing_webhook,
                 )
 
                 for cl in cleads:
@@ -516,11 +517,19 @@ class WebhookView(APIView):
                     elif event_type == 'open' and _campaign_tracking_enabled(cl.campaign, 'track_opens'):
                         cl.last_opened_at = now
                         cl.save(update_fields=['last_opened_at'])
+                        from django.db import transaction
+                        transaction.on_commit(
+                            lambda cl=cl, now=now: _queue_outgoing_webhook(cl, 'lead.opened', now=now)
+                        )
                         if cl.current_step and cl.current_step.channel_type == 'CONDITION_OPEN':
                             _execute_condition_open_step(cl, cl.current_step, now=now)
                     elif event_type == 'click' and _campaign_tracking_enabled(cl.campaign, 'track_clicks'):
                         cl.last_clicked_at = now
                         cl.save(update_fields=['last_clicked_at'])
+                        from django.db import transaction
+                        transaction.on_commit(
+                            lambda cl=cl, now=now: _queue_outgoing_webhook(cl, 'lead.clicked', now=now)
+                        )
                         if cl.current_step and cl.current_step.channel_type == 'CONDITION_CLICK':
                             _execute_condition_click_step(cl, cl.current_step, now=now)
             except Exception as e:
@@ -817,6 +826,11 @@ class ClickTrackingView(APIView):
                 now = timezone.now()
                 lead.last_clicked_at = now
                 lead.save(update_fields=['last_clicked_at'])
+                from django.db import transaction
+                from .tasks import _queue_outgoing_webhook
+                transaction.on_commit(
+                    lambda: _queue_outgoing_webhook(lead, 'lead.clicked', now=now)
+                )
 
                 if lead.current_step and lead.current_step.channel_type == 'CONDITION_CLICK':
                     from .tasks import _execute_condition_click_step
