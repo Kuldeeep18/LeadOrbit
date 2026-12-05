@@ -2884,12 +2884,12 @@ class CampaignWorkflowTests(APITestCase):
         mocked_send.assert_not_called()
 
 
-@override_settings(
-    GOOGLE_CLIENT_ID='test-google-client-id',
-    GOOGLE_CLIENT_SECRET='test-google-client-secret',
-    GOOGLE_REDIRECT_URI='https://example.test/api/v1/auth/google/callback',
-    GOOGLE_SCOPES=['https://www.googleapis.com/auth/gmail.send'],
-)
+    @override_settings(
+        GOOGLE_CLIENT_ID='test-google-client-id',
+        GOOGLE_CLIENT_SECRET='test-google-client-secret',
+        GOOGLE_REDIRECT_URI='https://example.test/api/v1/auth/google/callback',
+        GOOGLE_SCOPES=['https://www.googleapis.com/auth/gmail.send'],
+    )
     def test_open_click_and_reply_events_queue_outgoing_webhooks(self):
         _, open_lead, _ = self._create_tracking_campaign_lead(
             'Webhook open event',
