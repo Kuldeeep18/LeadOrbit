@@ -29,7 +29,7 @@ class OutgoingWebhookDispatcherTests(TestCase):
         result = dispatch_outgoing_webhook.apply(
             args=(
                 str(self.organization.pk),
-                "lead.opened",
+                "email.opened",
                 {"lead": {"id": "lead-123", "email": "lead@example.com"}},
             )
         ).get()
@@ -44,7 +44,7 @@ class OutgoingWebhookDispatcherTests(TestCase):
 
         body = kwargs["data"]
         decoded = json.loads(body)
-        self.assertEqual(decoded["event_type"], "lead.opened")
+        self.assertEqual(decoded["event_type"], "email.opened")
         self.assertIn("timestamp", decoded)
         self.assertEqual(decoded["data"]["lead"]["email"], "lead@example.com")
 
@@ -64,7 +64,7 @@ class OutgoingWebhookDispatcherTests(TestCase):
         self.organization.save(update_fields=["webhook_url"])
 
         result = dispatch_outgoing_webhook.apply(
-            args=(str(self.organization.pk), "lead.clicked", {})
+            args=(str(self.organization.pk), "email.clicked", {})
         ).get()
 
         self.assertEqual(result["status"], "skipped")
@@ -76,7 +76,7 @@ class OutgoingWebhookDispatcherTests(TestCase):
         self.organization.save(update_fields=["webhook_url"])
 
         result = dispatch_outgoing_webhook.apply(
-            args=(str(self.organization.pk), "lead.clicked", {})
+            args=(str(self.organization.pk), "email.clicked", {})
         ).get()
 
         self.assertEqual(result["status"], "rejected")
@@ -86,7 +86,7 @@ class OutgoingWebhookDispatcherTests(TestCase):
         "campaigns.tasks.requests.post",
         side_effect=requests.ConnectionError("connection refused"),
     )
-    def test_retries_connection_failures_up_to_three_attempts(self, post):
+    def test_retries_connection_failures_up_to_three_times(self, post):
         result = dispatch_outgoing_webhook.apply(
             args=(str(self.organization.pk), "lead.replied", {}),
             throw=False,
