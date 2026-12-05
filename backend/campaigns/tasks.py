@@ -587,7 +587,7 @@ def _handle_detected_campaign_reply(clead, now=None, reply_text=''):
         resume_at = now + timedelta(days=7)
         clead.status = 'PAUSED'
         clead.next_execution_time = resume_at
-        clead.oo_resume_at = resume_at
+        clead.ooo_resume_at = resume_at
         clead.save(update_fields=['last_replied_at', 'status', 'next_execution_time', 'ooo_resume_at'])
         if first_detected_reply:
             transaction.on_commit(
