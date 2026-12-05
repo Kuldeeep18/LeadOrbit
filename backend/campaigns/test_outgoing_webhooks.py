@@ -1,0 +1,91 @@
+import hashlib
+import hmac
+import json
+from unittest.mock import Mock, patch
+
+from django.test import TestCase
+
+from campaigns.tasks import dispatch_outgoing_webhook
+from tenants.models import Organization
+
+
+class OutgoingWebhookDispatcherTests(TestCase):
+    def setUp(self):
+        self.organization = Organization.objects.create(
+            name="Webhook organization",
+            webhook_url="https://hooks.example.com/leadorbit",
+            webhook_secret="test-webhook-secret",
+        )
+
+    @patch("campaigns.tasks.requests.post")
+    def test_posts_json_payload_with_hmac_signature_and_timeout(self, post):
+        post.return_value = Mock(status_code=202)
+
+        result = dispatch_outgoing_webhook.apply(
+            args=(
+                str(self.organization.pk),
+                "lead.opened",
+                {"lead": {"id": "lead-123", "email": "lead@example.com"}},
+            )
+        ).get()
+
+        self.assertEqual(result, {"status": "sent", "status_code": 202})
+        post.assert_called_once()
+        args, kwargs = post.call_args
+        self.assertEqual(args[0], self.organization.webhook_url)
+        self.assertEqual(kwargs["timeout"], 10)
+        self.assertFalse(kwargs["allow_redirects"])
+        self.assertEqual(kwargs["headers"]["Content-Type"], "application/json")
+
+        body = kwargs["data"]
+        decoded = json.loads(body)
+        self.assertEqual(decoded["event_type"], "lead.opened")
+        self.assertIn("timestamp", decoded)
+        self.assertEqual(decoded["data"]["lead"]["email"], "lead@example.com")
+
+        expected_signature = hmac.new(
+            self.organization.webhook_secret.encode("utf-8"),
+            body,
+            hashlib.sha256,
+        ).hexdigest()
+        self.assertEqual(
+            kwargs["headers"]["X-LeadOrbit-Signature"],
+            f"sha256={expected_signature}",
+        )
+
+    @patch("campaigns.tasks.requests.post")
+    def test_skips_when_webhook_is_not_configured(self, post):
+        self.organization.webhook_url = ""
+        self.organization.save(update_fields=["webhook_url"])
+
+        result = dispatch_outgoing_webhook.apply(
+            args=(str(self.organization.pk), "lead.clicked", {})
+        ).get()
+
+        self.assertEqual(result["status"], "skipped")
+        post.assert_not_called()
+
+    @patch("campaigns.tasks.requests.post")
+    def test_rejects_localhost_destinations(self, post):
+        self.organization.webhook_url = "http://127.0.0.1:8000/internal"
+        self.organization.save(update_fields=["webhook_url"])
+
+        result = dispatch_outgoing_webhook.apply(
+            args=(str(self.organization.pk), "lead.clicked", {})
+        ).get()
+
+        self.assertEqual(result["status"], "rejected")
+        post.assert_not_called()
+
+    @patch(
+        "campaigns.tasks.requests.post",
+        side_effect=__import__("requests").ConnectionError("connection refused"),
+    )
+    def test_retries_connection_failures_up_to_three_attempts(self, post):
+        result = dispatch_outgoing_webhook.apply(
+            args=(str(self.organization.pk), "lead.replied", {}),
+            throw=False,
+        )
+
+        self.assertTrue(result.failed())
+        self.assertEqual(post.call_count, 3)
