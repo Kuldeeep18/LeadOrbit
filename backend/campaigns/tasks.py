@@ -1,12 +1,19 @@
+import hashlib
+import hmac
+import ipaddress
+import json
 import logging
 import time
 import urllib.parse
+
+import requests
 from datetime import timedelta
 
 from bs4 import BeautifulSoup
 from celery import shared_task
 from django.conf import settings as django_settings
 from django.core.cache import cache
+from django.db import transaction
 from django.db.models import F, Q
 from django.utils import timezone
 
@@ -28,9 +35,140 @@ from .notifications import notify_email_bounced
 from .models import Campaign, CampaignLead, ConnectedEmailAccount, DailySendCount, SequenceStep
 from .utils import generate_click_token
 from leads.models import BlockedDomain, normalize_domain
+from tenants.models import Organization
 
 logger = logging.getLogger(__name__)
 TRACKABLE_LINK_SCHEMES = ('http', 'https')
+
+
+def _is_safe_outgoing_webhook_url(url):
+    """Reject malformed URLs and destinations that directly target local/private hosts."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        hostname = (parsed.hostname or '').lower()
+        if (
+            parsed.scheme not in {'http', 'https'}
+            or not hostname
+            or parsed.username
+            or parsed.password
+            or hostname == 'localhost'
+            or hostname.endswith(('.localhost', '.local'))
+        ):
+            return False
+        try:
+            address = ipaddress.ip_address(hostname)
+        except ValueError:
+            return True
+        return address.is_global
+    except (TypeError, ValueError):
+        return False
+
+
+@shared_task(bind=True, max_retries=3)
+def dispatch_outgoing_webhook(self, org_id, event_type, payload):
+    """POST a signed campaign event to the organization's configured webhook."""
+    try:
+        organization = Organization.objects.only('webhook_url', 'webhook_secret').get(pk=org_id)
+    except Organization.DoesNotExist:
+        logger.warning("Skipping outgoing webhook for missing organization %s", org_id)
+        return {'status': 'skipped', 'reason': 'organization_not_found'}
+
+    webhook_url = (organization.webhook_url or '').strip()
+    secret = organization.webhook_secret or ''
+    if not webhook_url or not secret:
+        return {'status': 'skipped', 'reason': 'webhook_not_configured'}
+    if not _is_safe_outgoing_webhook_url(webhook_url):
+        logger.warning("Rejected unsafe outgoing webhook URL for organization %s", org_id)
+        return {'status': 'rejected', 'reason': 'unsafe_webhook_url'}
+
+    body = {
+        'event_type': event_type,
+        'timestamp': payload.get('timestamp') or timezone.now().isoformat(),
+        'data': payload,
+    }
+    serialized_body = json.dumps(
+        body,
+        separators=(',', ':'),
+        sort_keys=True,
+    ).encode('utf-8')
+    signature = hmac.new(
+        secret.encode('utf-8'),
+        serialized_body,
+        hashlib.sha256,
+    ).hexdigest()
+
+    headers = {
+        'Content-Type': 'application/json',
+        'X-LeadOrbit-Signature': f'sha256={signature}',
+        'User-Agent': 'LeadOrbit-Webhook/1.0',
+    }
+
+    try:
+        response = requests.post(
+            webhook_url,
+            data=serialized_body,
+            headers=headers,
+            timeout=10,
+            allow_redirects=False,
+        )
+    except (requests.ConnectionError, requests.Timeout) as exc:
+        logger.warning(
+            "Outgoing webhook connection failed for organization %s (attempt %s/4)",
+            org_id,
+            self.request.retries + 1,
+        )
+        raise self.retry(
+            exc=exc,
+            countdown=2 ** (self.request.retries + 1),
+        )
+
+    if 500 <= response.status_code < 600:
+        error = requests.HTTPError(f'Webhook endpoint returned HTTP {response.status_code}')
+        raise self.retry(
+            exc=error,
+            countdown=2 ** (self.request.retries + 1),
+        )
+    if response.status_code >= 300:
+        logger.warning(
+            "Outgoing webhook did not receive a successful response for organization %s (HTTP %s)",
+            org_id,
+            response.status_code,
+        )
+        return {'status': 'failed', 'status_code': response.status_code}
+
+    return {'status': 'sent', 'status_code': response.status_code}
+
+
+def _queue_outgoing_webhook(campaign_lead, event_type, now=None):
+    """Queue a minimal lead/campaign event payload without blocking event tracking."""
+    now = now or timezone.now()
+    payload = {
+        'timestamp': now.isoformat(),
+        'lead': {
+            'id': str(campaign_lead.lead_id),
+            'email': campaign_lead.lead.email,
+            'first_name': campaign_lead.lead.first_name or '',
+            'last_name': campaign_lead.lead.last_name or '',
+            'company': campaign_lead.lead.company or '',
+        },
+        'campaign': {
+            'id': str(campaign_lead.campaign_id),
+            'name': campaign_lead.campaign.name,
+        },
+    }
+    try:
+        dispatch_outgoing_webhook.delay(
+            str(campaign_lead.organization_id),
+            event_type,
+            payload,
+        )
+    except Exception:
+        logger.exception(
+            "Unable to queue outgoing webhook event %s for campaign lead %s",
+            event_type,
+            campaign_lead.pk,
+        )
+
 
 def _get_campaign_steps(campaign):
     """
@@ -440,18 +578,27 @@ def _handle_detected_campaign_reply(clead, now=None):
     untouched.
     """
     now = now or timezone.now()
+    first_detected_reply = clead.last_replied_at is None
     clead.last_replied_at = now
     update_fields = ['last_replied_at']
+
+    def queue_first_reply_event():
+        if first_detected_reply:
+            transaction.on_commit(
+                lambda: _queue_outgoing_webhook(clead, 'lead.replied', now=now)
+            )
 
     has_reply_yes_branch = _campaign_has_condition_reply_yes_branch(clead.campaign)
 
     if clead.current_step and clead.current_step.channel_type == 'CONDITION_REPLY':
         clead.save(update_fields=update_fields)
+        queue_first_reply_event()
         _execute_condition_reply_step(clead, clead.current_step, now=now)
         return
 
     if has_reply_yes_branch:
         clead.save(update_fields=update_fields)
+        queue_first_reply_event()
 
         # Recover leads that were closed before the reply was detected.
         if clead.status in {'FINISHED', 'REPLIED'}:
@@ -477,6 +624,7 @@ def _handle_detected_campaign_reply(clead, now=None):
         clead.next_execution_time = None
         update_fields.extend(['status', 'current_step', 'next_execution_time'])
         clead.save(update_fields=update_fields)
+        queue_first_reply_event()
         _maybe_mark_campaign_completed(clead.campaign)
         return
 
@@ -486,6 +634,7 @@ def _handle_detected_campaign_reply(clead, now=None):
         clead.status = 'ACTIVE'
         update_fields.append('status')
     clead.save(update_fields=update_fields)
+    queue_first_reply_event()
 
 
 def _domain_lookup_candidates(domain):
