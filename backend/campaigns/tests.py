@@ -3007,3 +3007,67 @@ class MultiTenantQueueAndRateLimitTests(APITestCase):
             # Tenant B is unaffected
             self.assertTrue(_check_org_email_rate_limit(202))
             self.assertTrue(_check_org_email_rate_limit(202))
+
+
+    def test_open_click_and_reply_events_queue_outgoing_webhooks(self):
+        _, open_lead, _ = self._create_tracking_campaign_lead(
+            'Webhook open event',
+            'webhook-open-event@recipient.test',
+            {'track_opens': True},
+            channel_type='CONDITION_OPEN',
+        )
+        _, click_lead, _ = self._create_tracking_campaign_lead(
+            'Webhook click event',
+            'webhook-click-event@recipient.test',
+            {'track_clicks': True},
+            channel_type='CONDITION_CLICK',
+        )
+        reply_lead, _, _ = self._create_reply_setting_case(
+            'Webhook reply event',
+            'webhook-reply-event@acme.test',
+            True,
+        )
+
+        with patch('campaigns.tasks.dispatch_outgoing_webhook.delay') as dispatch:
+            with self.captureOnCommitCallbacks(execute=True):
+                open_response = self._post_webhook({
+                    'event': 'open',
+                    'email': 'webhook-open-event@recipient.test',
+                })
+                click_response = self._post_webhook({
+                    'event': 'click',
+                    'email': 'webhook-click-event@recipient.test',
+                })
+                reply_response = self._post_webhook({
+                    'event': 'reply',
+                    'email': 'webhook-reply-event@acme.test',
+                    'message_id': reply_lead.last_sent_message_id,
+                })
+
+        self.assertEqual(open_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(click_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(reply_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [call.args[1] for call in dispatch.call_args_list],
+            ['email.opened', 'email.clicked', 'lead.replied'],
+        )
+
+    def test_duplicate_reply_does_not_queue_duplicate_outgoing_webhooks(self):
+        campaign_lead, _, _ = self._create_reply_setting_case(
+            'Webhook duplicate reply',
+            'webhook-duplicate-reply@acme.test',
+            True,
+        )
+
+        with patch('campaigns.tasks.dispatch_outgoing_webhook.delay') as dispatch:
+            with self.captureOnCommitCallbacks(execute=True):
+                for _ in range(2):
+                    response = self._post_webhook({
+                        'event': 'reply',
+                        'email': 'webhook-duplicate-reply@acme.test',
+                        'message_id': campaign_lead.last_sent_message_id,
+                    })
+                    self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        dispatch.assert_called_once()
+        self.assertEqual(dispatch.call_args.args[1], 'lead.replied')
