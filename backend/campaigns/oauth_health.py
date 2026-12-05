@@ -4,6 +4,7 @@ import logging
 from django.conf import settings
 from django.core.mail import send_mail
 from django.db import transaction
+from django.utils import timezone
 
 from .gmail_service import _build_service
 from .models import ConnectedEmailAccount
@@ -99,9 +100,7 @@ def verify_oauth_tokens_health():
                         continue
                     if sent:
                         account.oauth_health_status = "DISCONNECTED"
-                        account.oauth_health_notified_at = __import__(
-                            "django.utils.timezone", fromlist=["now"]
-                        ).now()
+                        account.oauth_health_notified_at = timezone.now()
                         account.save(
                             update_fields=[
                                 "oauth_health_status",
