@@ -801,3 +801,11 @@ def check_imap_bounces():
                     )
 
     return f"Processed {scanned_messages} bounce emails and marked {total_bounced} campaign leads as BOUNCED."
+
+
+@shared_task
+def verify_oauth_tokens_health():
+    """Check active Gmail OAuth connections and notify owners on disconnection."""
+    from .oauth_health import verify_oauth_tokens_health as run_health_check
+
+    return run_health_check()
