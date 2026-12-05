@@ -27,6 +27,8 @@ class ConnectedEmailAccount(TenantModel):
     access_token = models.TextField(blank=True, default='')
     refresh_token = models.TextField(blank=True, null=True)
     token_expiry = models.DateTimeField(null=True, blank=True)
+    oauth_health_status = models.CharField(max_length=20, default='UNKNOWN')
+    oauth_health_notified_at = models.DateTimeField(null=True, blank=True)
     smtp_host = models.CharField(max_length=255, blank=True, null=True)
     smtp_port = models.PositiveIntegerField(blank=True, null=True)
     smtp_username = models.CharField(max_length=255, blank=True, null=True)
