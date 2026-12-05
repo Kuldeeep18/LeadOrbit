@@ -513,7 +513,14 @@ class WebhookView(APIView):
                             bounce_reason=bounce_details['bounce_reason'],
                         )
                     elif event_type == 'reply':
-                        _handle_detected_campaign_reply(cl, now=now)
+                        reply_text = (
+                            request.data.get('body')
+                            or request.data.get('text')
+                            or request.data.get('snippet')
+                            or request.data.get('message')
+                            or ''
+                        )
+                        _handle_detected_campaign_reply(cl, now=now, reply_text=str(reply_text))
                     elif event_type == 'open' and _campaign_tracking_enabled(cl.campaign, 'track_opens'):
                         cl.last_opened_at = now
                         cl.save(update_fields=['last_opened_at'])
