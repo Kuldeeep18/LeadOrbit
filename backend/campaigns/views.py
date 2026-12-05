@@ -519,7 +519,7 @@ class WebhookView(APIView):
                         cl.save(update_fields=['last_opened_at'])
                         from django.db import transaction
                         transaction.on_commit(
-                            lambda cl=cl, now=now: _queue_outgoing_webhook(cl, 'lead.opened', now=now)
+                            lambda cl=cl, now=now: _queue_outgoing_webhook(cl, 'email.opened', now=now)
                         )
                         if cl.current_step and cl.current_step.channel_type == 'CONDITION_OPEN':
                             _execute_condition_open_step(cl, cl.current_step, now=now)
@@ -528,7 +528,7 @@ class WebhookView(APIView):
                         cl.save(update_fields=['last_clicked_at'])
                         from django.db import transaction
                         transaction.on_commit(
-                            lambda cl=cl, now=now: _queue_outgoing_webhook(cl, 'lead.clicked', now=now)
+                            lambda cl=cl, now=now: _queue_outgoing_webhook(cl, 'email.clicked', now=now)
                         )
                         if cl.current_step and cl.current_step.channel_type == 'CONDITION_CLICK':
                             _execute_condition_click_step(cl, cl.current_step, now=now)
@@ -829,7 +829,7 @@ class ClickTrackingView(APIView):
                 from django.db import transaction
                 from .tasks import _queue_outgoing_webhook
                 transaction.on_commit(
-                    lambda: _queue_outgoing_webhook(lead, 'lead.clicked', now=now)
+                    lambda: _queue_outgoing_webhook(lead, 'email.clicked', now=now)
                 )
 
                 if lead.current_step and lead.current_step.channel_type == 'CONDITION_CLICK':
