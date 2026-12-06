@@ -14,7 +14,9 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from campaigns.models import Campaign, CampaignLead, ConnectedEmailAccount, DailySendCount, SequenceStep
+from campaigns.models import (
+    Campaign, CampaignLead, ConnectedEmailAccount, DailySendCount, MailboxDailySendCount, SequenceStep,
+)
 from campaigns.fields import decrypt_mailbox_credential, encrypt_mailbox_credential
 from campaigns.ai import personalize_email
 from campaigns.email_rendering import html_to_text, plain_text_to_html
@@ -31,6 +33,7 @@ from campaigns.tasks import (
     process_active_leads_once,
     rewrite_email_links,
     send_email_step,
+    update_warmup_limits,
 )
 from campaigns.utils import generate_click_token, generate_unsubscribe_token
 from leads.models import BlockedDomain, Lead
@@ -165,6 +168,70 @@ class CampaignWorkflowTests(APITestCase):
         _, clead, step = self._create_tracking_campaign_lead('Next day', 'next-day@recipient.test', {})
 
         self.assertTrue(self._send_with_mocks(clead, step).called)
+        self.assertEqual(self._daily_count(), 1)
+
+    def test_warmup_advances_by_calendar_day_and_ignores_repeated_runs(self):
+        campaign, _, _ = self._create_tracking_campaign_lead('Warmup', 'warmup@recipient.test', {})
+        account = campaign.connected_account
+        now = timezone.now()
+        ConnectedEmailAccount.objects.filter(pk=account.pk).update(
+            **ConnectedEmailAccount.initial_warmup_fields(self.organization.global_daily_send_limit),
+        )
+        self.assertEqual(update_warmup_limits(), 0)
+
+        for elapsed_days, expected_day, expected_limit, enabled in (
+            (1, 2, 15, True),
+            (5, 6, 85, True),
+            (13, 14, 1000, False),
+        ):
+            with patch('campaigns.tasks.timezone.now', return_value=now + timedelta(days=elapsed_days)):
+                self.assertEqual(update_warmup_limits(), 1)
+                self.assertEqual(update_warmup_limits(), 0)
+            account.refresh_from_db()
+            self.assertEqual(account.warmup_day, expected_day)
+            self.assertEqual(account.daily_send_limit, expected_limit)
+            self.assertEqual(account.warmup_enabled, enabled)
+
+    def test_warmup_stops_at_a_lower_ceiling(self):
+        self.organization.global_daily_send_limit = 12
+        self.organization.save(update_fields=['global_daily_send_limit'])
+        campaign, _, _ = self._create_tracking_campaign_lead('Low ceiling', 'low@recipient.test', {})
+        account = campaign.connected_account
+        ConnectedEmailAccount.objects.filter(pk=account.pk).update(
+            warmup_enabled=True,
+            warmup_start_date=timezone.now().date() - timedelta(days=1),
+            warmup_day=1,
+            daily_send_limit=10,
+        )
+        self.assertEqual(update_warmup_limits(), 1)
+        account.refresh_from_db()
+        self.assertEqual(account.warmup_day, 2)
+        self.assertEqual(account.daily_send_limit, 12)
+        self.assertFalse(account.warmup_enabled)
+
+    def test_mailbox_quota_defers_sends_and_releases_failed_reservations(self):
+        first, first_lead, first_step = self._create_tracking_campaign_lead(
+            'First mailbox', 'first@recipient.test', {},
+        )
+        second, second_lead, second_step = self._create_tracking_campaign_lead(
+            'Other mailbox', 'other@recipient.test', {},
+        )
+        account = first.connected_account
+        ConnectedEmailAccount.objects.filter(pk=account.pk).update(daily_send_limit=1)
+        self._send_with_mocks(first_lead, first_step, send_result=RuntimeError('provider down'))
+        self.assertEqual(MailboxDailySendCount.objects.get(mailbox=account).count, 0)
+        self.assertEqual(self._daily_count(), 0)
+
+        first_lead.next_execution_time = timezone.now()
+        first_lead.save(update_fields=['next_execution_time'])
+        self.assertTrue(self._send_with_mocks(first_lead, first_step).called)
+
+        second.connected_account = account
+        second.save(update_fields=['connected_account'])
+        self.assertFalse(self._send_with_mocks(second_lead, second_step).called)
+        second_lead.refresh_from_db()
+        self.assertEqual(second_lead.next_execution_time.date(), timezone.now().date() + timedelta(days=1))
+        self.assertEqual(MailboxDailySendCount.objects.get(mailbox=account).count, 1)
         self.assertEqual(self._daily_count(), 1)
 
     def test_daily_limit_is_counted_per_organization(self):
@@ -442,6 +509,17 @@ class CampaignWorkflowTests(APITestCase):
         self.assertEqual(account.smtp_host, 'smtp.acme.test')
         self.assertEqual(account.imap_host, 'imap.acme.test')
         self.assertEqual(account.connected_by, self.user)
+        self.assertTrue(account.warmup_enabled)
+        self.assertEqual(account.warmup_start_date, timezone.now().date())
+        self.assertEqual(account.warmup_day, 1)
+        self.assertEqual(account.daily_send_limit, 10)
+
+        ConnectedEmailAccount.objects.filter(pk=account.pk).update(warmup_day=2, daily_send_limit=15)
+        response = self.client.post('/api/v1/connected-accounts/', payload, format='json')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        account.refresh_from_db()
+        self.assertEqual(account.warmup_day, 2)
+        self.assertEqual(account.daily_send_limit, 15)
 
     def test_create_custom_connected_account_requires_secure_smtp_transport(self):
         payload = {
@@ -3089,14 +3167,15 @@ class GoogleOAuthStateTests(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_302_FOUND)
         self.assertIn('google_auth=connected', response['Location'])
-        self.assertTrue(
-            ConnectedEmailAccount.objects.filter(
-                organization=self.organization,
-                connected_by=self.user,
-                provider='GOOGLE',
-                email_address='sender@example.test',
-            ).exists()
+        account = ConnectedEmailAccount.objects.get(
+            organization=self.organization,
+            connected_by=self.user,
+            provider='GOOGLE',
+            email_address='sender@example.test',
         )
+        self.assertTrue(account.warmup_enabled)
+        self.assertEqual(account.warmup_day, 1)
+        self.assertEqual(account.daily_send_limit, 10)
 
         tampered_state = signed_state[:-1] + ('x' if signed_state[-1] != 'x' else 'y')
         response = self.client.get(

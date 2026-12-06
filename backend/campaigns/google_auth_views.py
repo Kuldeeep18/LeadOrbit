@@ -387,7 +387,10 @@ class GoogleOAuthCallbackView(APIView):
                 existing.token_expiry = token_expiry
                 existing.provider = 'GOOGLE'
                 existing.connected_by = user
-                existing.save()
+                fields = ['access_token', 'token_expiry', 'provider', 'connected_by', 'updated_at']
+                if refresh_token:
+                    fields.append('refresh_token')
+                existing.save(update_fields=fields)
                 action = 'updated'
                 logger.info(
                     f"[OAuth Callback] Updated sender account: {google_email} "
@@ -403,6 +406,7 @@ class GoogleOAuthCallbackView(APIView):
                     refresh_token=refresh_token or '',
                     token_expiry=token_expiry,
                     provider='GOOGLE',
+                    **ConnectedEmailAccount.initial_warmup_fields(org.global_daily_send_limit),
                 )
                 account.save()
                 action = 'connected'
@@ -483,26 +487,31 @@ class ConnectedAccountsListView(APIView):
         payload = serializer.validated_data
 
         with transaction.atomic():
+            mailbox_fields = {
+                'access_token': '',
+                'refresh_token': None,
+                'token_expiry': None,
+                'smtp_host': payload['smtp_host'].strip(),
+                'smtp_port': payload['smtp_port'],
+                'smtp_username': payload['smtp_username'],
+                'smtp_password': payload['smtp_password'],
+                'smtp_use_tls': payload.get('smtp_use_tls', True),
+                'smtp_use_ssl': payload.get('smtp_use_ssl', False),
+                'imap_host': payload['imap_host'].strip(),
+                'imap_port': payload['imap_port'],
+                'imap_username': payload['imap_username'],
+                'imap_password': payload['imap_password'],
+                'imap_use_ssl': payload.get('imap_use_ssl', True),
+            }
             account, created = ConnectedEmailAccount._default_manager.update_or_create(
                 organization=org,
                 connected_by=request.user,
                 provider='CUSTOM',
                 email_address=payload['email_address'],
-                defaults={
-                    'access_token': '',
-                    'refresh_token': None,
-                    'token_expiry': None,
-                    'smtp_host': payload['smtp_host'].strip(),
-                    'smtp_port': payload['smtp_port'],
-                    'smtp_username': payload['smtp_username'],
-                    'smtp_password': payload['smtp_password'],
-                    'smtp_use_tls': payload.get('smtp_use_tls', True),
-                    'smtp_use_ssl': payload.get('smtp_use_ssl', False),
-                    'imap_host': payload['imap_host'].strip(),
-                    'imap_port': payload['imap_port'],
-                    'imap_username': payload['imap_username'],
-                    'imap_password': payload['imap_password'],
-                    'imap_use_ssl': payload.get('imap_use_ssl', True),
+                defaults=mailbox_fields,
+                create_defaults={
+                    **mailbox_fields,
+                    **ConnectedEmailAccount.initial_warmup_fields(org.global_daily_send_limit),
                 },
             )
 
