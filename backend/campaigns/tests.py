@@ -2487,7 +2487,22 @@ class CampaignWorkflowTests(APITestCase):
     @override_settings(CRON_SECRET='tick-secret')
     def test_cron_tick_runs_scheduler_with_valid_secret(self):
         self.client.force_authenticate(user=None)
-        with patch('campaigns.tasks.process_active_leads_once', return_value=3) as process, \
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            email_address='warming@acme.test',
+            warmup_enabled=True,
+            warmup_start_date=timezone.now().date() - timedelta(days=1),
+            warmup_day=1,
+            daily_send_limit=10,
+        )
+
+        def process_leads(**kwargs):
+            account.refresh_from_db()
+            self.assertEqual(account.warmup_day, 2)
+            self.assertEqual(account.daily_send_limit, 15)
+            return 3
+
+        with patch('campaigns.tasks.process_active_leads_once', side_effect=process_leads) as process, \
                 patch('campaigns.tasks.poll_gmail_for_replies', return_value='0 replies') as replies, \
                 patch('campaigns.tasks.check_imap_bounces', side_effect=RuntimeError('imap down')):
             response = self.client.post('/api/v1/cron/tick/', HTTP_X_CRON_SECRET='tick-secret')
@@ -2495,6 +2510,7 @@ class CampaignWorkflowTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         process.assert_called_once()
         replies.assert_called_once()
+        self.assertEqual(response.data['warmup'], 1)
         self.assertEqual(response.data['processed_leads'], 3)
         self.assertEqual(response.data['replies'], '0 replies')
         self.assertIn('imap down', response.data['bounces'])
