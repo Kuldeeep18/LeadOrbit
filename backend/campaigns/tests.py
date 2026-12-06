@@ -2662,6 +2662,83 @@ class CampaignWorkflowTests(APITestCase):
         lead.refresh_from_db()
         self.assertFalse(lead.global_unsubscribe)
 
+
+    def test_one_click_unsubscribe_provider_payloads_are_idempotent(self):
+        lead = Lead.objects.create(
+            organization=self.organization, email='oneclick@acme.test',
+        )
+        url = f'/api/v1/unsubscribe/{lead.id}/{generate_unsubscribe_token(lead.id)}/'
+        client = Client(enforce_csrf_checks=True)
+        response = client.post(
+            url, 'List-Unsubscribe=One-Click',
+            content_type='application/x-www-form-urlencoded',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b'')
+        lead.refresh_from_db()
+        self.assertTrue(lead.global_unsubscribe)
+        response = client.post(url, {'List-Unsubscribe': 'One-Click'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b'')
+        lead.refresh_from_db()
+        self.assertTrue(lead.global_unsubscribe)
+
+    def test_one_click_unsubscribe_rejects_invalid_and_mismatched_tokens(self):
+        lead = Lead.objects.create(
+            organization=self.organization, email='target@acme.test',
+        )
+        other = Lead.objects.create(
+            organization=self.organization, email='other@acme.test',
+        )
+        for token in ['invalidtoken', generate_unsubscribe_token(other.id)]:
+            response = self.client.post(
+                f'/api/v1/unsubscribe/{lead.id}/{token}/',
+                {'List-Unsubscribe': 'One-Click'},
+            )
+            self.assertEqual(response.status_code, 400)
+        lead.refresh_from_db()
+        other.refresh_from_db()
+        self.assertFalse(lead.global_unsubscribe)
+        self.assertFalse(other.global_unsubscribe)
+
+    def test_unsubscribe_head_and_unsupported_methods_do_not_mutate(self):
+        lead = Lead.objects.create(
+            organization=self.organization, email='methods@acme.test',
+        )
+        url = f'/api/v1/unsubscribe/{lead.id}/{generate_unsubscribe_token(lead.id)}/'
+        self.assertEqual(self.client.head(url).status_code, 200)
+        for method in ['PUT', 'PATCH', 'DELETE']:
+            self.assertEqual(self.client.generic(method, url).status_code, 405)
+        lead.refresh_from_db()
+        self.assertFalse(lead.global_unsubscribe)
+
+    def test_campaign_mime_unsubscribe_headers_for_gmail_and_smtp(self):
+        account = MagicMock(email_address='sender@acme.test')
+        url = 'https://example.test/api/v1/unsubscribe/123/signed-token/'
+        for unsubscribe_url in [url, None]:
+            with self.subTest(unsubscribe_url=unsubscribe_url):
+                with patch('campaigns.gmail_service._build_service') as build:
+                    send_gmail(account, 'recipient@acme.test', 'Subject', '<p>Hello</p>',
+                               unsubscribe_url=unsubscribe_url)
+                    send = build.return_value.users.return_value.messages.return_value.send
+                    gmail_message = message_from_bytes(
+                        urlsafe_b64decode(send.call_args.kwargs['body']['raw'])
+                    )
+                with patch('campaigns.mailbox_service._connect_smtp') as connect:
+                    send_smtp_email(account, 'recipient@acme.test', 'Subject', '<p>Hello</p>',
+                                    unsubscribe_url=unsubscribe_url)
+                    smtp_message = message_from_string(
+                        connect.return_value.sendmail.call_args.args[2]
+                    )
+                for message in [gmail_message, smtp_message]:
+                    if unsubscribe_url:
+                        self.assertEqual(message.get_all('List-Unsubscribe'), [f'<{url}>'])
+                        self.assertEqual(message.get_all('List-Unsubscribe-Post'),
+                                         ['List-Unsubscribe=One-Click'])
+                    else:
+                        self.assertIsNone(message.get('List-Unsubscribe'))
+                        self.assertIsNone(message.get('List-Unsubscribe-Post'))
+
     def test_send_email_step_skips_unsubscribed_leads(self):
         campaign = Campaign.objects.create(
             organization=self.organization,

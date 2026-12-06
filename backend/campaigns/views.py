@@ -10,6 +10,7 @@ from django.db.models import BooleanField, ExpressionWrapper, Q
 from django.http import HttpResponseRedirect, HttpResponseBadRequest
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_http_methods
 
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -755,6 +756,7 @@ def _simple_page(title, message, extra_html=''):
 
 
 @csrf_exempt
+@require_http_methods(['GET', 'HEAD', 'POST'])
 def unsubscribe_view(request, lead_id, token):
     """
     Public unsubscribe endpoint for GDPR/CAN-SPAM compliance.
@@ -792,8 +794,12 @@ def unsubscribe_view(request, lead_id, token):
         )
         return HttpResponse(html, content_type='text/html')
 
-    lead.global_unsubscribe = True
-    lead.save(update_fields=["global_unsubscribe"])
+    if not lead.global_unsubscribe:
+        lead.global_unsubscribe = True
+        lead.save(update_fields=["global_unsubscribe"])
+
+    if request.POST.get("List-Unsubscribe") == "One-Click":
+        return HttpResponse(status=200, content_type="text/plain")
 
     html = _simple_page(
         'Unsubscribed',
