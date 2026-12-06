@@ -477,6 +477,40 @@ if (document.readyState === 'loading') {
 }
 
 // ==========================================
+// BACK TO TOP BUTTON
+// ==========================================
+
+function backToTopButton () {
+    const scrollContainer = document.querySelector(".main-area");
+    if (!scrollContainer || document.getElementById("back-to-top")) return;
+
+    const button = document.createElement('button');
+    button.type = button;
+    button.id = 'back-to-top';
+    button.className = 'back-to-top-button';
+    button.setAttribute('aria-label', 'Back to top');
+    button.title = 'Back to top';
+    button.innerHTML = '<i class="bi bi-arrow-up" aria-hidden="true"></i>';
+    document.body.appendChild(button);
+
+    const updateVisibility = () => {
+        button.classList.toggle('is-visible', scrollContainer.scrollTop > 400);
+    };
+
+    scrollContainer.addEventListener('scroll', updateVisibility, { passive: true });
+    button.addEventListener('click', () => {
+        scrollContainer.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+    updateVisibility();
+}
+
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', backToTopButton, { once: true });
+} else {
+    backToTopButton();
+}
+
+// ==========================================
 // KEYBOARD SHORTCUTS
 // ==========================================
 
