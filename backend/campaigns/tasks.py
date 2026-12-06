@@ -17,7 +17,7 @@ from django.db import transaction
 from django.db.models import F, Q
 from django.utils import timezone
 
-from .ai import personalize_email
+from .ai import analyze_reply, personalize_email
 from .email_rendering import plain_text_to_html
 from .gmail_service import (
     build_unsubscribe_url,
@@ -569,7 +569,7 @@ def _execute_condition_reply_step(clead, step, now=None):
     return
 
 
-def _handle_detected_campaign_reply(clead, now=None):
+def _handle_detected_campaign_reply(clead, now=None, reply_text=''):
     """
     Persist a detected reply and apply the campaign stop/branching policy.
 
@@ -581,6 +581,24 @@ def _handle_detected_campaign_reply(clead, now=None):
     first_detected_reply = clead.last_replied_at is None
     clead.last_replied_at = now
     update_fields = ['last_replied_at']
+
+    classification = analyze_reply(reply_text, getattr(clead, 'organization', None))
+    if classification.get('category') == 'OUT_OF_OFFICE':
+        resume_at = now + timedelta(days=7)
+        clead.status = 'PAUSED'
+        clead.next_execution_time = resume_at
+        clead.ooo_resume_at = resume_at
+        clead.save(update_fields=['last_replied_at', 'status', 'next_execution_time', 'ooo_resume_at'])
+        if first_detected_reply:
+            transaction.on_commit(
+                lambda: _queue_outgoing_webhook(clead, 'lead.replied', now=now)
+            )
+        resume_ooo_paused_lead.apply_async(
+            args=(str(clead.pk), resume_at.isoformat()),
+            eta=resume_at,
+        )
+        logger.info("Paused OOO lead %s until %s", clead.pk, resume_at.isoformat())
+        return
 
     def queue_first_reply_event():
         if first_detected_reply:
@@ -991,6 +1009,28 @@ def process_active_leads_once(now=None, time_budget_seconds=None):
 
 
 @shared_task
+def resume_ooo_paused_lead(campaign_lead_id, expected_resume_at):
+    """Resume only the OOO pause created for this exact scheduled timestamp."""
+    try:
+        clead = CampaignLead.objects.get(pk=campaign_lead_id)
+    except CampaignLead.DoesNotExist:
+        return {'status': 'skipped', 'reason': 'lead_not_found'}
+
+    if clead.status != 'PAUSED' or not clead.ooo_resume_at:
+        return {'status': 'skipped', 'reason': 'not_ooo_paused'}
+    if clead.ooo_resume_at.isoformat() != expected_resume_at:
+        return {'status': 'skipped', 'reason': 'stale_resume_task'}
+
+    now = timezone.now()
+    clead.status = 'ACTIVE'
+    clead.next_execution_time = now
+    clead.ooo_resume_at = None
+    clead.save(update_fields=['status', 'next_execution_time', 'ooo_resume_at'])
+    logger.info("Resumed OOO-paused campaign lead %s", clead.pk)
+    return {'status': 'resumed', 'campaign_lead_id': str(clead.pk)}
+
+
+@shared_task
 def poll_gmail_for_replies():
     """
     Runs every 5 minutes via Celery Beat.
@@ -1027,7 +1067,11 @@ def poll_gmail_for_replies():
         for clead in leads:
             if clead.last_sent_message_id in replies:
                 detected_at = timezone.now()
-                _handle_detected_campaign_reply(clead, now=detected_at)
+                _handle_detected_campaign_reply(
+                    clead,
+                    now=detected_at,
+                    reply_text=replies.get(clead.last_sent_message_id, ''),
+                )
                 total_replies += 1
                 logger.info(
                     "Reply detected for %s in campaign %s",
