@@ -1,6 +1,16 @@
-from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
+import uuid
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from django.core.cache import cache
+from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
+from rest_framework.test import APITestCase
+
+from campaigns.views import CampaignViewSet
+from tenants.models import Organization
 from tenants.security import RateLimitMiddleware, get_client_ip
+from tenants.throttles import TenantAIThrottle, TenantRateThrottle
+from users.models import User
 
 
 class ClientIpTests(SimpleTestCase):
@@ -91,3 +101,97 @@ class RedisRateLimitMiddlewareTests(TestCase):
                 blocked = mw.process_request(rf.get('/api/v1/leads/'))
                 self.assertIsNotNone(blocked)
                 self.assertEqual(blocked.status_code, 429)
+
+
+class TenantThrottleKeyTests(SimpleTestCase):
+    def _request_for(self, user):
+        request = RequestFactory().get('/api/v1/leads/')
+        request.user = user
+        return request
+
+    def test_same_tenant_uses_the_same_bucket(self):
+        organization_id = uuid.uuid4()
+        user = SimpleNamespace(is_authenticated=True, organization_id=organization_id)
+        throttle = TenantRateThrottle()
+
+        self.assertEqual(
+            throttle.get_cache_key(self._request_for(user), None),
+            throttle.get_cache_key(self._request_for(user), None),
+        )
+
+    def test_different_tenants_use_different_buckets(self):
+        first_user = SimpleNamespace(is_authenticated=True, organization_id=uuid.uuid4())
+        second_user = SimpleNamespace(is_authenticated=True, organization_id=uuid.uuid4())
+        throttle = TenantRateThrottle()
+
+        self.assertNotEqual(
+            throttle.get_cache_key(self._request_for(first_user), None),
+            throttle.get_cache_key(self._request_for(second_user), None),
+        )
+
+    def test_anonymous_requests_are_not_tenant_throttled(self):
+        user = SimpleNamespace(is_authenticated=False, organization_id=uuid.uuid4())
+
+        self.assertIsNone(TenantRateThrottle().get_cache_key(self._request_for(user), None))
+
+    def test_users_without_an_organization_do_not_share_a_global_bucket(self):
+        user = SimpleNamespace(is_authenticated=True, organization_id=None)
+
+        self.assertIsNone(TenantRateThrottle().get_cache_key(self._request_for(user), None))
+
+    def test_ai_scope_uses_a_separate_bucket(self):
+        user = SimpleNamespace(is_authenticated=True, organization_id=uuid.uuid4())
+
+        general_key = TenantRateThrottle().get_cache_key(self._request_for(user), None)
+        ai_key = TenantAIThrottle().get_cache_key(self._request_for(user), None)
+
+        self.assertNotEqual(general_key, ai_key)
+        self.assertIn('tenant_ai', ai_key)
+
+
+class TenantThrottleAPITests(APITestCase):
+    def setUp(self):
+        cache.clear()
+        self.org_a = Organization.objects.create(name='Throttle Org A')
+        self.org_b = Organization.objects.create(name='Throttle Org B')
+        self.user_a = User.objects.create_user(
+            email='throttle-a@example.com',
+            password='StrongPass123!',
+            organization=self.org_a,
+            role=User.ROLE_ADMIN,
+        )
+        self.user_b = User.objects.create_user(
+            email='throttle-b@example.com',
+            password='StrongPass123!',
+            organization=self.org_b,
+            role=User.ROLE_ADMIN,
+        )
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_general_limit_is_isolated_per_organization(self):
+        throttle_rates = {'tenant': '2/minute', 'tenant_ai': '1/minute'}
+        with patch.dict(TenantRateThrottle.THROTTLE_RATES, throttle_rates):
+            self.client.force_authenticate(self.user_a)
+            self.assertEqual(self.client.get('/api/v1/leads/').status_code, 200)
+            self.assertEqual(self.client.get('/api/v1/leads/').status_code, 200)
+            self.assertEqual(self.client.get('/api/v1/leads/').status_code, 429)
+
+            self.client.force_authenticate(self.user_b)
+            self.assertEqual(self.client.get('/api/v1/leads/').status_code, 200)
+
+    def test_heavy_campaign_actions_add_the_ai_throttle(self):
+        view = CampaignViewSet()
+
+        view.action = 'launch'
+        self.assertEqual(
+            [type(throttle) for throttle in view.get_throttles()],
+            [TenantRateThrottle, TenantAIThrottle],
+        )
+
+        view.action = 'list'
+        self.assertEqual(
+            [type(throttle) for throttle in view.get_throttles()],
+            [TenantRateThrottle],
+        )
