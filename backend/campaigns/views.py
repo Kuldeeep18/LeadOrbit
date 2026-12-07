@@ -18,6 +18,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
 from leads.models import Lead
+from tenants.throttles import TenantAIThrottle, TenantRateThrottle
 from users.permissions import IsOrgManager
 
 from .models import Campaign, CampaignLead, SequenceStep, EmailTemplate
@@ -37,6 +38,7 @@ def _secret_matches(expected, provided):
 class CampaignViewSet(viewsets.ModelViewSet):
     serializer_class = CampaignSerializer
     queryset = Campaign.objects.all()
+    throttle_classes = (TenantRateThrottle,)
     manager_actions = frozenset({
         'create',
         'update',
@@ -47,12 +49,19 @@ class CampaignViewSet(viewsets.ModelViewSet):
         'pause',
         'resume',
     })
+    resource_intensive_actions = frozenset({'enroll', 'launch', 'process_now'})
 
     def get_permissions(self):
         permissions = super().get_permissions()
         if self.action in self.manager_actions:
             permissions.append(IsOrgManager())
         return permissions
+
+    def get_throttles(self):
+        throttles = super().get_throttles()
+        if self.action in self.resource_intensive_actions:
+            throttles.append(TenantAIThrottle())
+        return throttles
 
     def get_queryset(self):
         cutoff = timezone.now() - timedelta(days=STALE_AFTER_DAYS)
@@ -386,6 +395,7 @@ class CampaignViewSet(viewsets.ModelViewSet):
 class SequenceStepViewSet(viewsets.ModelViewSet):
     serializer_class = SequenceStepSerializer
     queryset = SequenceStep.objects.all()
+    throttle_classes = (TenantRateThrottle,)
     manager_actions = frozenset({'create', 'update', 'partial_update', 'destroy'})
 
     def get_permissions(self):
@@ -406,6 +416,7 @@ class EmailTemplateViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated, IsEmailVerified]
     serializer_class = EmailTemplateSerializer
     queryset = EmailTemplate.objects.all()
+    throttle_classes = (TenantRateThrottle,)
 
     def get_queryset(self):
         return EmailTemplate.objects.filter(organization=self.request.user.organization)

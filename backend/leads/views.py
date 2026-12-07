@@ -8,6 +8,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.decorators import action
 from rest_framework.response import Response
+from tenants.throttles import TenantAIThrottle, TenantRateThrottle
 from users.permissions import IsOrgManager
 from .models import BlockedDomain, Lead, LeadImportJob, Tag, LeadTag
 from .serializers import BlockedDomainSerializer, LeadImportJobSerializer, LeadSerializer, TagSerializer
@@ -53,6 +54,7 @@ class LeadImportJobPagination(PageNumberPagination):
 class LeadViewSet(viewsets.ModelViewSet):
     serializer_class = LeadSerializer
     queryset = Lead.objects.all()
+    throttle_classes = (TenantRateThrottle,)
     manager_actions = frozenset({
         'create',
         'update',
@@ -238,6 +240,7 @@ class BlockedDomainViewSet(viewsets.ModelViewSet):
 class LeadScrapeStartView(APIView):
     """POST /api/v1/leads/scrape/ — Start an AI browser lead-scraping job."""
 
+    throttle_classes = (TenantRateThrottle, TenantAIThrottle)
     COOLDOWN_SECONDS = 300  # 5 minutes between scrape jobs per organization
 
     def post(self, request):

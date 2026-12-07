@@ -17,3 +17,7 @@ class TenantRateThrottle(SimpleRateThrottle):
             'scope': self.scope,
             'ident': organization_id,
         }
+
+
+class TenantAIThrottle(TenantRateThrottle):
+    scope = 'tenant_ai'
