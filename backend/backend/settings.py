@@ -170,6 +170,9 @@ STATIC_ROOT = os.getenv('STATIC_ROOT', str(BASE_DIR / 'staticfiles'))
 WHITENOISE_AUTOREFRESH = DEBUG
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
+TENANT_RATE_LIMIT_PER_MINUTE = os.getenv('TENANT_RATE_LIMIT_PER_MINUTE', '60/minute')
+TENANT_AI_RATE_LIMIT_PER_MINUTE = os.getenv('TENANT_AI_RATE_LIMIT_PER_MINUTE', '5/minute')
+
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
         'rest_framework_simplejwt.authentication.JWTAuthentication',
@@ -177,7 +180,14 @@ REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': (
         'rest_framework.permissions.IsAuthenticated',
         'users.permissions.IsEmailVerified',
-    )
+    ),
+    'DEFAULT_THROTTLE_CLASSES': (
+        'tenants.throttles.TenantRateThrottle',
+    ),
+    'DEFAULT_THROTTLE_RATES': {
+        'tenant': TENANT_RATE_LIMIT_PER_MINUTE,
+        'tenant_ai': TENANT_AI_RATE_LIMIT_PER_MINUTE,
+    },
 }
 
 # Rate limiting (requests per minute per IP; 0 disables)
