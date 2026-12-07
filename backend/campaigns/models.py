@@ -2,11 +2,15 @@ from django.db import models
 from django.conf import settings
 from django.db.models import Q
 from django.db.models.functions import Lower
+from django.utils import timezone
 from tenants.models import TenantModel
 from leads.models import Lead
 import uuid
 
 from .fields import EncryptedTextField
+
+MAILBOX_WARMUP_LIMITS = (10, 15, 25, 40, 60, 85, 120, 170, 240, 330, 450, 600, 800)
+
 
 class ConnectedEmailAccount(TenantModel):
     PROVIDER_CHOICES = (
@@ -40,6 +44,20 @@ class ConnectedEmailAccount(TenantModel):
     imap_username = models.CharField(max_length=255, blank=True, null=True)
     imap_password = EncryptedTextField(blank=True, null=True)
     imap_use_ssl = models.BooleanField(default=True)
+    warmup_enabled = models.BooleanField(default=False)
+    warmup_start_date = models.DateField(null=True, blank=True)
+    warmup_day = models.PositiveSmallIntegerField(default=0)
+    daily_send_limit = models.PositiveIntegerField(null=True, blank=True)
+
+    @staticmethod
+    def initial_warmup_fields(ceiling):
+        limit = min(MAILBOX_WARMUP_LIMITS[0], ceiling)
+        return {
+            'warmup_enabled': limit < ceiling,
+            'warmup_start_date': timezone.now().date(),
+            'warmup_day': 1,
+            'daily_send_limit': limit,
+        }
 
     class Meta:
         constraints = [
@@ -171,3 +189,17 @@ class DailySendCount(TenantModel):
 
     def __str__(self):
         return f"{self.organization_id} {self.date}: {self.count}"
+
+
+class MailboxDailySendCount(models.Model):
+    mailbox = models.ForeignKey(ConnectedEmailAccount, on_delete=models.CASCADE)
+    date = models.DateField()
+    count = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['mailbox', 'date'],
+                name='unique_daily_send_count_per_mailbox',
+            ),
+        ]

@@ -704,22 +704,33 @@ class DashboardAnalyticsView(APIView):
 class CronTickView(APIView):
     """
     POST /api/v1/cron/tick/
-    Runs the campaign scheduler once: sends due sequence steps, then polls for
-    replies and bounces. Replaces Celery worker/beat on hosts that only run a
-    web process (e.g. Render free); call it every few minutes from a free cron
-    (GitHub Actions, cron-job.org). Requires the X-Cron-Secret header.
+    Runs the campaign scheduler once: updates mailbox warm-up limits, sends due
+    sequence steps, then polls for replies and bounces. On web-only hosts,
+    call it every few minutes from an external scheduler in place of Celery
+    worker/beat. Requires the X-Cron-Secret header.
     """
     permission_classes = [AllowAny]
     authentication_classes = []
 
     def post(self, request, *args, **kwargs):
-        from .tasks import check_imap_bounces, poll_gmail_for_replies, process_active_leads_once
+        from .tasks import (
+            check_imap_bounces,
+            poll_gmail_for_replies,
+            process_active_leads_once,
+            update_warmup_limits,
+        )
 
         if not _secret_matches(getattr(django_settings, 'CRON_SECRET', ''), request.headers.get('X-Cron-Secret')):
             return Response({'detail': 'Forbidden'}, status=status.HTTP_403_FORBIDDEN)
 
         budget = int(getattr(django_settings, 'CRON_TICK_TIME_BUDGET_SECONDS', 60) or 0)
-        results = {'processed_leads': process_active_leads_once(time_budget_seconds=budget or None)}
+        results = {}
+        try:
+            results['warmup'] = update_warmup_limits()
+        except Exception as exc:
+            logger.exception('Cron tick warmup failed')
+            results['warmup'] = f'error: {exc}'
+        results['processed_leads'] = process_active_leads_once(time_budget_seconds=budget or None)
         for name, task in (('replies', poll_gmail_for_replies), ('bounces', check_imap_bounces)):
             try:
                 results[name] = task()

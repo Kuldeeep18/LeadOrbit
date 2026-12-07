@@ -32,7 +32,15 @@ from .mailbox_service import (
     send_smtp_email,
 )
 from .notifications import notify_email_bounced
-from .models import Campaign, CampaignLead, ConnectedEmailAccount, DailySendCount, SequenceStep
+from .models import (
+    MAILBOX_WARMUP_LIMITS,
+    Campaign,
+    CampaignLead,
+    ConnectedEmailAccount,
+    DailySendCount,
+    MailboxDailySendCount,
+    SequenceStep,
+)
 from .utils import generate_click_token
 from leads.models import BlockedDomain, normalize_domain
 from tenants.models import Organization
@@ -776,14 +784,40 @@ def _check_org_email_rate_limit(organization_id, campaign_id=None):
     return count <= limit
 
 
-def _reserve_daily_send(organization):
+@shared_task
+def update_warmup_limits():
+    """Apply the limit for the current UTC calendar day to each warming mailbox."""
+    today = timezone.now().date()
+    final_day = len(MAILBOX_WARMUP_LIMITS) + 1
+    warming = ConnectedEmailAccount.objects.filter(
+        warmup_enabled=True, warmup_start_date__lte=today,
+    )
+    updated = 0
+    for account in warming.select_related('organization').iterator():
+        day = min((today - account.warmup_start_date).days + 1, final_day)
+        ceiling = account.organization.global_daily_send_limit
+        limit = min(MAILBOX_WARMUP_LIMITS[day - 1], ceiling) if day < final_day else ceiling
+        if (day, limit) == (account.warmup_day, account.daily_send_limit) and limit < ceiling:
+            continue
+        # A concurrent task may already have applied this day or a later day.
+        updated += warming.filter(
+            pk=account.pk,
+            warmup_start_date=account.warmup_start_date,
+            warmup_day=account.warmup_day,
+            daily_send_limit=account.daily_send_limit,
+            warmup_day__lte=day,
+        ).update(warmup_day=day, daily_send_limit=limit, warmup_enabled=limit < ceiling)
+    return updated
+
+
+def _reserve_daily_send(organization, today=None):
     """
     Take one email from the organization's budget for today (all campaigns combined).
 
     Returns True when the send may go ahead and False once the daily limit is reached.
     The conditional UPDATE is atomic, so two workers can never both take the last slot.
     """
-    today = timezone.now().date()
+    today = today or timezone.now().date()
     DailySendCount.objects.get_or_create(organization=organization, date=today)
     taken = DailySendCount.objects.filter(
         organization=organization,
@@ -793,13 +827,38 @@ def _reserve_daily_send(organization):
     return taken == 1
 
 
-def _release_daily_send(organization):
+def _release_daily_send(organization, today):
     """Give back a slot taken by _reserve_daily_send when the email was not actually sent."""
     DailySendCount.objects.filter(
         organization=organization,
-        date=timezone.now().date(),
+        date=today,
         count__gt=0,
     ).update(count=F('count') - 1)
+
+
+def _reserve_campaign_send(organization, account, today):
+    if account is None or account.daily_send_limit is None:
+        return _reserve_daily_send(organization, today)
+
+    with transaction.atomic():
+        if not _reserve_daily_send(organization, today):
+            return False
+        usage, _ = MailboxDailySendCount.objects.get_or_create(mailbox=account, date=today)
+        if MailboxDailySendCount.objects.filter(
+            pk=usage.pk, count__lt=account.daily_send_limit,
+        ).update(count=F('count') + 1):
+            return True
+        transaction.set_rollback(True)
+        return False
+
+
+def _release_campaign_send(organization, account, today):
+    with transaction.atomic():
+        _release_daily_send(organization, today)
+        if account is not None and account.daily_send_limit is not None:
+            MailboxDailySendCount.objects.filter(
+                mailbox=account, date=today, count__gt=0,
+            ).update(count=F('count') - 1)
 
 
 def _start_of_next_day(now=None):
@@ -859,24 +918,25 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
             return
 
         organization = clead.campaign.organization
-        if not _reserve_daily_send(organization):
-            clead.next_execution_time = _start_of_next_day()
+        account = clead.campaign.connected_account
+        now = timezone.now()
+        if not _reserve_campaign_send(organization, account, now.date()):
+            clead.next_execution_time = _start_of_next_day(now)
             clead.save(update_fields=['next_execution_time'])
             logger.info(
-                f"Daily send limit ({organization.global_daily_send_limit}) reached for "
-                f"organization {organization.id}; deferring {clead.lead.email} to tomorrow."
+                f"Organization or mailbox daily send limit reached; "
+                f"deferring {clead.lead.email} to tomorrow."
             )
             return
 
-        subject, body = personalize_email(step.template_subject, step.template_body, clead.lead)
-        # Always convert builder text to HTML; tracking is an independent campaign setting.
-        body = plain_text_to_html(body)
-        if _campaign_tracking_enabled(clead.campaign, 'track_clicks'):
-            body = rewrite_email_links(body, campaign_lead_id, step_id)
+        try:
+            subject, body = personalize_email(step.template_subject, step.template_body, clead.lead)
+            # Always convert builder text to HTML; tracking is an independent campaign setting.
+            body = plain_text_to_html(body)
+            if _campaign_tracking_enabled(clead.campaign, 'track_clicks'):
+                body = rewrite_email_links(body, campaign_lead_id, step_id)
 
-        account = clead.campaign.connected_account
-        if account:
-            try:
+            if account:
                 if account.provider == 'GOOGLE':
                     message_id = send_gmail(
                         account,
@@ -897,18 +957,18 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                     logger.info(f"SMTP SENT to {clead.lead.email} | msg_id={message_id}")
                 else:
                     raise RuntimeError(f"Unsupported email provider: {account.provider}")
-                clead.last_sent_message_id = message_id
-                clead.save(update_fields=['last_sent_message_id'])
-            except Exception as send_err:
-                logger.error(f"Email send failed for {clead.lead.email}: {send_err}")
-                # The email was not sent, so it must not use up today's limit.
-                _release_daily_send(organization)
-                # Restore next_execution_time so the lead can be retried later.
-                clead.next_execution_time = timezone.now() + timedelta(minutes=15)
-                clead.save(update_fields=['next_execution_time'])
-                return
-        else:
-            logger.info(f"Mock SENDING EMAIL to {clead.lead.email} | Subject: {subject}")
+            else:
+                logger.info(f"Mock SENDING EMAIL to {clead.lead.email} | Subject: {subject}")
+        except Exception as send_err:
+            logger.error(f"Email send failed for {clead.lead.email}: {send_err}")
+            _release_campaign_send(organization, account, now.date())
+            clead.next_execution_time = timezone.now() + timedelta(minutes=15)
+            clead.save(update_fields=['next_execution_time'])
+            return
+
+        if account:
+            clead.last_sent_message_id = message_id
+            clead.save(update_fields=['last_sent_message_id'])
 
         Campaign.objects.filter(id=clead.campaign_id).update(last_sent_at=timezone.now())
 

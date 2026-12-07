@@ -5,6 +5,7 @@ from pathlib import Path
 import os
 import re
 import sys
+from celery.schedules import crontab
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -195,6 +196,10 @@ CELERY_TASK_ALWAYS_EAGER = os.getenv(
 CELERY_TASK_EAGER_PROPAGATES = True
 
 CELERY_BEAT_SCHEDULE = {
+    'update-mailbox-warmup-limits-daily': {
+        'task': 'campaigns.tasks.update_warmup_limits',
+        'schedule': crontab(hour=0, minute=0),
+    },
     'process-campaign-leads-every-minute': {
         'task': 'campaigns.tasks.process_active_leads',
         'schedule': 60.0,
