@@ -6,7 +6,11 @@ import requests
 from django.conf import settings
 
 logger = logging.getLogger(__name__)
-MERGE_TAG_PATTERN = re.compile(r'{{\s*([a-zA-Z0-9_]+)\s*}}')
+MERGE_TAG_PATTERN = re.compile(
+    r"{{\s*(?P<token>[a-zA-Z0-9_]+)\s*"
+    r"""(?:(?:\|\s*default\s*:|\|\|)\s*"""
+    r"""(?P<fallback>'(?:[^'\\\r\n]|\\[^\r\n])*'|"(?:[^"\\\r\n]|\\[^\r\n])*")\s*)?}}"""
+)
 
 
 def _get_gemini_api_key(organization=None):
@@ -183,13 +187,19 @@ def _apply_merge_tags(text, lead):
             custom_replacements[normalized_key] = '' if value is None else str(value)
 
     def replace_match(match):
-        token = match.group(1)
+        token = match.group('token')
         if token in standard_replacements:
-            return standard_replacements[token]
-        normalized_token = re.sub(r'[^a-z0-9]+', '_', token.strip().lower()).strip('_')
-        if normalized_token in custom_replacements:
-            return custom_replacements[normalized_token]
-        return match.group(0)
+            value = standard_replacements[token]
+        else:
+            normalized_token = re.sub(r'[^a-z0-9]+', '_', token.lower()).strip('_')
+            value = custom_replacements.get(normalized_token)
+
+        fallback = match.group('fallback')
+        if fallback is not None and (value is None or not value.strip()):
+            quote = fallback[0]
+            # Decode only escaped delimiters and backslashes within the literal.
+            return re.sub(r'\\([\\' + quote + r'])', r'\1', fallback[1:-1])
+        return match.group(0) if value is None else value
 
     return MERGE_TAG_PATTERN.sub(replace_match, base)
 

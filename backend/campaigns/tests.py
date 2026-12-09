@@ -1,6 +1,7 @@
 import itertools
 from base64 import urlsafe_b64decode
 from datetime import timedelta
+from types import SimpleNamespace
 from email import message_from_bytes, message_from_string
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlparse
@@ -9,7 +10,7 @@ from bs4 import BeautifulSoup
 from django.core import signing
 from django.core.exceptions import ImproperlyConfigured
 from django.db import connection
-from django.test import Client, override_settings
+from django.test import Client, SimpleTestCase, override_settings
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -18,7 +19,7 @@ from campaigns.models import (
     Campaign, CampaignLead, ConnectedEmailAccount, DailySendCount, MailboxDailySendCount, SequenceStep,
 )
 from campaigns.fields import decrypt_mailbox_credential, encrypt_mailbox_credential
-from campaigns.ai import personalize_email
+from campaigns.ai import _apply_merge_tags, personalize_email
 from campaigns.email_rendering import html_to_text, plain_text_to_html
 from campaigns.gmail_service import check_for_replies, send_gmail
 from campaigns.mailbox_service import find_imap_bounce_candidates, send_smtp_email
@@ -39,6 +40,53 @@ from campaigns.utils import generate_click_token, generate_unsubscribe_token
 from leads.models import BlockedDomain, Lead
 from tenants.models import Organization
 from users.models import User
+
+
+class FallbackMergeTagTests(SimpleTestCase):
+    def setUp(self):
+        self.lead = SimpleNamespace(
+            first_name='', last_name=None, company='  ', email='casey@example.test',
+            custom_variables={'Team Size': 0, 'Subscribed': False, 'Region': None},
+        )
+
+    @override_settings(AI_PROVIDER='none')
+    def test_personalization_renders_fallbacks_in_subject_and_body(self):
+        subject, body = personalize_email(
+            "Hi {{ first_name | default: 'there' }}",
+            'Hello {{ company || "your team" }} from {{ email || "unknown" }}.',
+            self.lead,
+        )
+        self.assertEqual(subject, 'Hi there')
+        self.assertEqual(body, 'Hello your team from casey@example.test.')
+
+    def test_nonblank_standard_and_custom_values_take_precedence(self):
+        self.lead.first_name = 'Casey'
+        self.assertEqual(
+            _apply_merge_tags(
+                "{{ firstName || 'friend' }}: {{ team_size | default: 'unknown' }}"
+                " ({{ subscribed || 'unknown' }})",
+                self.lead,
+            ),
+            'Casey: 0 (False)',
+        )
+
+    def test_missing_values_and_quoted_literals(self):
+        cases = [
+            ("{{ region | default: 'local' }}", 'local'),
+            ('{{ missing || "" }}', ''),
+            (r"{{ lastName || 'it\'s {{ literal }}' }}", "it's {{ literal }}"),
+            (r'{{ missing | default: "say \"hello\" \\ team" }}', r'say "hello" \ team'),
+        ]
+        for template, expected in cases:
+            with self.subTest(template=template):
+                self.assertEqual(_apply_merge_tags(template, self.lead), expected)
+
+    def test_plain_and_malformed_tags_keep_existing_behavior(self):
+        template = "{{first_name}}|{{missing}}|{{ first_name || unquoted }}|{{lastName | other: 'x'}}"
+        self.assertEqual(
+            _apply_merge_tags(template, self.lead),
+            "|{{missing}}|{{ first_name || unquoted }}|{{lastName | other: 'x'}}",
+        )
 
 
 @override_settings(GEMINI_API_KEY='')
