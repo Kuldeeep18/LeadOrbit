@@ -52,7 +52,9 @@ Contributions are welcome. The full workflow is in [CONTRIBUTING.md](CONTRIBUTIN
 - SMS, call, LinkedIn and WhatsApp steps as manual task reminders in a sequence
 - Open/reply/click/bounce tracking through the webhook endpoint
 - Optional send-time AI personalization through a self-hosted Ollama model (no API key) or Gemini. Off by default; emails then go out as written with merge tags filled in
-- Per-lead merge tag replacement
+- Per-lead merge tags in email subjects and bodies, with optional quoted fallbacks like
+  `{{ first_name | default: 'there' }}` or `{{ first_name || "there" }}`.
+  The fallback is used for missing or blank lead values.
 - Dashboard and analytics pages backed by API data
 - Celery tasks for CSV import, campaign processing, and reply polling
 
