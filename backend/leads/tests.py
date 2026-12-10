@@ -1,4 +1,5 @@
 from datetime import timedelta
+import json
 import uuid
 from unittest.mock import patch
 
@@ -9,6 +10,7 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
+from leads.csv_mapping import suggest_fields
 from leads.models import BlockedDomain, Lead, Tag, LeadTag, LeadImportJob
 from leads.tasks import import_leads_from_csv
 from tenants.models import Organization
@@ -125,6 +127,82 @@ class LeadImportTests(APITestCase):
         import_leads_from_csv(csv_data, str(self.organization.id))
         lead = Lead.objects.get(organization=self.organization, email='intl@example.com')
         self.assertEqual(lead.phone, '+15551234567')
+
+
+class LeadCsvMappingTests(APITestCase):
+    preview_url = '/api/v1/leads/preview_csv/'
+    import_url = '/api/v1/leads/import_csv/'
+
+    def setUp(self):
+        self.organization = Organization.objects.create(name='Mapping Org')
+        self.user = _make_user(self.organization)
+        self.client.force_authenticate(self.user)
+
+    @staticmethod
+    def upload(contents):
+        return SimpleUploadedFile('contacts.csv', contents, content_type='text/csv')
+
+    def test_suggestions_are_conservative_and_one_to_one(self):
+        headers = ['E-mail', 'Frist Name', 'Surname', 'Telephone', 'Industry', '']
+        self.assertEqual(suggest_fields(headers), ['email', 'first_name', 'last_name', 'phone', None, None])
+        self.assertEqual(suggest_fields(['Mail Address', 'Email Address']), [None, None])
+        self.assertEqual(suggest_fields(['Work Emaill', 'Email']), [None, 'email'])
+
+    def test_preview_then_import_uses_user_override_and_preserves_custom_fields(self):
+        contents = (
+            '\ufeff"Mail Address";Name;Name;Industry\n'
+            'mapped@example.com;Lee;Chen;Education\n'
+        ).encode('utf-8')
+        preview = self.client.post(self.preview_url, {'file': self.upload(contents)}, format='multipart')
+        self.assertEqual(preview.status_code, status.HTTP_200_OK)
+        self.assertEqual(preview.data['headers'], ['Mail Address', 'Name', 'Name', 'Industry'])
+        self.assertEqual(preview.data['suggestions'], ['email', None, None, None])
+        self.assertFalse(Lead.objects.exists())
+        self.assertFalse(LeadImportJob.objects.exists())
+
+        mapping = {'headers': preview.data['headers'], 'fields': ['email', 'first_name', 'last_name', None]}
+        result = self.client.post(
+            self.import_url, {'file': self.upload(contents), 'mapping': json.dumps(mapping)}, format='multipart',
+        )
+        self.assertEqual(result.status_code, status.HTTP_202_ACCEPTED)
+        lead = Lead.objects.get(organization=self.organization, email='mapped@example.com')
+        self.assertEqual((lead.first_name, lead.last_name), ('Lee', 'Chen'))
+        self.assertEqual(lead.custom_variables, {'industry': 'Education'})
+        self.assertEqual(LeadImportJob.objects.get(id=result.data['job_id']).imported_count, 1)
+
+    def test_invalid_mapping_does_not_enqueue_an_import(self):
+        headers = ['Primary', 'Secondary']
+        cases = [
+            {'headers': headers[::-1], 'fields': ['email', None]},
+            {'headers': headers, 'fields': ['email', 'email']},
+            {'headers': headers, 'fields': ['email', 'organization']},
+            {'headers': headers, 'fields': ['first_name', None]},
+            {'headers': headers, 'fields': ['email']},
+        ]
+        with patch('leads.tasks.import_leads_from_csv.delay') as enqueue:
+            for mapping in cases:
+                with self.subTest(mapping=mapping):
+                    result = self.client.post(self.import_url, {
+                        'file': self.upload(b'Primary,Secondary\nfirst@example.com,Sam\n'),
+                        'mapping': json.dumps(mapping),
+                    }, format='multipart')
+                    self.assertEqual(result.status_code, status.HTTP_400_BAD_REQUEST)
+            enqueue.assert_not_called()
+        self.assertFalse(LeadImportJob.objects.exists())
+
+    def test_preview_requires_same_role_as_import(self):
+        self.user.role = User.ROLE_MEMBER
+        self.user.save(update_fields=['role'])
+        for url in (self.preview_url, self.import_url):
+            with self.subTest(url=url):
+                result = self.client.post(url, {'file': self.upload(b'Email\n')}, format='multipart')
+                self.assertEqual(result.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_preview_reuses_upload_limit(self):
+        with patch('leads.views.MAX_CSV_IMPORT_BYTES', 5):
+            result = self.client.post(self.preview_url, {'file': self.upload(b'Email,Company\n')}, format='multipart')
+        self.assertEqual(result.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(LeadImportJob.objects.exists())
 
 
 class LeadIsolationAPITests(APITestCase):
