@@ -37,6 +37,7 @@ class FakeClient:
         self._workflow_runs = workflow_runs or {}
         self._repo_owner = repo_owner.lower()
         self.assigned_calls = []
+        self.unassigned_calls = []
         self.posted_comments = []
         self.added_labels = []
         self.merged_prs = []
@@ -65,6 +66,9 @@ class FakeClient:
 
     def assign_issue(self, issue_number, username):
         self.assigned_calls.append((issue_number, username))
+
+    def unassign_issue(self, issue_number, username):
+        self.unassigned_calls.append((issue_number, username))
 
     def post_comment(self, number, body):
         self.posted_comments.append((number, body))
@@ -114,6 +118,12 @@ class ParsingHelperTests(unittest.TestCase):
         self.assertFalse(ca.wants_issue_assignment("Do not assign this yet"))
         self.assertFalse(ca.wants_issue_assignment("Looks good to me!"))
 
+    def test_wants_issue_unassignment_patterns(self):
+        self.assertTrue(ca.wants_issue_unassignment("/unassign"))
+        self.assertTrue(ca.wants_issue_unassignment("unassign/"))
+        self.assertTrue(ca.wants_issue_unassignment("Please unassign me from this issue"))
+        self.assertFalse(ca.wants_issue_unassignment("/assign"))
+
     def test_extract_linked_issue_numbers(self):
         self.assertEqual(ca.extract_linked_issue_numbers("Closes #746\nFixes #747"), [746, 747])
         self.assertEqual(
@@ -153,6 +163,15 @@ class IssueCommentAutomationTests(unittest.TestCase):
         ca.handle_issue_comment(client, 746, "alice", "User", "/assign")
         self.assertEqual(client.assigned_calls, [(746, "alice")])
         self.assertIn("You have been **assigned**", client.posted_comments[0][1])
+
+    def test_assigned_user_can_unassign_via_comment(self):
+        client = FakeClient(
+            stargazers=["alice"],
+            issues={406: {"number": 406, "state": "open", "assignees": [{"login": "alice"}]}},
+        )
+        ca.handle_issue_comment(client, 406, "alice", "User", "/unassign")
+        self.assertEqual(client.unassigned_calls, [(406, "alice")])
+        self.assertIn("unassigned", client.posted_comments[0][1])
 
     def test_stargazer_with_existing_open_issue_hits_one_issue_limit(self):
         client = FakeClient(
@@ -437,6 +456,38 @@ class PrAutomationTests(unittest.TestCase):
         )
         self.assertEqual(ca.process_open_prs(client), 0)
         self.assertEqual(client.merged_prs, [])
+
+    def test_lightweight_open_pr_without_mergeable_fetches_pr_details_before_merge(self):
+        light_pr = self._make_pr(number=772, author="alice")
+        light_pr.pop("mergeable", None)
+        light_pr.pop("mergeStateStatus", None)
+        full_pr = self._make_pr(number=772, author="alice", merge_state="CLEAN")
+        client = FakeClient(
+            stargazers=["alice"],
+            issues={746: {"number": 746, "state": "open", "title": "LO-135 [Easy]: Title", "assignees": [{"login": "alice"}], "labels": [], "user": {"login": "kuldeeep18"}}},
+            open_prs=[light_pr],
+            pr_refresh_sequence={772: [full_pr]},
+            check_runs={"abc123456789": self._passing_checks()},
+        )
+        self.assertEqual(ca.process_open_prs(client), 1)
+        self.assertEqual(client.merged_prs, [772])
+
+    def test_run_gh_retry_retries_transient_502(self):
+        client = ca.GitHubClient(repo="Kuldeeep18/LeadOrbit", dry_run=True)
+        calls = {"n": 0}
+        sleeps = []
+
+        def fake_run_gh(args):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise RuntimeError("HTTP 502: 502 Bad Gateway (https://api.github.com/graphql)")
+            return "[]"
+
+        client.run_gh = fake_run_gh
+        client.wait_seconds = sleeps.append
+        self.assertEqual(client.run_gh_retry(["pr", "list"]), "[]")
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(sleeps, [2, 4])
 
 
 if __name__ == "__main__":

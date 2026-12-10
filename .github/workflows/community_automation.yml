@@ -3,14 +3,12 @@ name: LeadOrbit Community Automation
 on:
   issue_comment:
     types: [created]
-  pull_request_target:
-    types: [opened, reopened, synchronize, edited, ready_for_review]
   watch:
     # Fires immediately whenever someone stars the repository!
     types: [started]
   workflow_run:
     workflows: ["CI"]
-    types: [completed]
+    types: [requested, completed]
   schedule:
     # Periodic sweep catches any missed stars and merges PRs queued by the 2 PRs/day cap.
     - cron: "*/15 * * * *"
@@ -28,7 +26,7 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: leadorbit-community-automation-${{ github.event.issue.number || github.event.pull_request.number || 'sweep' }}
+  group: leadorbit-community-automation-${{ github.event.issue.number || 'sweep' }}
   cancel-in-progress: false
 
 jobs:
@@ -62,7 +60,6 @@ jobs:
 
   pr-automation:
     if: >-
-      github.event_name == 'pull_request_target' ||
       github.event_name == 'watch' ||
       github.event_name == 'workflow_run' ||
       github.event_name == 'schedule' ||
@@ -101,9 +98,7 @@ jobs:
           if [ "${{ inputs.dry_run }}" = "true" ]; then
             DRY_FLAG="--dry-run"
           fi
-          if [ "${{ github.event_name }}" = "pull_request_target" ]; then
-            python .github/scripts/community_automation.py --mode pr --pr "${{ github.event.pull_request.number }}" $DRY_FLAG
-          elif [ "${{ github.event_name }}" = "issue_comment" ]; then
+          if [ "${{ github.event_name }}" = "issue_comment" ]; then
             python .github/scripts/community_automation.py --mode pr --pr "${{ github.event.issue.number }}" $DRY_FLAG
           else
             python .github/scripts/community_automation.py --mode sweep $DRY_FLAG

@@ -51,6 +51,10 @@ ASSIGN_COMMAND_RE = re.compile(
     r"(?:^|\s)(?:/assign|assign/|/claim|claim/)(?:\s|$|[.,!?])",
     re.IGNORECASE,
 )
+UNASSIGN_COMMAND_RE = re.compile(
+    r"(?:^|\s)(?:/unassign|unassign/|unassign\s+me)(?:\s|$|[.,!?])",
+    re.IGNORECASE,
+)
 ASSIGN_PHRASE_RE = re.compile(
     r"\b(?:please\s+assign|assign\s+(?:(?:this|the)\s+)?(?:issue\s+|it\s+)?to\s+me|assign\s+me|"
     r"i(?:'d| would)\s+like\s+to\s+(?:take|work\s+on)|can\s+i\s+(?:work\s+on|take)|"
@@ -65,6 +69,7 @@ ISSUE_LINK_RE = re.compile(
     re.IGNORECASE,
 )
 TITLE_ISSUE_RE = re.compile(r"\(#(\d+)\)")
+TRANSIENT_GH_ERROR_TERMS = ("502", "503", "504", "bad gateway", "timed out", "timeout", "eof")
 
 
 class GitHubClient:
@@ -94,13 +99,27 @@ class GitHubClient:
             raise RuntimeError(f"Command {' '.join(cmd)} failed: {res.stderr.strip()}")
         return res.stdout
 
+    def run_gh_retry(self, args: list[str], attempts: int = 3) -> str:
+        last_err: RuntimeError | None = None
+        for attempt in range(attempts):
+            try:
+                return self.run_gh(args)
+            except RuntimeError as exc:
+                last_err = exc
+                msg = str(exc).lower()
+                if attempt + 1 >= attempts or not any(term in msg for term in TRANSIENT_GH_ERROR_TERMS):
+                    raise
+                self.wait_seconds(2 * (attempt + 1))
+        assert last_err is not None
+        raise last_err
+
     def api_json(self, endpoint: str, paginate: bool = False) -> Any:
         args = ["api"]
         if paginate:
             args.append("--paginate")
             # Ensure paginated array merges cleanly via --slurp if needed, or jq
             args.extend(["--slurp", endpoint])
-            raw = self.run_gh(args)
+            raw = self.run_gh_retry(args)
             pages = json.loads(raw) if raw.strip() else []
             merged: list[Any] = []
             for page in pages:
@@ -110,12 +129,12 @@ class GitHubClient:
                     merged.append(page)
             return merged
         args.append(endpoint)
-        raw = self.run_gh(args)
+        raw = self.run_gh_retry(args)
         return json.loads(raw) if raw.strip() else None
 
     def get_stargazers(self) -> set[str]:
         if self._stargazers_cache is None:
-            raw = self.run_gh(["api", "--paginate", f"repos/{self.repo}/stargazers", "--jq", ".[].login"])
+            raw = self.run_gh_retry(["api", "--paginate", f"repos/{self.repo}/stargazers", "--jq", ".[].login"])
             self._stargazers_cache = {line.strip().lower() for line in raw.splitlines() if line.strip()}
             self._stargazers_cache.update(self._extra_stargazers)
         return self._stargazers_cache
@@ -167,6 +186,12 @@ class GitHubClient:
             return
         self.run_gh(["issue", "edit", str(issue_number), "--repo", self.repo, "--add-assignee", username])
 
+    def unassign_issue(self, issue_number: int, username: str) -> None:
+        if self.dry_run:
+            print(f"[DRY-RUN] Unassign @{username} from #{issue_number}")
+            return
+        self.run_gh(["issue", "edit", str(issue_number), "--repo", self.repo, "--remove-assignee", username])
+
     def post_comment(self, number: int, body: str) -> None:
         if self.dry_run:
             first_line = body.strip().splitlines()[0] if body.strip() else ""
@@ -175,24 +200,25 @@ class GitHubClient:
         self.run_gh(["issue", "comment", str(number), "--repo", self.repo, "--body", body])
 
     def get_open_prs(self, limit: int = 50) -> list[dict[str, Any]]:
-        raw = self.run_gh([
+        # Omit computed mergeability/rollup fields here so GraphQL won't 502 on 100+ stale PRs.
+        raw = self.run_gh_retry([
             "pr", "list", "--repo", self.repo, "--state", "open", "--limit", str(limit),
-            "--json", "number,title,author,body,createdAt,isDraft,mergeable,mergeStateStatus,labels,headRefOid,statusCheckRollup",
+            "--json", "number,title,author,body,createdAt,isDraft,labels,headRefOid",
         ])
         return json.loads(raw)
 
     def get_pr(self, pr_number: int) -> dict[str, Any] | None:
         try:
-            raw = self.run_gh([
+            raw = self.run_gh_retry([
                 "pr", "view", str(pr_number), "--repo", self.repo,
-                "--json", "number,title,author,body,state,createdAt,isDraft,mergeable,mergeStateStatus,labels,headRefOid,statusCheckRollup",
+                "--json", "number,title,author,body,state,createdAt,isDraft,mergeable,mergeStateStatus,labels,headRefOid",
             ])
             return json.loads(raw)
         except RuntimeError:
             return None
 
     def get_merged_prs_today_count(self, username: str, utc_day: str) -> int:
-        raw = self.run_gh([
+        raw = self.run_gh_retry([
             "pr", "list", "--repo", self.repo, "--state", "merged", "--author", username,
             "--limit", "20", "--json", "number,mergedAt",
         ])
@@ -261,6 +287,11 @@ def wants_issue_assignment(comment_body: str) -> bool:
     if not text or NEGATIVE_ASSIGN_RE.search(text):
         return False
     return bool(ASSIGN_COMMAND_RE.search(text) or ASSIGN_PHRASE_RE.search(text))
+
+
+def wants_issue_unassignment(comment_body: str) -> bool:
+    text = (comment_body or "").strip()
+    return bool(text and UNASSIGN_COMMAND_RE.search(text))
 
 
 def extract_linked_issue_numbers(pr_body: str, pr_title: str = "") -> list[int]:
@@ -346,7 +377,8 @@ def handle_issue_comment(client: GitHubClient, issue_number: int, commenter: str
 
     comments = client.get_issue_comments(issue_number)
     is_starred = client.is_stargazer(commenter)
-    asks_assign = wants_issue_assignment(comment_body)
+    asks_unassign = wants_issue_unassignment(comment_body)
+    asks_assign = not asks_unassign and wants_issue_assignment(comment_body)
 
     # 1. Welcome first-time commenters who haven't contributed yet (unless they are about to get an assign message).
     contributors = client.get_contributors()
@@ -358,7 +390,7 @@ def handle_issue_comment(client: GitHubClient, issue_number: int, commenter: str
     legacy_welcome = f"Hi @{commenter}, **LeadOrbit Bot** here!"
     already_welcomed = has_comment_marker(comments, welcome_marker) or any(legacy_welcome in (c.get("body") or "") for c in comments)
 
-    if is_newcomer and not asks_assign and not already_welcomed:
+    if is_newcomer and not asks_assign and not asks_unassign and not already_welcomed:
         client.post_comment(
             issue_number,
             f"{welcome_marker}\n"
@@ -372,12 +404,25 @@ def handle_issue_comment(client: GitHubClient, issue_number: int, commenter: str
         )
         return
 
+    assignees = [a.get("login", "") for a in issue.get("assignees", []) if a.get("login")]
+    if asks_unassign:
+        if any(a.lower() == commenter.lower() for a in assignees):
+            client.unassign_issue(issue_number, commenter)
+            client.post_comment(
+                issue_number,
+                f"<!-- leadorbit-bot:unassigned:@{commenter.lower()} -->\n"
+                f"Hi @{commenter} 👋 — you have been **unassigned** from issue #{issue_number}.\n\n"
+                "Feel free to comment `/assign` on another open unassigned issue whenever you're ready! 🚀",
+            )
+        else:
+            print(f"@{commenter} is not assigned to #{issue_number}; ignoring unassign.")
+        return
+
     if not asks_assign:
         print(f"Comment by @{commenter} on #{issue_number} is not an assignment request.")
         return
 
     # 2. Handle assignment request.
-    assignees = [a.get("login", "") for a in issue.get("assignees", []) if a.get("login")]
     if any(a.lower() == commenter.lower() for a in assignees):
         print(f"@{commenter} is already assigned to #{issue_number}.")
         return
@@ -564,10 +609,17 @@ def evaluate_pr(
             )
         return False
 
-    # Rule 3: Merge conflict / branch cleanliness check (retry transient UNKNOWN status)
+    # Rule 3: Merge conflict / branch cleanliness check (fetch mergeability lazily & retry transient UNKNOWN)
     mergeable = pr.get("mergeable")
     merge_state = pr.get("mergeStateStatus")
     head_sha = pr.get("headRefOid") or ""
+    if mergeable is None or merge_state is None:
+        refreshed = client.get_pr(pr_num)
+        if refreshed:
+            pr = refreshed
+            mergeable = pr.get("mergeable")
+            merge_state = pr.get("mergeStateStatus")
+            head_sha = pr.get("headRefOid") or head_sha
     for _ in range(2):
         if mergeable != "UNKNOWN" and merge_state != "UNKNOWN":
             break
