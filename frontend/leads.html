@@ -387,30 +387,34 @@
     </div>
 
     <!-- CSV Upload Modal -->
-    <div class="modal fade" id="uploadModal" tabindex="-1">
-        <div class="modal-dialog">
+    <div class="modal fade" id="uploadModal" tabindex="-1" aria-labelledby="uploadModalLabel">
+        <div class="modal-dialog modal-lg modal-dialog-scrollable">
             <div class="modal-content rounded-3 shadow">
                 <div class="modal-header border-0">
-                    <h5 class="modal-title fw-bold">Import Leads via CSV</h5>
+                    <h5 class="modal-title fw-bold" id="uploadModalLabel">Import Leads via CSV</h5>
                     <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
                 </div>
                 <div class="modal-body">
                     <div class="alert alert-info small mb-3">
                         <i class="bi bi-info-circle me-1" aria-hidden="true"></i>
-                        CSV must include an <strong>email</strong> column.
-                        Optional fields: <strong>firstName/first_name</strong>, <strong>lastName/last_name</strong>,
-                        <strong>companyName/company</strong>, <strong>linkedinUrl/linkedin_url</strong>,
-                        <strong>phone</strong>.
+                        Review the suggested matches and choose one column for <strong>Email</strong>.
+                        Unmapped named columns are kept as custom fields.
                     </div>
                     <form id="upload-form" aria-label="CSV upload form">
                         <div class="mb-3">
                             <label for="csv-file" class="form-label">Select CSV file</label>
                             <input type="file" class="form-control" id="csv-file" accept=".csv" required>
                         </div>
-                        <button type="submit" class="btn btn-primary w-100" id="upload-btn">
-                            <i class="bi bi-cloud-upload me-1" aria-hidden="true"></i> Upload and Process
-                        </button>
-                        <div id="upload-status" class="mt-2 text-center small"></div>
+                        <div id="csv-mapping" class="table-responsive mb-3" hidden>
+                            <table class="table table-sm align-middle">
+                                <thead>
+                                    <tr><th scope="col">CSV column</th><th scope="col">Lead field</th></tr>
+                                </thead>
+                                <tbody id="csv-mapping-rows"></tbody>
+                            </table>
+                        </div>
+                        <button type="submit" class="btn btn-primary w-100" id="upload-btn">Preview columns</button>
+                        <div id="upload-status" class="mt-2 text-center small" role="status" aria-live="polite"></div>
                     </form>
                 </div>
             </div>
@@ -1356,39 +1360,103 @@
                 }
             });
 
-            document.getElementById('upload-form').addEventListener('submit', async (e) => {
-                e.preventDefault();
-                const fileInput = document.getElementById('csv-file');
-                if (!fileInput.files.length) return;
+            const csvInput = document.getElementById('csv-file');
+            const uploadButton = document.getElementById('upload-btn');
+            const uploadStatus = document.getElementById('upload-status');
+            const mappingPanel = document.getElementById('csv-mapping');
+            const mappingRows = document.getElementById('csv-mapping-rows');
+            const fieldLabels = {
+                email: 'Email', first_name: 'First name', last_name: 'Last name',
+                company: 'Company', linkedin_url: 'LinkedIn URL', phone: 'Phone',
+            };
+            let csvPreview = null;
 
-                const btn = document.getElementById('upload-btn');
-                const statusEl = document.getElementById('upload-status');
+            function selectedFields() {
+                return Array.from(mappingRows.querySelectorAll('select'), select => select.value || null);
+            }
 
-                btn.disabled = true;
-                btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1" aria-hidden="true"></span> Uploading...';
+            function showUploadStatus(message, error = false) {
+                uploadStatus.textContent = message;
+                uploadStatus.classList.toggle('text-danger', error);
+            }
+
+            function resetMapping() {
+                csvPreview = null;
+                mappingRows.replaceChildren();
+                mappingPanel.hidden = true;
+                uploadButton.textContent = 'Preview columns';
+                showUploadStatus('');
+            }
+
+            function renderMapping(preview) {
+                mappingRows.replaceChildren();
+                preview.headers.forEach((header, index) => {
+                    const row = mappingRows.insertRow();
+                    const name = header.trim() || 'Unnamed column';
+                    row.insertCell().textContent = `${index + 1}. ${name}`;
+                    const select = document.createElement('select');
+                    select.className = 'form-select form-select-sm';
+                    select.setAttribute('aria-label', `Lead field for column ${index + 1}: ${name}`);
+                    select.add(new Option(header.trim() ? 'Keep as custom field' : 'Ignore', ''));
+                    preview.fields.forEach(field => select.add(new Option(fieldLabels[field], field)));
+                    select.value = preview.suggestions[index] || '';
+                    row.insertCell().append(select);
+                });
+                mappingPanel.hidden = false;
+                uploadButton.textContent = 'Import leads';
+            }
+
+            csvInput.addEventListener('change', resetMapping);
+            document.getElementById('upload-form').addEventListener('submit', async (event) => {
+                event.preventDefault();
+                const file = csvInput.files[0];
+                if (!file || uploadButton.disabled) return;
+
+                const importing = csvPreview !== null;
                 const formData = new FormData();
-                formData.append('file', fileInput.files[0]);
-
-                try {
-                    const res = await fetchWithAuth('/leads/import_csv/', {
-                        method: 'POST',
-                        body: formData,
-                    });
-
-                    if (res.status === 202) {
-                        statusEl.innerHTML = '<span class="text-success"><i class="bi bi-check-circle me-1" aria-hidden="true"></i>File uploaded. Processing now...</span>';
-                        await loadLeads();
-                        await loadImportHistory();
-                        fileInput.value = '';
-                        bootstrap.Modal.getOrCreateInstance(document.getElementById('uploadModal')).hide();
-                    } else {
-                        statusEl.innerHTML = '<span class="text-danger"><i class="bi bi-x-circle me-1" aria-hidden="true"></i>Upload failed.</span>';
+                formData.append('file', file);
+                if (importing) {
+                    const fields = selectedFields();
+                    if (!fields.includes('email')) {
+                        showUploadStatus('Select a column for Email.', true);
+                        return;
                     }
-                } catch (err) {
-                    statusEl.innerHTML = `<span class="text-danger">Error: ${err.message}</span>`;
+                    const assigned = fields.filter(Boolean);
+                    if (new Set(assigned).size !== assigned.length) {
+                        showUploadStatus('Each lead field can be selected only once.', true);
+                        return;
+                    }
+                    formData.append('mapping', JSON.stringify({ headers: csvPreview.headers, fields }));
+                }
+
+                uploadButton.disabled = true;
+                csvInput.disabled = true;
+                mappingRows.querySelectorAll('select').forEach(select => { select.disabled = true; });
+                showUploadStatus(importing ? 'Uploading CSV…' : 'Reading CSV columns…');
+                try {
+                    const endpoint = importing ? '/leads/import_csv/' : '/leads/preview_csv/';
+                    const response = await fetchWithAuth(endpoint, { method: 'POST', body: formData });
+                    const data = await response.json().catch(() => ({}));
+                    if (!response.ok) {
+                        showUploadStatus(data.error || 'Could not process the CSV.', true);
+                        return;
+                    }
+                    if (!importing) {
+                        csvPreview = data;
+                        renderMapping(data);
+                        showUploadStatus(data.suggestions.includes('email') ? '' : 'Select a column for Email or choose another file.');
+                        return;
+                    }
+                    csvInput.value = '';
+                    resetMapping();
+                    bootstrap.Modal.getOrCreateInstance(document.getElementById('uploadModal')).hide();
+                    await Promise.allSettled([loadLeads(), loadImportHistory()]);
+                } catch {
+                    showUploadStatus('Could not process the CSV. Please try again.', true);
                 } finally {
-                    btn.disabled = false;
-                    btn.innerHTML = '<i class="bi bi-cloud-upload me-1" aria-hidden="true"></i> Upload and Process';
+                    uploadButton.disabled = false;
+                    csvInput.disabled = false;
+                    mappingRows.querySelectorAll('select').forEach(select => { select.disabled = false; });
                 }
             });
         });

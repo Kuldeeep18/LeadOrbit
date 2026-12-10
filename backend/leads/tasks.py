@@ -1,9 +1,8 @@
-import csv
-import io
 import re
 from celery import shared_task
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
+from .csv_mapping import STANDARD_FIELD_ALIASES, normalize_header, read_csv
 from .models import Lead
 from .models import LeadImportJob
 from tenants.models import Organization
@@ -11,26 +10,12 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-STANDARD_FIELD_ALIASES = {
-    'email': ('email', 'work_email', 'email_address'),
-    'first_name': ('firstName', 'first_name', 'firstname', 'first name'),
-    'last_name': ('lastName', 'last_name', 'lastname', 'last name'),
-    'company': ('companyName', 'company', 'company_name', 'organization'),
-    'linkedin_url': ('linkedinUrl', 'linkedin_url', 'linkedin', 'linkedin_profile'),
-    'phone': ('phone', 'phoneNumber', 'phone_number', 'mobile', 'phone number'),
-}
-
-
-def _normalize_key(value):
-    return re.sub(r'[^a-z0-9]', '', (value or '').strip().lower())
-
-
 def _normalize_custom_variable_key(value):
     return re.sub(r'[^a-z0-9]+', '_', (value or '').strip().lower()).strip('_')
 
 
 STANDARD_CSV_HEADERS = {
-    _normalize_key(alias)
+    normalize_header(alias)
     for aliases in STANDARD_FIELD_ALIASES.values()
     for alias in aliases
 }
@@ -39,14 +24,15 @@ STANDARD_CSV_HEADERS = {
 def _normalize_row(row):
     normalized = {}
     for key, value in row.items():
-        normalized[_normalize_key(key)] = (value or '').strip()
+        if key is not None:
+            normalized[normalize_header(key)] = (value or '').strip()
     return normalized
 
 
 def _get_field(row, *keys):
     """Return the first non-empty value found for any of the given key aliases."""
     for key in keys:
-        val = row.get(_normalize_key(key), '')
+        val = row.get(normalize_header(key), '')
         if val:
             return val
     return ''
@@ -55,7 +41,7 @@ def _get_field(row, *keys):
 def _extract_custom_variables(row):
     custom_variables = {}
     for key, value in row.items():
-        if _normalize_key(key) in STANDARD_CSV_HEADERS:
+        if key is None or normalize_header(key) in STANDARD_CSV_HEADERS:
             continue
         custom_key = _normalize_custom_variable_key(key)
         if not custom_key:
@@ -64,8 +50,27 @@ def _extract_custom_variables(row):
     return custom_variables
 
 
+def _mapped_rows(file_contents, fields):
+    reader = read_csv(file_contents)
+    headers = next(reader)
+    for values in reader:
+        if not values:
+            continue
+        normalized = {}
+        custom_variables = {}
+        for index, (header, field) in enumerate(zip(headers, fields)):
+            value = values[index].strip() if index < len(values) else ''
+            if field is not None:
+                normalized[normalize_header(field)] = value
+            else:
+                key = _normalize_custom_variable_key(header)
+                if key:
+                    custom_variables[key] = value
+        yield normalized, custom_variables
+
+
 @shared_task
-def import_leads_from_csv(file_contents, organization_id, job_id=None):
+def import_leads_from_csv(file_contents, organization_id, job_id=None, column_mapping=None):
     org = Organization.objects.get(id=organization_id)
     job = None
     if job_id:
@@ -74,26 +79,14 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None):
         except LeadImportJob.DoesNotExist:
             logger.warning("Lead import job %s was not found for organization %s", job_id, organization_id)
 
-    # Parse the CSV contents
-    file_contents = file_contents.lstrip('\ufeff')
-    stream = io.StringIO(file_contents)
-    sample = file_contents[:2048]
-    try:
-        dialect = csv.Sniffer().sniff(sample, delimiters=',;\t')
-    except csv.Error:
-        dialect = csv.excel
-    reader = csv.DictReader(stream, dialect=dialect)
-
-    email_headers = {
-        _normalize_key('email'),
-        _normalize_key('work_email'),
-        _normalize_key('email_address'),
-    }
-    headers = {
-        _normalize_key(header)
-        for header in (reader.fieldnames or [])
-    }
-    has_email_header = bool(headers & email_headers)
+    if column_mapping is None:
+        reader = read_csv(file_contents, as_dict=True)
+        email_headers = {normalize_header(alias) for alias in STANDARD_FIELD_ALIASES['email']}
+        has_email_header = any(normalize_header(header) in email_headers for header in (reader.fieldnames or []))
+        rows = ((_normalize_row(row), _extract_custom_variables(row)) for row in reader)
+    else:
+        has_email_header = 'email' in column_mapping
+        rows = _mapped_rows(file_contents, column_mapping)
 
     leads_created = 0
     leads_updated = 0
@@ -102,9 +95,8 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None):
     total_rows = 0
     seen_emails = set()
 
-    for row_number, row in enumerate(reader, start=2):
+    for row_number, (normalized_row, custom_variables) in enumerate(rows, start=2):
         total_rows += 1
-        normalized_row = _normalize_row(row)
 
         if not has_email_header:
             failed_count += 1
@@ -115,7 +107,7 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None):
                 'data': normalized_row,
             })
             continue
-        email = _get_field(normalized_row, 'email', 'work_email', 'email_address')
+        email = _get_field(normalized_row, *STANDARD_FIELD_ALIASES['email'])
         if not email:
             failed_count += 1
             error_log.append({
@@ -152,13 +144,11 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None):
 
         seen_emails.add(email_key)
 
-        # Flexible aliases for common exports (Lemlist, HubSpot, custom CSVs)
-        first_name = _get_field(normalized_row, 'firstName', 'first_name', 'firstname', 'first name')
-        last_name = _get_field(normalized_row, 'lastName', 'last_name', 'lastname', 'last name')
-        company = _get_field(normalized_row, 'companyName', 'company', 'company_name', 'organization')
-        linkedin_url = _get_field(normalized_row, 'linkedinUrl', 'linkedin_url', 'linkedin', 'linkedin_profile')
-        phone = _get_field(normalized_row, 'phone', 'phoneNumber', 'phone_number', 'mobile', 'phone number')
-        custom_variables = _extract_custom_variables(row)
+        first_name = _get_field(normalized_row, *STANDARD_FIELD_ALIASES['first_name'])
+        last_name = _get_field(normalized_row, *STANDARD_FIELD_ALIASES['last_name'])
+        company = _get_field(normalized_row, *STANDARD_FIELD_ALIASES['company'])
+        linkedin_url = _get_field(normalized_row, *STANDARD_FIELD_ALIASES['linkedin_url'])
+        phone = _get_field(normalized_row, *STANDARD_FIELD_ALIASES['phone'])
 
         # Normalize phone to E.164 format (add +91 for 10-digit Indian numbers).
         # A value with no digits at all (e.g. a "N/A" placeholder) stays empty

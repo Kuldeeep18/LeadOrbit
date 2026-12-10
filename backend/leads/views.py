@@ -1,3 +1,5 @@
+import csv
+import json
 import uuid
 
 from django.db.models import Q
@@ -10,6 +12,7 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from tenants.throttles import TenantAIThrottle, TenantRateThrottle
 from users.permissions import IsOrgManager
+from .csv_mapping import STANDARD_FIELD_ALIASES, read_headers, suggest_fields, validate_fields
 from .models import BlockedDomain, Lead, LeadImportJob, Tag, LeadTag
 from .serializers import BlockedDomainSerializer, LeadImportJobSerializer, LeadSerializer, TagSerializer
 
@@ -62,6 +65,7 @@ class LeadViewSet(viewsets.ModelViewSet):
         'destroy',
         'delete_all',
         'import_csv',
+        'preview_csv',
         'assign_tags',
     })
 
@@ -131,16 +135,45 @@ class LeadViewSet(viewsets.ModelViewSet):
             status=status.HTTP_200_OK,
         )
 
+    @staticmethod
+    def _csv_upload(request):
+        file_obj = request.FILES.get('file')
+        if file_obj is None:
+            raise ValueError('No file provided')
+        if file_obj.size > MAX_CSV_IMPORT_BYTES:
+            raise ValueError(f'CSV file is too large (max {MAX_CSV_IMPORT_BYTES // (1024 * 1024)} MB).')
+        return file_obj, _decode_csv_upload(file_obj.read())
+
+    @action(detail=False, methods=['post'], parser_classes=[parsers.MultiPartParser])
+    def preview_csv(self, request):
+        try:
+            _, contents = self._csv_upload(request)
+            headers = read_headers(contents)
+        except csv.Error:
+            return Response({'error': 'Could not read the CSV header.'}, status=status.HTTP_400_BAD_REQUEST)
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({
+            'headers': headers,
+            'suggestions': suggest_fields(headers),
+            'fields': list(STANDARD_FIELD_ALIASES),
+        })
+
     @action(detail=False, methods=['post'], parser_classes=[parsers.MultiPartParser])
     def import_csv(self, request):
-        file_obj = request.FILES.get('file')
-        if not file_obj:
-            return Response({"error": "No file provided"}, status=status.HTTP_400_BAD_REQUEST)
-        if file_obj.size > MAX_CSV_IMPORT_BYTES:
-            return Response(
-                {"error": f"CSV file is too large (max {MAX_CSV_IMPORT_BYTES // (1024 * 1024)} MB)."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        task_kwargs = {}
+        try:
+            file_obj, file_contents = self._csv_upload(request)
+            if 'mapping' in request.data:
+                raw_mapping = request.data['mapping']
+                if not isinstance(raw_mapping, str):
+                    raise ValueError('Provide a JSON column mapping.')
+                mapping = json.loads(raw_mapping)
+                task_kwargs['column_mapping'] = validate_fields(read_headers(file_contents), mapping)
+        except (csv.Error, json.JSONDecodeError):
+            return Response({'error': 'Could not read the CSV header or mapping.'}, status=status.HTTP_400_BAD_REQUEST)
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
         job = LeadImportJob.objects.create(
             organization=request.user.organization,
@@ -148,10 +181,7 @@ class LeadViewSet(viewsets.ModelViewSet):
         )
         # Trigger async celery task
         from .tasks import import_leads_from_csv
-        file_contents = _decode_csv_upload(file_obj.read())
-
-        # Ensure we pass the organization to the task
-        import_leads_from_csv.delay(file_contents, request.user.organization.id, str(job.id))
+        import_leads_from_csv.delay(file_contents, request.user.organization.id, str(job.id), **task_kwargs)
 
         return Response(
             {
