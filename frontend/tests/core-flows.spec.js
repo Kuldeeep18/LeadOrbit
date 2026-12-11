@@ -34,6 +34,16 @@ test.describe('1. Login', () => {
       if (pathname.endsWith('/auth/me/')) {
         return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(PROFILE) });
       }
+      // The app may refresh a token during protected-page initialization.
+      // Keep that branch deterministic too, rather than letting it hit the
+      // catch-all 501 response and trigger the production login redirect.
+      if (pathname.endsWith('/token/refresh/') && method === 'POST') {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ access: 'signed-in-refreshed', refresh: 'refresh-token' }),
+        });
+      }
       if (pathname.endsWith('/analytics/dashboard/')) {
         return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(DASHBOARD) });
       }
