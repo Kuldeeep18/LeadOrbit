@@ -17,7 +17,7 @@ from django.db import transaction
 from django.db.models import F, Q
 from django.utils import timezone
 
-from .ai import analyze_reply, personalize_email
+from .ai import analyze_reply, classify_reply, personalize_email
 from .email_rendering import plain_text_to_html
 from .gmail_service import (
     build_unsubscribe_url,
@@ -607,6 +607,15 @@ def _handle_detected_campaign_reply(clead, now=None, reply_text=''):
         )
         logger.info("Paused OOO lead %s until %s", clead.pk, resume_at.isoformat())
         return
+
+    if reply_text:
+        org = getattr(clead, 'organization', None)
+        reply_label = classify_reply(reply_text, getattr(org, 'gemini_api_key', None))
+        clead.reply_classification = reply_label
+        update_fields.append('reply_classification')
+        if reply_label == 'UNSUBSCRIBE' and not clead.lead.global_unsubscribe:
+            clead.lead.global_unsubscribe = True
+            clead.lead.save(update_fields=['global_unsubscribe'])
 
     def queue_first_reply_event():
         if first_detected_reply:

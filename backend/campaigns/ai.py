@@ -269,3 +269,59 @@ Requirements:
             logger.error(f"AI personalization error ({provider}): {e}")
             break
     return merged_subject, merged_body
+
+
+VALID_REPLY_CLASSIFICATIONS = (
+    'INTERESTED',
+    'NOT_INTERESTED',
+    'UNSUBSCRIBE',
+    'MEETING_BOOKED',
+)
+
+
+def _fallback_classify_reply(reply_body):
+    text = (reply_body or '').lower()
+    if any(kw in text for kw in ('unsubscribe', 'remove me', 'stop emailing', 'opt out', 'opt-out')):
+        return 'UNSUBSCRIBE'
+    if any(kw in text for kw in ('booked', 'scheduled', 'calendar', 'calendly', 'meeting')):
+        return 'MEETING_BOOKED'
+    if any(kw in text for kw in ('not interested', 'no thanks', 'no thank you', 'pass')):
+        return 'NOT_INTERESTED'
+    return 'INTERESTED'
+
+
+def classify_reply(reply_body, api_key=None):
+    """
+    Classify an email reply into INTERESTED, NOT_INTERESTED, UNSUBSCRIBE, or MEETING_BOOKED
+    using Gemini, with a deterministic keyword fallback when Gemini is unavailable.
+    """
+    import os
+    text = (reply_body or '').strip()
+    if not text:
+        return 'INTERESTED'
+
+    resolved_key = (api_key or os.getenv('GEMINI_API_KEY') or '').strip()
+    if not resolved_key:
+        return _fallback_classify_reply(text)
+
+    try:
+        import google.generativeai as genai
+        genai.configure(api_key=resolved_key)
+        model = genai.GenerativeModel('gemini-2.0-flash')
+        prompt = (
+            "Classify the following email reply into exactly one of these categories: "
+            "INTERESTED, NOT_INTERESTED, UNSUBSCRIBE, MEETING_BOOKED. "
+            "Return only the category name.\n\n"
+            f"Reply:\n{text[:4000]}"
+        )
+        response = model.generate_content(prompt)
+        label = (getattr(response, 'text', '') or '').strip().upper()
+        if label in VALID_REPLY_CLASSIFICATIONS:
+            return label
+        for valid in ('NOT_INTERESTED', 'UNSUBSCRIBE', 'MEETING_BOOKED', 'INTERESTED'):
+            if valid in label:
+                return valid
+    except Exception as exc:
+        logger.warning("Gemini reply classification failed (%s); using fallback.", exc)
+
+    return _fallback_classify_reply(text)

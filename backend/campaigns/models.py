@@ -164,6 +164,18 @@ class CampaignLead(TenantModel):
     bounce_type = models.CharField(max_length=32, null=True, blank=True)
     bounce_code = models.CharField(max_length=64, null=True, blank=True)
     bounce_reason = models.TextField(null=True, blank=True)
+    REPLY_CLASSIFICATION_CHOICES = (
+        ('INTERESTED', 'Interested'),
+        ('NOT_INTERESTED', 'Not Interested'),
+        ('UNSUBSCRIBE', 'Unsubscribe'),
+        ('MEETING_BOOKED', 'Meeting Booked'),
+    )
+    reply_classification = models.CharField(
+        max_length=20,
+        choices=REPLY_CLASSIFICATION_CHOICES,
+        null=True,
+        blank=True,
+    )
 
     class Meta:
         unique_together = ('campaign', 'lead')
