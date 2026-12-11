@@ -10,12 +10,20 @@ const DASHBOARD = {
 /** Seed mock auth tokens in an isolated browser context. */
 async function signedIn(page) {
   await page.addInitScript(tokens => {
+    // Keep mocked API requests on the test origin so browser CORS behavior
+    // cannot interfere with deterministic Playwright route interception.
+    localStorage.setItem('api_base_url', `${window.location.origin}/api/v1`);
     localStorage.setItem('access_token', tokens.access);
     localStorage.setItem('refresh_token', tokens.refresh);
   }, TOKENS);
 }
 /** Clear auth state before login and registration tests. */
-async function signedOut(page) { await page.addInitScript(() => localStorage.clear()); }
+async function signedOut(page) {
+  await page.addInitScript(() => {
+    localStorage.clear();
+    localStorage.setItem('api_base_url', `${window.location.origin}/api/v1`);
+  });
+}
 const test = base.extend({
   mockApi: async ({ page }, use) => {
     await page.route('**/api/v1/**', route => route.fulfill({
