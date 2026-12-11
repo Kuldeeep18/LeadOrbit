@@ -20,8 +20,15 @@ async function signedIn(page) {
 /** Clear auth state before login and registration tests. */
 async function signedOut(page) {
   await page.addInitScript(() => {
+    // addInitScript runs on every navigation. Clear auth only on the first
+    // document in this test tab, otherwise dashboard.html immediately loses
+    // the tokens saved by login/register before theme-boot.js checks them.
+    const initializedKey = '__leadorbit_e2e_auth_initialized';
+    if (sessionStorage.getItem(initializedKey) === '1') return;
+
     localStorage.clear();
     localStorage.setItem('api_base_url', `${window.location.origin}/api/v1`);
+    sessionStorage.setItem(initializedKey, '1');
   });
 }
 const test = base.extend({
