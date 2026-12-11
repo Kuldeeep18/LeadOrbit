@@ -886,3 +886,83 @@ class ClickTrackingView(APIView):
             f'<p><a href="{safe_url}" rel="noopener noreferrer">{safe_url}</a></p>',
         )
         return HttpResponse(html, content_type='text/html')
+
+
+class ConnectedAccountTestConnectionView(APIView):
+    """POST /api/v1/connected-accounts/test-connection/ — Verify SMTP/IMAP credentials."""
+    permission_classes = [IsAuthenticated, IsEmailVerified]
+
+    def post(self, request):
+        from types import SimpleNamespace
+        from .mailbox_service import _connect_imap, _connect_smtp
+
+        data = request.data or {}
+        smtp_host = str(data.get('smtp_host') or '').strip()
+        if not smtp_host:
+            return Response(
+                {'ok': False, 'detail': 'smtp_host is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        smtp_use_tls = bool(data.get('smtp_use_tls', True))
+        smtp_use_ssl = bool(data.get('smtp_use_ssl', False))
+        if not smtp_use_tls and not smtp_use_ssl:
+            return Response(
+                {'ok': False, 'detail': 'SMTP must use TLS or SSL.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            smtp_port = int(data.get('smtp_port') or 587)
+            imap_port = int(data.get('imap_port') or 993)
+        except (TypeError, ValueError):
+            return Response(
+                {'ok': False, 'detail': 'Ports must be valid integers.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not (1 <= smtp_port <= 65535) or not (1 <= imap_port <= 65535):
+            return Response(
+                {'ok': False, 'detail': 'Ports must be between 1 and 65535.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        account_stub = SimpleNamespace(
+            email_address=str(data.get('email_address') or data.get('smtp_username') or '').strip(),
+            smtp_host=smtp_host,
+            smtp_port=smtp_port,
+            smtp_username=str(data.get('smtp_username') or '').strip(),
+            smtp_password=str(data.get('smtp_password') or ''),
+            smtp_use_tls=smtp_use_tls,
+            smtp_use_ssl=smtp_use_ssl,
+            imap_host=str(data.get('imap_host') or '').strip(),
+            imap_port=imap_port,
+            imap_username=str(data.get('imap_username') or '').strip(),
+            imap_password=str(data.get('imap_password') or ''),
+            imap_use_ssl=bool(data.get('imap_use_ssl', True)),
+        )
+
+        try:
+            smtp_conn = _connect_smtp(account_stub)
+            try:
+                smtp_conn.quit()
+            except Exception:
+                pass
+
+            imap_status = 'skipped'
+            if account_stub.imap_host:
+                imap_conn = _connect_imap(account_stub)
+                try:
+                    imap_conn.logout()
+                except Exception:
+                    pass
+                imap_status = 'connected'
+
+            return Response(
+                {'ok': True, 'smtp': 'connected', 'imap': imap_status},
+                status=status.HTTP_200_OK,
+            )
+        except Exception as exc:
+            return Response(
+                {'ok': False, 'detail': str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
