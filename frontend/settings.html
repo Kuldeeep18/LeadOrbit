@@ -687,6 +687,7 @@
                         imap_use_ssl: document.getElementById('custom-imap-use-ssl').checked,
                     };
                     testCustomMailboxBtn.disabled = true;
+                    testCustomMailboxStatus.className = 'small mt-2 text-muted';
                     testCustomMailboxStatus.textContent = 'Testing connection...';
                     try {
                         const res = await fetchWithAuth('/connected-accounts/test-connection/', {
@@ -697,9 +698,11 @@
                         if (!res.ok || !data.ok) {
                             throw new Error(data.detail || 'Connection test failed.');
                         }
-                        testCustomMailboxStatus.innerHTML = `<span class="text-success">Connected! SMTP: ${data.smtp}, IMAP: ${data.imap}</span>`;
+                        testCustomMailboxStatus.className = 'small mt-2 text-success';
+                        testCustomMailboxStatus.textContent = `Connected! SMTP: ${data.smtp}, IMAP: ${data.imap}`;
                     } catch (err) {
-                        testCustomMailboxStatus.innerHTML = `<span class="text-danger">${err.message}</span>`;
+                        testCustomMailboxStatus.className = 'small mt-2 text-danger';
+                        testCustomMailboxStatus.textContent = err.message;
                     } finally {
                         testCustomMailboxBtn.disabled = false;
                     }
