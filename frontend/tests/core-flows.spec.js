@@ -19,6 +19,7 @@ test.describe('1. Login', () => {
   test('valid credentials store tokens and redirect to dashboard', async ({ page, mockApi }) => {
     await mockApi('**/api/v1/token/', { access: 'signed-in', refresh: 'refresh-token' }, { method: 'POST' });
     await mockApi('**/api/v1/analytics/dashboard/', DASHBOARD);
+    await mockApi('**/api/v1/auth/me/', PROFILE);
     await page.goto('/login.html');
     await page.locator('#floatingInput').fill('owner@example.test');
     await page.locator('#floatingPassword').fill('TestPassword123!');
@@ -49,6 +50,7 @@ test.describe('2. Registration', () => {
       await route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify({ access: 'registered', refresh: 'refresh' }) });
     });
     await mockApi('**/api/v1/analytics/dashboard/', DASHBOARD);
+    await mockApi('**/api/v1/auth/me/', PROFILE);
     await page.goto('/register.html');
     await page.locator('#firstName').fill('Taylor');
     await page.locator('#lastName').fill('Example');
@@ -69,14 +71,18 @@ test.describe('2. Registration', () => {
 
 test.describe('3. Dashboard', () => {
   test.beforeEach(async ({ page }) => signedIn(page));
-  test.beforeEach(async ({ page, mockApi }) => mockApi('**/api/v1/analytics/dashboard/', DASHBOARD));
+  test.beforeEach(async ({ page, mockApi }) => {
+    await mockApi('**/api/v1/analytics/dashboard/', DASHBOARD);
+    await mockApi('**/api/v1/auth/me/', PROFILE);
+  });
   test('KPI cards and recent activity render', async ({ page }) => {
     await page.goto('/dashboard.html');
     await expect(page.locator('#total-leads-count')).toHaveText('12');
     await expect(page.locator('#active-campaigns-count')).toHaveText('2');
     await expect(page.locator('#emails-sent-count')).toHaveText('80');
     await expect(page.locator('#reply-rate')).toContainText('10');
-    await expect(page.locator('#activity-list')).toContainText('alice@example.test');
+    await expect(page.locator('#activity-list')).toContainText('Workspace active');
+    await expect(page.locator('#activity-detail')).toContainText('12 leads');
   });
   test('performance chart canvas is present', async ({ page }) => {
     await page.goto('/dashboard.html');
