@@ -946,7 +946,7 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                         unsubscribe_url=build_unsubscribe_url(clead.lead),
                     )
                     logger.info(f"Gmail SENT to {clead.lead.email} | msg_id={message_id}")
-                elif account.provider == 'CUSTOM':
+                elif account.provider in ('CUSTOM', 'SMTP'):
                     message_id = send_smtp_email(
                         account,
                         clead.lead.email,
@@ -1202,7 +1202,7 @@ def check_imap_bounces():
                 try:
                     if account.provider == 'GOOGLE':
                         mark_gmail_message_as_read(account, message_id)
-                    elif account.provider == 'CUSTOM':
+                    elif account.provider in ('CUSTOM', 'SMTP'):
                         mark_imap_message_as_read(account, message_id)
                 except Exception as exc:
                     logger.error(

@@ -3291,3 +3291,52 @@ class MultiTenantQueueAndRateLimitTests(APITestCase):
             self.assertTrue(_check_org_email_rate_limit(202))
             self.assertTrue(_check_org_email_rate_limit(202))
 
+
+
+class ConnectedAccountTestConnectionTests(APITestCase):
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        from tenants.models import Organization
+        User = get_user_model()
+        self.org = Organization.objects.create(name='SMTP Org')
+        self.user = User.objects.create_user(
+            email='smtp@example.com',
+            password='password123',
+            organization=self.org,
+        )
+        self.client.force_authenticate(user=self.user)
+
+    def test_connection_success_and_failure(self):
+        from unittest.mock import MagicMock, patch
+
+        mock_smtp = MagicMock()
+        mock_imap = MagicMock()
+        with patch('campaigns.mailbox_service._connect_smtp', return_value=mock_smtp), \
+             patch('campaigns.mailbox_service._connect_imap', return_value=mock_imap):
+            res = self.client.post(
+                '/api/v1/connected-accounts/test-connection/',
+                {
+                    'smtp_host': 'smtp.example.com',
+                    'smtp_port': 587,
+                    'smtp_username': 'user@example.com',
+                    'smtp_password': 'secret',
+                    'imap_host': 'imap.example.com',
+                    'imap_port': 993,
+                    'imap_username': 'user@example.com',
+                    'imap_password': 'secret',
+                },
+                format='json',
+            )
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.data['ok'])
+        self.assertEqual(res.data['smtp'], 'connected')
+        self.assertEqual(res.data['imap'], 'connected')
+
+        with patch('campaigns.mailbox_service._connect_smtp', side_effect=RuntimeError('Auth failed')):
+            fail_res = self.client.post(
+                '/api/v1/connected-accounts/test-connection/',
+                {'smtp_host': 'smtp.example.com'},
+                format='json',
+            )
+        self.assertEqual(fail_res.status_code, 400)
+        self.assertFalse(fail_res.data['ok'])
