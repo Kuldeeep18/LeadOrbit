@@ -16,28 +16,60 @@ const PROFILE = {
 
 test.describe('1. Login', () => {
   test.beforeEach(async ({ page }) => signedOut(page));
-  test('valid credentials store tokens and redirect to dashboard', async ({ page, mockApi }) => {
-    await mockApi('**/api/v1/token/', { access: 'signed-in', refresh: 'refresh-token' }, { method: 'POST' });
-    await mockApi('**/api/v1/analytics/dashboard/', DASHBOARD);
-    await mockApi('**/api/v1/auth/me/', PROFILE);
+  test('valid credentials store tokens and redirect to dashboard', async ({ page }) => {
+    // Use one explicit API router for the complete login -> dashboard transition.
+    // This avoids overlapping route handlers masking an auth response with the
+    // fixture's catch-all 501 response.
+    await page.route('**/api/v1/**', async route => {
+      const { pathname } = new URL(route.request().url());
+      const method = route.request().method();
+
+      if (pathname.endsWith('/token/') && method === 'POST') {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ access: 'signed-in', refresh: 'refresh-token' }),
+        });
+      }
+      if (pathname.endsWith('/auth/me/')) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(PROFILE) });
+      }
+      if (pathname.endsWith('/analytics/dashboard/')) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(DASHBOARD) });
+      }
+      return route.fulfill({
+        status: 501,
+        contentType: 'application/json',
+        body: JSON.stringify({ detail: `Unexpected E2E API request: ${method} ${pathname}` }),
+      });
+    });
+
     await page.goto('/login.html');
     await page.locator('#floatingInput').fill('owner@example.test');
     await page.locator('#floatingPassword').fill('TestPassword123!');
     await page.getByRole('button', { name: /sign in/i }).click();
     await expect(page).toHaveURL(/dashboard\.html$/);
     await expect.poll(() => page.evaluate(() => localStorage.getItem('access_token'))).toBe('signed-in');
+    await expect(page.locator('#total-leads-count')).toHaveText('12');
   });
   test('invalid credentials show an error without redirect', async ({ page, mockApi }) => {
     await mockApi('**/api/v1/token/', { detail: 'Invalid credentials' }, { method: 'POST', status: 401 });
     await page.goto('/login.html');
-    const dialogPromise = page.waitForEvent('dialog');
+
+    // Accept the native alert immediately so it cannot block the page/test
+    // while Playwright is waiting for the dialog event.
+    let dialogMessage = '';
+    page.on('dialog', dialog => {
+      dialogMessage = dialog.message();
+      void dialog.accept();
+    });
+
     await page.locator('#floatingInput').fill('wrong@example.test');
     await page.locator('#floatingPassword').fill('wrong-password');
     await page.getByRole('button', { name: /sign in/i }).click();
-    const dialog = await dialogPromise;
-    expect(dialog.message()).toContain('Login failed');
-    await dialog.accept();
+    await expect.poll(() => dialogMessage).toContain('Login failed');
     await expect(page).toHaveURL(/login\.html$/);
+    await expect(page.locator('#floatingInput')).toHaveValue('wrong@example.test');
   });
 });
 
