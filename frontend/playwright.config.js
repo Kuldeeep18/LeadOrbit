@@ -16,6 +16,7 @@ module.exports = defineConfig({
   projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
   webServer: {
     command: 'node static-server.js',
+    env: { PORT: '8081' },
     url: 'http://127.0.0.1:8081/login.html',
     reuseExistingServer: !process.env.CI,
     timeout: 15000,
