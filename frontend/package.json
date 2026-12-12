@@ -1,0 +1,13 @@
+{
+  "name": "leadorbit-frontend-e2e",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "test:e2e": "playwright test",
+    "test:e2e:headed": "playwright test --headed",
+    "test:e2e:debug": "playwright test --debug",
+    "test:e2e:report": "playwright show-report",
+    "serve": "node static-server.js"
+  },
+  "devDependencies": { "@playwright/test": "1.61.0" }
+}

@@ -312,6 +312,24 @@ python manage.py test
 
 Current repo state: `27` backend tests pass. The suite covers auth/profile updates, lead import, tenant isolation, campaign creation, campaign launch, non-email flow handling, conditional branching, connected-account ownership rules, reply polling, and AI fallback behavior.
 
+### Frontend end-to-end tests
+
+The active frontend is a static HTML/JavaScript application. Playwright tests use deterministic API mocks and do not require a running Django backend or third-party credentials.
+
+Prerequisites: Node.js 20 or newer.
+
+```sh
+cd frontend
+npm install
+npx playwright install chromium
+npm run test:e2e
+```
+
+Other commands: `npm run test:e2e:headed`, `npm run test:e2e:debug`, and `npm run test:e2e:report`.
+
+The suite covers login, registration, dashboard, campaigns list, campaign builder, leads/CSV import, and settings.
+
+
 ## Current Caveats
 
 - Some older root planning documents still mention the original `Lime` name, but the active README, backend, and frontend runtime paths use `LeadOrbit`.
