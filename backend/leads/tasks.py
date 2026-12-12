@@ -88,6 +88,17 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None, column_ma
         has_email_header = 'email' in column_mapping
         rows = _mapped_rows(file_contents, column_mapping)
 
+# Trim leading/trailing whitespace from CSV headers
+    if reader.fieldnames:
+
+        reader.fieldnames = [
+
+            header.strip() if header is not None else None
+
+            for header in reader.fieldnames
+
+        ]
+
     leads_created = 0
     leads_updated = 0
     failed_count = 0
