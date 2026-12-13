@@ -714,7 +714,22 @@ def evaluate_pr(
     if desired_labels:
         client.add_labels(pr_num, desired_labels)
 
-    client.merge_pr(pr_num)
+    try:
+        client.merge_pr(pr_num)
+    except RuntimeError as exc:
+        msg = str(exc).lower()
+        if "workflows permission" in msg or "create or update workflow" in msg:
+            wf_marker = f"<!-- leadorbit-bot:workflow-approval-needed:{head_sha[:12]} -->"
+            if not has_comment_marker(comments, wf_marker):
+                client.post_comment(
+                    pr_num,
+                    f"{wf_marker}\n"
+                    f"Hi @{author} 👋 — ⭐ star, issue, and CI checks all passed! "
+                    "Because this PR creates or updates a `.github/workflows/` file, GitHub Actions' default `GITHUB_TOKEN` cannot merge it automatically. "
+                    "A maintainer needs to merge this PR via `gh` or the GitHub UI.",
+                )
+            return False
+        raise
     if linked_issue and linked_issue.get("state") == "open":
         client.close_issue(linked_issue["number"])
     merged_today_cache[author_key] += 1
@@ -760,8 +775,11 @@ def process_open_prs(client: GitHubClient, pr_number: int | None = None) -> int:
             if not refreshed or refreshed.get("state") != "OPEN":
                 continue
             pr = refreshed
-        if evaluate_pr(client, pr, merged_today_cache, utc_day):
-            merged_count += 1
+        try:
+            if evaluate_pr(client, pr, merged_today_cache, utc_day):
+                merged_count += 1
+        except RuntimeError as exc:
+            print(f"PR #{num}: error during evaluation ({exc}); continuing sweep.")
     return merged_count
 
 
