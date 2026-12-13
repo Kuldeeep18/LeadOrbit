@@ -267,3 +267,40 @@ test.describe('7. Settings', () => {
     await expect(toggle).toBeChecked({ checked: !initial });
   });
 });
+
+test('back-to-top button has type button', async ({ page }) => {
+    await signedIn(page);
+
+    await page.route('**/api/v1/analytics/dashboard/', route =>
+        route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify(DASHBOARD),
+        })
+    );
+
+    await page.route('**/api/v1/auth/me/', route =>
+        route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+                id: 7,
+                email: 'owner@example.test',
+                role: 'ADMIN',
+                organization: {
+                    id: 3,
+                    name: 'Example Workspace',
+                    enable_ai_personalization: true,
+                    has_gemini_api_key: false,
+                },
+            }),
+        })
+    );
+
+    await page.goto('/dashboard.html');
+
+    const button = page.locator('#back-to-top');
+
+    await expect(button).toBeAttached();
+    await expect(button).toHaveAttribute('type', 'button');
+});
