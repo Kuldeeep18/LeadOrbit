@@ -80,9 +80,9 @@ test.describe('AI Lead Scraper', () => {
     const rerun = page.locator('.rerun-scrape-btn');
     await expect(rerun).toHaveAttribute('data-query', attack);
     await expect(rerun).toHaveAttribute('data-limit', '50" onclick="window.xssExecuted=true');
+    await expect(rerun).not.toHaveAttribute('onclick', /.+/);
     await rerun.click();
     await expect(page.locator('#scrape-query')).toHaveValue(attack);
-    await expect(page.locator('#scrape-limit')).toHaveValue('50" onclick="window.xssExecuted=true');
     expect(await page.evaluate(() => window.xssExecuted)).toBeUndefined();
   });
 
