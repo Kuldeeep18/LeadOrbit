@@ -3427,15 +3427,22 @@ class ReplyAnalyzerTests(APITestCase):
         self.clead = CampaignLead.objects.create(organization=self.org, campaign=self.campaign, lead=self.lead)
 
     def test_classify_reply_fallback_categories(self):
+        import os
+        from unittest.mock import patch
         from campaigns.ai import classify_reply
-        self.assertEqual(classify_reply('Please unsubscribe me from this list.'), 'UNSUBSCRIBE')
-        self.assertEqual(classify_reply('I booked a meeting on your calendar.'), 'MEETING_BOOKED')
-        self.assertEqual(classify_reply('Not interested, thanks.'), 'NOT_INTERESTED')
-        self.assertEqual(classify_reply('Sounds great, tell me more!'), 'INTERESTED')
+        with patch.dict(os.environ, {'GEMINI_API_KEY': ''}, clear=False):
+            self.assertEqual(classify_reply('Please unsubscribe me from this list.'), 'UNSUBSCRIBE')
+            self.assertEqual(classify_reply('Yes, tell me more.\n\n> Click here to unsubscribe.'), 'INTERESTED')
+            self.assertEqual(classify_reply('I booked a meeting on your calendar.'), 'MEETING_BOOKED')
+            self.assertEqual(classify_reply('Not interested in a meeting, thanks.'), 'NOT_INTERESTED')
+            self.assertEqual(classify_reply('Sounds great, tell me more about your password manager.'), 'INTERESTED')
+            self.assertEqual(classify_reply("I'll pass, thanks."), 'NOT_INTERESTED')
 
     def test_handle_detected_reply_persists_classification_and_unsubscribes(self):
+        from unittest.mock import patch
         from campaigns.tasks import _handle_detected_campaign_reply
-        _handle_detected_campaign_reply(self.clead, reply_text='Please unsubscribe me immediately.')
+        with patch('campaigns.tasks.classify_reply', return_value='UNSUBSCRIBE'):
+            _handle_detected_campaign_reply(self.clead, reply_text='Please unsubscribe me immediately.')
         self.clead.refresh_from_db()
         self.lead.refresh_from_db()
         self.assertEqual(self.clead.reply_classification, 'UNSUBSCRIBE')

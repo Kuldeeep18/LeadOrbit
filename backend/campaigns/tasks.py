@@ -642,7 +642,7 @@ def _handle_detected_campaign_reply(clead, now=None, reply_text=''):
 
     if reply_text:
         org = getattr(clead, 'organization', None)
-        reply_label = classify_reply(reply_text, getattr(org, 'gemini_api_key', None))
+        reply_label = classify_reply(reply_text, organization=org)
         clead.reply_classification = reply_label
         update_fields.append('reply_classification')
         if reply_label == 'UNSUBSCRIBE' and not clead.lead.global_unsubscribe:

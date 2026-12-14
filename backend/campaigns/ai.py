@@ -279,35 +279,67 @@ VALID_REPLY_CLASSIFICATIONS = (
 )
 
 
+def _strip_quoted_reply(reply_body):
+    lines = []
+    for line in (reply_body or '').splitlines():
+        stripped = line.strip()
+        if stripped.startswith('>'):
+            continue
+        if stripped.lower().startswith('on ') and stripped.lower().endswith('wrote:'):
+            break
+        lines.append(line)
+    return '\n'.join(lines).strip()
+
+
 def _fallback_classify_reply(reply_body):
-    text = (reply_body or '').lower()
+    import re
+    text = _strip_quoted_reply(reply_body).lower()
     if any(kw in text for kw in ('unsubscribe', 'remove me', 'stop emailing', 'opt out', 'opt-out')):
         return 'UNSUBSCRIBE'
-    if any(kw in text for kw in ('booked', 'scheduled', 'calendar', 'calendly', 'meeting')):
-        return 'MEETING_BOOKED'
-    if any(kw in text for kw in ('not interested', 'no thanks', 'no thank you', 'pass')):
+    if (
+        'not interested' in text
+        or 'no thanks' in text
+        or 'no thank you' in text
+        or re.search(r'\bpass\b', text)
+    ):
         return 'NOT_INTERESTED'
+    if any(kw in text for kw in ('booked', 'scheduled', 'calendly', 'calendar', 'book a meeting', 'schedule a meeting')):
+        return 'MEETING_BOOKED'
     return 'INTERESTED'
 
 
-def classify_reply(reply_body, api_key=None):
+def classify_reply(reply_body, api_key=None, organization=None):
     """
     Classify an email reply into INTERESTED, NOT_INTERESTED, UNSUBSCRIBE, or MEETING_BOOKED
-    using Gemini, with a deterministic keyword fallback when Gemini is unavailable.
+    using Gemini, with a deterministic keyword fallback when Gemini is unavailable or disabled.
     """
     import os
+    from django.conf import settings as django_settings
+
     text = (reply_body or '').strip()
     if not text:
         return 'INTERESTED'
 
-    resolved_key = (api_key or os.getenv('GEMINI_API_KEY') or '').strip()
+    ai_provider = getattr(django_settings, 'AI_PROVIDER', 'none')
+    if ai_provider == 'ollama':
+        return _fallback_classify_reply(text)
+    if organization is not None and not getattr(organization, 'enable_ai_personalization', True):
+        return _fallback_classify_reply(text)
+
+    resolved_key = (
+        api_key
+        or getattr(organization, 'gemini_api_key', None)
+        or os.getenv('GEMINI_API_KEY')
+        or ''
+    ).strip()
     if not resolved_key:
         return _fallback_classify_reply(text)
 
     try:
         import google.generativeai as genai
         genai.configure(api_key=resolved_key)
-        model = genai.GenerativeModel('gemini-2.0-flash')
+        model_name = getattr(django_settings, 'GEMINI_MODEL', 'gemini-2.5-flash')
+        model = genai.GenerativeModel(model_name)
         prompt = (
             "Classify the following email reply into exactly one of these categories: "
             "INTERESTED, NOT_INTERESTED, UNSUBSCRIBE, MEETING_BOOKED. "
