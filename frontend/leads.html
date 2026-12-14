@@ -1460,6 +1460,167 @@
                 }
             });
         });
+    
+        // ─── AI Lead Scraper ────────────────────────────────────────────────
+        const scrapeForm = document.getElementById('ai-scrape-form');
+        const scrapeStartBtn = document.getElementById('start-scrape-btn');
+        const scrapeProgressBox = document.getElementById('scrape-progress-container');
+        const scrapeProgressBar = document.getElementById('scrape-progress-bar');
+        const scrapeStatusText = document.getElementById('scrape-status-text');
+        const scrapeRetryBtn = document.getElementById('retry-scrape-btn');
+        const scrapeHistoryTab = document.getElementById('scrape-history-tab');
+        const scrapeHistoryList = document.getElementById('scrape-history-list');
+        let scrapePollTimer = null;
+
+        async function scrapeResponseError(response, fallback) {
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                throw new Error(data.detail || data.error || data.message || fallback);
+            }
+            return data;
+        }
+
+        async function startScrape(query, limit, sources) {
+            if (scrapePollTimer) clearInterval(scrapePollTimer);
+            scrapeRetryBtn.classList.add('d-none');
+            scrapeProgressBox.classList.remove('d-none');
+            scrapeProgressBar.style.width = '15%';
+            scrapeProgressBar.classList.add('progress-bar-animated');
+            scrapeStatusText.className = 'small text-muted';
+            scrapeStatusText.textContent = 'Submitting scrape job...';
+            scrapeStartBtn.disabled = true;
+
+            try {
+                const response = await fetchWithAuth('/leads/scrape/', {
+                    method: 'POST',
+                    body: JSON.stringify({ query, limit, sources }),
+                });
+                const data = await scrapeResponseError(response, 'Failed to start scrape job.');
+                if (!data.id) throw new Error('Scrape response did not include a job ID.');
+                await pollScrapeStatus(data.id);
+                if (!scrapeStartBtn.disabled) return;
+                scrapePollTimer = setInterval(() => pollScrapeStatus(data.id), 3000);
+            } catch (error) {
+                scrapeProgressBar.classList.remove('progress-bar-animated');
+                scrapeStatusText.className = 'small text-danger';
+                scrapeStatusText.textContent = error.message || 'Failed to start scrape job.';
+                scrapeRetryBtn.classList.remove('d-none');
+                scrapeStartBtn.disabled = false;
+            }
+        }
+
+        async function pollScrapeStatus(jobId) {
+            try {
+                const response = await fetchWithAuth(`/leads/scrape/${encodeURIComponent(jobId)}/status/`);
+                const job = await scrapeResponseError(response, 'Could not check scrape status.');
+                scrapeStatusText.textContent = job.progress_message || `${job.status || 'Unknown'}... ${job.leads_found ?? 0} leads found`;
+
+                if (job.status === 'RUNNING') {
+                    scrapeProgressBar.style.width = '60%';
+                    return;
+                }
+
+                if (job.status === 'COMPLETED') {
+                    if (scrapePollTimer) clearInterval(scrapePollTimer);
+                    scrapePollTimer = null;
+                    scrapeProgressBar.style.width = '100%';
+                    scrapeProgressBar.classList.remove('progress-bar-animated');
+                    scrapeStatusText.className = 'small text-success';
+                    scrapeStatusText.textContent = `Completed! ${job.leads_found ?? 0} new leads added.`;
+                    scrapeStartBtn.disabled = false;
+                    await loadLeads();
+                } else if (job.status === 'FAILED') {
+                    if (scrapePollTimer) clearInterval(scrapePollTimer);
+                    scrapePollTimer = null;
+                    scrapeProgressBar.classList.remove('progress-bar-animated');
+                    scrapeStatusText.className = 'small text-danger';
+                    scrapeStatusText.textContent = `Failed: ${job.error_message || 'Unknown error'}`;
+                    scrapeRetryBtn.classList.remove('d-none');
+                    scrapeStartBtn.disabled = false;
+                }
+            } catch (error) {
+                if (scrapePollTimer) clearInterval(scrapePollTimer);
+                scrapePollTimer = null;
+                scrapeProgressBar.classList.remove('progress-bar-animated');
+                scrapeStatusText.className = 'small text-danger';
+                scrapeStatusText.textContent = `Polling error: ${error.message || 'Unable to check scrape status.'}`;
+                scrapeStartBtn.disabled = false;
+            }
+        }
+
+        async function loadScrapeHistory() {
+            scrapeHistoryList.replaceChildren();
+            const loading = document.createElement('div');
+            loading.className = 'text-muted';
+            loading.textContent = 'Loading...';
+            scrapeHistoryList.append(loading);
+
+            try {
+                const response = await fetchWithAuth('/leads/scrape/history/');
+                const jobs = await scrapeResponseError(response, 'Could not load scrape history.');
+                scrapeHistoryList.replaceChildren();
+                if (!Array.isArray(jobs) || jobs.length === 0) {
+                    const empty = document.createElement('div');
+                    empty.className = 'text-muted';
+                    empty.textContent = 'No scrape jobs yet.';
+                    scrapeHistoryList.append(empty);
+                    return;
+                }
+
+                for (const job of jobs) {
+                    const item = document.createElement('div');
+                    item.className = 'list-group-item d-flex justify-content-between align-items-center';
+
+                    const details = document.createElement('div');
+                    const query = document.createElement('strong');
+                    query.textContent = job.query ?? '';
+                    const meta = document.createElement('div');
+                    meta.className = 'text-muted';
+                    const createdAt = job.created_at ? new Date(job.created_at).toLocaleString() : '';
+                    meta.textContent = `${createdAt} · ${job.leads_found ?? 0} leads`;
+                    details.append(query, meta);
+
+                    const actions = document.createElement('div');
+                    actions.className = 'd-flex align-items-center gap-2';
+                    const status = document.createElement('span');
+                    status.className = `badge bg-${job.status === 'COMPLETED' ? 'success' : job.status === 'FAILED' ? 'danger' : 'secondary'}`;
+                    status.textContent = job.status ?? 'Unknown';
+
+                    const rerun = document.createElement('button');
+                    rerun.type = 'button';
+                    rerun.className = 'btn btn-sm btn-outline-primary rerun-scrape-btn';
+                    rerun.textContent = 'Re-run';
+                    rerun.dataset.query = String(job.query ?? '');
+                    rerun.dataset.limit = String(job.limit ?? 50);
+                    rerun.addEventListener('click', () => {
+                        document.getElementById('scrape-query').value = rerun.dataset.query;
+                        document.getElementById('scrape-limit').value = rerun.dataset.limit;
+                        document.getElementById('scrape-new-tab').click();
+                    });
+
+                    actions.append(status, rerun);
+                    item.append(details, actions);
+                    scrapeHistoryList.append(item);
+                }
+            } catch (error) {
+                scrapeHistoryList.replaceChildren();
+                const message = document.createElement('div');
+                message.className = 'text-danger';
+                message.textContent = `Error: ${error.message || 'Could not load scrape history.'}`;
+                scrapeHistoryList.append(message);
+            }
+        }
+
+        scrapeForm.addEventListener('submit', (event) => {
+            event.preventDefault();
+            const query = document.getElementById('scrape-query').value.trim();
+            const limit = parseInt(document.getElementById('scrape-limit').value, 10) || 50;
+            const sources = Array.from(document.querySelectorAll('.scrape-source-cb:checked'), checkbox => checkbox.value);
+            startScrape(query, limit, sources);
+        });
+        scrapeRetryBtn.addEventListener('click', () => scrapeForm.dispatchEvent(new Event('submit')));
+        scrapeHistoryTab.addEventListener('shown.bs.tab', loadScrapeHistory);
+
     </script>
     <!-- AI Lead Scrape Modal -->
     <div class="modal fade" id="aiScrapeModal" tabindex="-1" aria-labelledby="aiScrapeModalLabel" aria-hidden="true">
@@ -1525,131 +1686,7 @@
         </div>
     </div>
 
-    <script>
-        (function () {
-            const form = document.getElementById('ai-scrape-form');
-            const startBtn = document.getElementById('start-scrape-btn');
-            const progressBox = document.getElementById('scrape-progress-container');
-            const progressBar = document.getElementById('scrape-progress-bar');
-            const statusText = document.getElementById('scrape-status-text');
-            const retryBtn = document.getElementById('retry-scrape-btn');
-            const historyTab = document.getElementById('scrape-history-tab');
-            const historyList = document.getElementById('scrape-history-list');
-            let pollTimer = null;
 
-            function authHeaders() {
-                const token = localStorage.getItem('access_token');
-                return {
-                    'Content-Type': 'application/json',
-                    ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
-                };
-            }
-
-            async function startScrape(query, limit, sources) {
-                if (pollTimer) clearInterval(pollTimer);
-                retryBtn.classList.add('d-none');
-                progressBox.classList.remove('d-none');
-                progressBar.style.width = '15%';
-                progressBar.classList.add('progress-bar-animated');
-                statusText.textContent = 'Submitting scrape job...';
-                startBtn.disabled = true;
-
-                try {
-                    const res = await fetch(`${API_BASE}/leads/scrape/`, {
-                        method: 'POST',
-                        headers: authHeaders(),
-                        body: JSON.stringify({ query, limit, sources }),
-                    });
-                    const data = await res.json();
-                    if (!res.ok) {
-                        throw new Error(data.detail || 'Failed to start scrape job.');
-                    }
-                    pollStatus(data.id);
-                    pollTimer = setInterval(() => pollStatus(data.id), 3000);
-                } catch (err) {
-                    progressBar.classList.remove('progress-bar-animated');
-                    statusText.innerHTML = `<span class="text-danger">${err.message}</span>`;
-                    retryBtn.classList.remove('d-none');
-                    startBtn.disabled = false;
-                }
-            }
-
-            async function pollStatus(jobId) {
-                try {
-                    const res = await fetch(`${API_BASE}/leads/scrape/${jobId}/status/`, {
-                        headers: authHeaders(),
-                    });
-                    const job = await res.json();
-                    statusText.textContent = job.progress_message || `${job.status}... ${job.leads_found} leads found`;
-                    if (job.status === 'RUNNING') {
-                        progressBar.style.width = '60%';
-                    } else if (job.status === 'COMPLETED') {
-                        clearInterval(pollTimer);
-                        progressBar.style.width = '100%';
-                        progressBar.classList.remove('progress-bar-animated');
-                        statusText.innerHTML = `<span class="text-success">Completed! ${job.leads_found} new leads added.</span>`;
-                        startBtn.disabled = false;
-                        if (typeof fetchLeads === 'function') fetchLeads();
-                    } else if (job.status === 'FAILED') {
-                        clearInterval(pollTimer);
-                        progressBar.classList.remove('progress-bar-animated');
-                        statusText.innerHTML = `<span class="text-danger">Failed: ${job.error_message || 'Unknown error'}</span>`;
-                        retryBtn.classList.remove('d-none');
-                        startBtn.disabled = false;
-                    }
-                } catch (err) {
-                    clearInterval(pollTimer);
-                    statusText.innerHTML = `<span class="text-danger">Polling error: ${err.message}</span>`;
-                    startBtn.disabled = false;
-                }
-            }
-
-            async function loadHistory() {
-                historyList.innerHTML = '<div class="text-muted">Loading...</div>';
-                try {
-                    const res = await fetch(`${API_BASE}/leads/scrape/history/`, {
-                        headers: authHeaders(),
-                    });
-                    const jobs = await res.json();
-                    if (!Array.isArray(jobs) || jobs.length === 0) {
-                        historyList.innerHTML = '<div class="text-muted">No scrape jobs yet.</div>';
-                        return;
-                    }
-                    historyList.innerHTML = jobs.map(j => `
-                        <div class="list-group-item d-flex justify-content-between align-items-center">
-                            <div>
-                                <strong>${j.query}</strong>
-                                <div class="text-muted">${new Date(j.created_at).toLocaleString()} · ${j.leads_found} leads</div>
-                            </div>
-                            <div class="d-flex align-items-center gap-2">
-                                <span class="badge bg-${j.status === 'COMPLETED' ? 'success' : j.status === 'FAILED' ? 'danger' : 'secondary'}">${j.status}</span>
-                                <button class="btn btn-sm btn-outline-primary rerun-scrape-btn" data-query="${j.query}" data-limit="${j.limit}">Re-run</button>
-                            </div>
-                        </div>
-                    `).join('');
-                    historyList.querySelectorAll('.rerun-scrape-btn').forEach(btn => {
-                        btn.addEventListener('click', () => {
-                            document.getElementById('scrape-query').value = btn.dataset.query;
-                            document.getElementById('scrape-limit').value = btn.dataset.limit;
-                            document.getElementById('scrape-new-tab').click();
-                        });
-                    });
-                } catch (err) {
-                    historyList.innerHTML = `<div class="text-danger">Error: ${err.message}</div>`;
-                }
-            }
-
-            form.addEventListener('submit', (e) => {
-                e.preventDefault();
-                const query = document.getElementById('scrape-query').value.trim();
-                const limit = parseInt(document.getElementById('scrape-limit').value, 10) || 50;
-                const sources = Array.from(document.querySelectorAll('.scrape-source-cb:checked')).map(cb => cb.value);
-                startScrape(query, limit, sources);
-            });
-            retryBtn.addEventListener('click', () => form.dispatchEvent(new Event('submit')));
-            historyTab.addEventListener('shown.bs.tab', loadHistory);
-        })();
-    </script>
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
 </body>
 
