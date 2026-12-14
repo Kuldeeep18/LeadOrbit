@@ -3495,3 +3495,67 @@ class ConnectedAccountTestConnectionTests(APITestCase):
             )
         self.assertEqual(fail_res.status_code, 400)
         self.assertFalse(fail_res.data['ok'])
+
+
+class ProcessNowSecurityAndIsolationTests(APITestCase):
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        from tenants.models import Organization
+        from leads.models import Lead
+        from campaigns.models import Campaign, CampaignLead, SequenceStep
+
+        User = get_user_model()
+        self.org = Organization.objects.create(name='Org A')
+        self.other_org = Organization.objects.create(name='Org B')
+        self.manager = User.objects.create_user(
+            email='manager@orga.test',
+            password='password123',
+            organization=self.org,
+            role='MANAGER',
+        )
+        self.member = User.objects.create_user(
+            email='member@orga.test',
+            password='password123',
+            organization=self.org,
+            role='MEMBER',
+        )
+        self.campaign_a = Campaign.objects.create(organization=self.org, name='Camp A', status='ACTIVE')
+        self.campaign_b = Campaign.objects.create(organization=self.org, name='Camp B', status='ACTIVE')
+        self.draft_camp = Campaign.objects.create(organization=self.org, name='Draft', status='DRAFT')
+        self.other_camp = Campaign.objects.create(organization=self.other_org, name='Other Camp', status='ACTIVE')
+
+        for camp, email in (
+            (self.campaign_a, 'a@test.com'),
+            (self.campaign_b, 'b@test.com'),
+            (self.other_camp, 'o@test.com'),
+        ):
+            SequenceStep.objects.create(
+                organization=camp.organization,
+                campaign=camp,
+                step_order=1,
+                channel_type='EMAIL',
+                delay_minutes=0,
+                template_subject='Hi',
+                template_body='Body',
+            )
+            lead = Lead.objects.create(organization=camp.organization, email=email)
+            CampaignLead.objects.create(organization=camp.organization, campaign=camp, lead=lead)
+
+    def test_member_forbidden_on_process_now(self):
+        self.client.force_authenticate(user=self.member)
+        res = self.client.post(f'/api/v1/campaigns/{self.campaign_a.id}/process_now/')
+        self.assertEqual(res.status_code, 403)
+
+    def test_non_active_campaign_returns_400(self):
+        self.client.force_authenticate(user=self.manager)
+        res = self.client.post(f'/api/v1/campaigns/{self.draft_camp.id}/process_now/')
+        self.assertEqual(res.status_code, 400)
+
+    def test_process_now_scoped_to_target_campaign_only(self):
+        from unittest.mock import patch
+        self.client.force_authenticate(user=self.manager)
+        with patch('campaigns.tasks.send_email_step.delay') as mocked_delay:
+            res = self.client.post(f'/api/v1/campaigns/{self.campaign_a.id}/process_now/')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data['processed_leads'], 1)
+        self.assertEqual(mocked_delay.call_count, 1)

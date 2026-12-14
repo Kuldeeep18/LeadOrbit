@@ -1056,7 +1056,7 @@ def process_active_leads():
     return f"Triggered execution for {processed} campaign leads."
 
 
-def process_active_leads_once(now=None, time_budget_seconds=None):
+def process_active_leads_once(now=None, time_budget_seconds=None, campaign_id=None):
     """
     Process currently due campaign leads exactly once.
     Returns the number of leads that were advanced/queued.
@@ -1071,6 +1071,8 @@ def process_active_leads_once(now=None, time_budget_seconds=None):
         status__in=['ENROLLED', 'ACTIVE'],
         campaign__status='ACTIVE',
     ).select_related('campaign', 'current_step', 'lead')
+    if campaign_id is not None:
+        ready_leads = ready_leads.filter(campaign_id=campaign_id)
 
     processed = 0
     eager_mode = bool(getattr(django_settings, 'CELERY_TASK_ALWAYS_EAGER', False))
