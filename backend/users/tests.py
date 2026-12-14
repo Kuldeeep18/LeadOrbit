@@ -1,3 +1,8 @@
+import socket
+from unittest.mock import patch
+
+from django.core import mail
+from django.test import override_settings
 from rest_framework import status
 from rest_framework.test import APITestCase
 
@@ -210,10 +215,6 @@ class RegistrationAndLoginTests(APITestCase):
 
 class EmailVerificationFlowTests(APITestCase):
     def test_full_email_verification_flow(self):
-        from django.core import mail
-        from django.test import override_settings
-        from users.models import User
-
         with override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend'):
             reg_res = self.client.post(
                 '/api/v1/auth/register/',
@@ -252,3 +253,331 @@ class EmailVerificationFlowTests(APITestCase):
     def test_invalid_verification_token_returns_400(self):
         res = self.client.get('/api/v1/auth/verify-email/invalid-token/')
         self.assertEqual(res.status_code, 400)
+
+    @patch(
+        'campaigns.tasks.socket.getaddrinfo',
+        return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 443))],
+    )
+    def test_admin_can_update_and_clear_webhook_settings_without_exposing_secret(self, _getaddrinfo):
+        org = Organization.objects.create(name='Webhook Org')
+        admin = User.objects.create_user(
+            email='webhook-admin@example.com',
+            password='Password123!',
+            organization=org,
+            role='ADMIN',
+            is_email_verified=True,
+        )
+        self.client.force_authenticate(user=admin)
+
+        res = self.client.patch(
+            '/api/v1/auth/me/',
+            {
+                'webhook_url': 'https://hooks.example.com/leadorbit',
+                'webhook_secret': 'super-secret-value',
+            },
+            format='json',
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data['organization']['webhook_url'], 'https://hooks.example.com/leadorbit')
+        self.assertTrue(res.data['organization']['has_webhook_secret'])
+        self.assertNotIn('webhook_secret', res.data['organization'])
+
+        # Omitting webhook_secret preserves the existing secret.
+        res_omit = self.client.patch(
+            '/api/v1/auth/me/',
+            {'organization_name': 'Webhook Org Renamed'},
+            format='json',
+        )
+        self.assertEqual(res_omit.status_code, 200)
+        org.refresh_from_db()
+        self.assertEqual(org.webhook_secret, 'super-secret-value')
+        self.assertTrue(res_omit.data['organization']['has_webhook_secret'])
+
+        # Empty string clears webhook_secret.
+        res_clear = self.client.patch(
+            '/api/v1/auth/me/',
+            {'webhook_secret': ''},
+            format='json',
+        )
+        self.assertEqual(res_clear.status_code, 200)
+        org.refresh_from_db()
+        self.assertEqual(org.webhook_secret, '')
+        self.assertFalse(res_clear.data['organization']['has_webhook_secret'])
+
+    def test_member_cannot_update_webhook_settings(self):
+        org = Organization.objects.create(name='Member Webhook Org')
+        member = User.objects.create_user(
+            email='webhook-member@example.com',
+            password='Password123!',
+            organization=org,
+            role='MEMBER',
+            is_email_verified=True,
+        )
+        self.client.force_authenticate(user=member)
+
+        res = self.client.patch(
+            '/api/v1/auth/me/',
+            {'webhook_url': 'https://hooks.example.com/leadorbit'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, 403)
+
+    @patch(
+        'campaigns.tasks.socket.getaddrinfo',
+        return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 80))],
+    )
+    def test_patch_me_rejects_unsafe_webhook_url(self, _getaddrinfo):
+        org = Organization.objects.create(name='Unsafe Webhook Org')
+        admin = User.objects.create_user(
+            email='unsafe-admin@example.com',
+            password='Password123!',
+            organization=org,
+            role='ADMIN',
+            is_email_verified=True,
+        )
+        self.client.force_authenticate(user=admin)
+
+        res = self.client.patch(
+            '/api/v1/auth/me/',
+            {'webhook_url': 'http://internal.example.com/hook'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertIn('webhook_url', res.data)
+        org.refresh_from_db()
+        self.assertEqual(org.webhook_url, '')
+
+    def test_admin_can_clear_webhook_url_with_empty_string(self):
+        org = Organization.objects.create(
+            name='Clear URL Org',
+            webhook_url='https://hooks.example.com/leadorbit',
+        )
+        admin = User.objects.create_user(
+            email='clear-url-admin@example.com',
+            password='Password123!',
+            organization=org,
+            role='ADMIN',
+            is_email_verified=True,
+        )
+        self.client.force_authenticate(user=admin)
+
+        res = self.client.patch(
+            '/api/v1/auth/me/',
+            {'webhook_url': ''},
+            format='json',
+        )
+        self.assertEqual(res.status_code, 200)
+        org.refresh_from_db()
+        self.assertEqual(org.webhook_url, '')
+        self.assertEqual(res.data['organization']['webhook_url'], '')
+
+    @patch('users.views.verify_cname_record', return_value='track.leadorbit.example.com')
+    def test_admin_can_set_verify_and_clear_custom_tracking_domain(self, _verify):
+        org = Organization.objects.create(name='Custom Domain Org')
+        admin = User.objects.create_user(
+            email='cd-admin@example.com',
+            password='Password123!',
+            organization=org,
+            role='ADMIN',
+            is_email_verified=True,
+        )
+        self.client.force_authenticate(user=admin)
+
+        res = self.client.patch(
+            '/api/v1/auth/me/',
+            {'custom_tracking_domain': 'Track.Company.COM.'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data['organization']['custom_tracking_domain'], 'track.company.com')
+        self.assertFalse(res.data['organization']['custom_tracking_domain_verified'])
+
+        verify_res = self.client.post('/api/v1/auth/verify-tracking-domain/', format='json')
+        self.assertEqual(verify_res.status_code, 200)
+        self.assertTrue(verify_res.data['custom_tracking_domain_verified'])
+        self.assertIsNotNone(verify_res.data['custom_tracking_domain_verified_at'])
+
+        clear_res = self.client.patch(
+            '/api/v1/auth/me/',
+            {'custom_tracking_domain': ''},
+            format='json',
+        )
+        self.assertEqual(clear_res.status_code, 200)
+        self.assertIsNone(clear_res.data['organization']['custom_tracking_domain'])
+        self.assertFalse(clear_res.data['organization']['custom_tracking_domain_verified'])
+
+    def test_member_cannot_set_or_verify_custom_tracking_domain(self):
+        org = Organization.objects.create(name='Member CD Org')
+        member = User.objects.create_user(
+            email='cd-member@example.com',
+            password='Password123!',
+            organization=org,
+            role='MEMBER',
+            is_email_verified=True,
+        )
+        self.client.force_authenticate(user=member)
+
+        res = self.client.patch(
+            '/api/v1/auth/me/',
+            {'custom_tracking_domain': 'track.member.example.com'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, 403)
+
+        verify_res = self.client.post('/api/v1/auth/verify-tracking-domain/', format='json')
+        self.assertEqual(verify_res.status_code, 403)
+
+    @patch(
+        'users.views.verify_cname_record',
+        side_effect=Exception('should not be called') if False else None,
+    )
+    def test_failed_verification_resets_stale_verified_status(self, verify_mock):
+        from tenants.custom_domain import CustomDomainValidationError
+
+        verify_mock.side_effect = CustomDomainValidationError('No CNAME record found.')
+        org = Organization.objects.create(
+            name='Stale CD Org',
+            custom_tracking_domain='track.stale.example.com',
+            custom_tracking_domain_verified=True,
+        )
+        admin = User.objects.create_user(
+            email='stale-admin@example.com',
+            password='Password123!',
+            organization=org,
+            role='ADMIN',
+            is_email_verified=True,
+        )
+        self.client.force_authenticate(user=admin)
+
+        res = self.client.post('/api/v1/auth/verify-tracking-domain/', format='json')
+        self.assertEqual(res.status_code, 400)
+        org.refresh_from_db()
+        self.assertFalse(org.custom_tracking_domain_verified)
+        self.assertIsNone(org.custom_tracking_domain_verified_at)
+
+    @patch('users.views.verify_cname_record')
+    def test_concurrent_domain_change_during_verification_returns_409(self, verify_mock):
+        org = Organization.objects.create(
+            name='Race CD Org',
+            custom_tracking_domain='track.first.example.com',
+            custom_tracking_domain_verified=False,
+        )
+        admin = User.objects.create_user(
+            email='race-admin@example.com',
+            password='Password123!',
+            organization=org,
+            role='ADMIN',
+            is_email_verified=True,
+        )
+        self.client.force_authenticate(user=admin)
+
+        def change_domain_mid_verification(_domain):
+            Organization.objects.filter(pk=org.pk).update(
+                custom_tracking_domain='track.second.example.com',
+                custom_tracking_domain_verified=False,
+            )
+            return 'track.leadorbit.example.com'
+
+        verify_mock.side_effect = change_domain_mid_verification
+        res = self.client.post('/api/v1/auth/verify-tracking-domain/', format='json')
+        self.assertEqual(res.status_code, 409)
+        org.refresh_from_db()
+        self.assertEqual(org.custom_tracking_domain, 'track.second.example.com')
+        self.assertFalse(org.custom_tracking_domain_verified)
+
+
+class ResendVerificationTests(APITestCase):
+    ENDPOINT = '/api/v1/auth/resend-verification/'
+    GENERIC_RESPONSE = {
+        'detail': 'If an unverified account exists for this email, a verification link has been sent.',
+    }
+
+    def test_resend_verification_missing_email_returns_400(self):
+        response = self.client.post(self.ENDPOINT, {}, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.data, {'detail': 'Email is required.'})
+
+    def test_resend_verification_unknown_email_returns_generic_response(self):
+        with override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend'):
+            response = self.client.post(
+                self.ENDPOINT,
+                {'email': 'unknown@example.com'},
+                format='json',
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data, self.GENERIC_RESPONSE)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_resend_verification_verified_user_returns_generic_response_without_sending(self):
+        org = Organization.objects.create(name='Verified Org')
+        User.objects.create_user(
+            email='verified@example.com',
+            password='StrongPass123!',
+            organization=org,
+            role=User.ROLE_ADMIN,
+            is_email_verified=True,
+        )
+
+        with override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend'):
+            response = self.client.post(
+                self.ENDPOINT,
+                {'email': 'verified@example.com'},
+                format='json',
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data, self.GENERIC_RESPONSE)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_resend_verification_unverified_user_sends_email(self):
+        org = Organization.objects.create(name='Unverified Org')
+        User.objects.create_user(
+            email='unverified@example.com',
+            password='StrongPass123!',
+            organization=org,
+            role=User.ROLE_ADMIN,
+            is_email_verified=False,
+        )
+
+        with override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend'):
+            response = self.client.post(
+                self.ENDPOINT,
+                {'email': 'unverified@example.com'},
+                format='json',
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data, self.GENERIC_RESPONSE)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn('token=', mail.outbox[0].body)
+
+    @patch('users.views.send_mail')
+    def test_resend_verification_email_failure_logs_warning_and_returns_generic_response(
+        self, mock_send_mail
+    ):
+        org = Organization.objects.create(name='SMTP Failure Org')
+        User.objects.create_user(
+            email='failing@example.com',
+            password='StrongPass123!',
+            organization=org,
+            role=User.ROLE_ADMIN,
+            is_email_verified=False,
+        )
+        mock_send_mail.side_effect = Exception('Sensitive SMTP server error')
+
+        with self.assertLogs('users.views', level='WARNING') as captured_logs:
+            response = self.client.post(
+                self.ENDPOINT,
+                {'email': 'failing@example.com'},
+                format='json',
+            )
+
+        mock_send_mail.assert_called_once()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data, self.GENERIC_RESPONSE)
+        self.assertNotIn('Sensitive SMTP server error', response.content.decode('utf-8'))
+        self.assertTrue(
+            any('Sensitive SMTP server error' in message for message in captured_logs.output)
+        )

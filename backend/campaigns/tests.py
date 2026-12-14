@@ -24,6 +24,7 @@ from campaigns.email_rendering import html_to_text, plain_text_to_html
 from campaigns.gmail_service import check_for_replies, send_gmail
 from campaigns.mailbox_service import find_imap_bounce_candidates, send_smtp_email
 from campaigns.tasks import (
+    _detect_reply_for_campaign_lead,
     _execute_condition_event_step,
     _execute_condition_reply_step,
     _reserve_daily_send,
@@ -2854,6 +2855,128 @@ class CampaignWorkflowTests(APITestCase):
         lead.refresh_from_db()
         self.assertFalse(lead.global_unsubscribe)
 
+    def test_google_sequence_reuses_thread_and_rfc_headers(self):
+        campaign, cl, first = self._create_tracking_campaign_lead(
+            'Threaded Gmail', 'thread@acme.test', {},
+        )
+        second = SequenceStep.objects.create(
+            organization=self.organization, campaign=campaign, step_order=2,
+            channel_type='EMAIL', delay_minutes=0, template_subject='Different',
+            template_body='Checking in',
+        )
+        with patch('campaigns.gmail_service._build_service') as build, patch(
+            'campaigns.tasks.personalize_email',
+            side_effect=[('Original', 'Hello'), ('Different', 'Checking in')],
+        ):
+            send = build.return_value.users.return_value.messages.return_value.send
+            send.return_value.execute.side_effect = [
+                {'id': 'one', 'threadId': 'thread'},
+                {'id': 'two', 'threadId': 'thread'},
+            ]
+            send_email_step(cl.id, first.id)
+            send_email_step(cl.id, second.id)
+        cl.refresh_from_db()
+        self.assertEqual(cl.sent_message_ids, ['one', 'two'])
+        self.assertEqual(cl.last_sent_message_id, 'two')
+        self.assertEqual(cl.gmail_thread_id, 'thread')
+        original, followup = [call.kwargs['body'] for call in send.call_args_list]
+        self.assertNotIn('threadId', original)
+        self.assertEqual(followup['threadId'], 'thread')
+        root = message_from_bytes(urlsafe_b64decode(original['raw']))
+        reply = message_from_bytes(urlsafe_b64decode(followup['raw']))
+        self.assertIsNone(root['In-Reply-To'])
+        self.assertEqual(reply['Subject'], root['Subject'])
+        self.assertEqual(reply['In-Reply-To'], root['Message-ID'])
+        self.assertEqual(reply['References'], root['Message-ID'])
+
+    def test_smtp_sequence_headers_and_legacy_history(self):
+        campaign, cl, step = self._create_tracking_campaign_lead(
+            'Threaded SMTP', 'smtp-thread@acme.test', {},
+        )
+        account = campaign.connected_account
+        account.provider = 'CUSTOM'
+        account.save(update_fields=['provider'])
+        cl.last_sent_message_id = 'first@acme.test'
+        cl.save(update_fields=['last_sent_message_id'])
+        with patch('campaigns.mailbox_service._connect_smtp') as connect, patch(
+            'campaigns.tasks.personalize_email', return_value=('Subject', 'Hello'),
+        ):
+            send_email_step(cl.id, step.id)
+            raw = connect.return_value.sendmail.call_args.args[2]
+            message = message_from_string(raw)
+            self.assertEqual(message['In-Reply-To'], '<first@acme.test>')
+            self.assertEqual(message['References'], '<first@acme.test>')
+            cl.refresh_from_db()
+            self.assertEqual(cl.sent_message_ids, ['first@acme.test', cl.last_sent_message_id])
+            self.assertEqual(message['Message-ID'], f'<{cl.last_sent_message_id}>')
+            send_smtp_email(
+                account, cl.lead.email, 'Subject', 'Hello',
+                unsubscribe_url='https://example.test/unsubscribe',
+                references=['first@acme.test', '<second@acme.test>'],
+            )
+            third = message_from_string(connect.return_value.sendmail.call_args.args[2])
+        self.assertEqual(third['In-Reply-To'], '<second@acme.test>')
+        self.assertEqual(third['References'], '<first@acme.test> <second@acme.test>')
+        self.assertEqual(third['List-Unsubscribe'], '<https://example.test/unsubscribe>')
+        self.assertEqual(third['List-Unsubscribe-Post'], 'List-Unsubscribe=One-Click')
+
+    def test_legacy_google_id_survives_failure_and_string_result(self):
+        _, cl, step = self._create_tracking_campaign_lead(
+            'Legacy Gmail', 'legacy-thread@acme.test', {},
+        )
+        cl.last_sent_message_id = 'old'
+        cl.save(update_fields=['last_sent_message_id'])
+        self._send_with_mocks(cl, step, RuntimeError('offline'))
+        cl.refresh_from_db()
+        self.assertEqual(cl.message_ids(), ['old'])
+        self._send_with_mocks(cl, step, 'new')
+        cl.refresh_from_db()
+        self.assertEqual(cl.sent_message_ids, ['old', 'new'])
+        self.assertEqual(cl.last_sent_message_id, 'new')
+
+    @override_settings(ENABLE_AUTO_REPLY_DETECTION=True)
+    def test_earlier_step_reply_reaches_condition_and_poller_once(self):
+        cl, _, _ = self._create_reply_setting_case('Old reply', 'older@acme.test', True)
+        cl.sent_message_ids = ['first', cl.last_sent_message_id]
+        cl.save(update_fields=['sent_message_ids'])
+        with patch('campaigns.tasks.check_for_replies', return_value={'first': 'yes'}) as check:
+            self.assertTrue(_detect_reply_for_campaign_lead(cl))
+            check.assert_called_once_with(cl.campaign.connected_account, cl.sent_message_ids)
+            self.assertEqual(poll_gmail_for_replies(), 'Detected 1 new replies.')
+        cl.refresh_from_db()
+        self.assertEqual(cl.status, 'REPLIED')
+        self.assertIsNotNone(cl.last_replied_at)
+
+    @override_settings(ENABLE_AUTO_REPLY_DETECTION=True)
+    def test_shared_thread_matches_once_per_lead(self):
+        cl, _, _ = self._create_reply_setting_case('Shared', 'shared@acme.test', True)
+        cl.sent_message_ids = ['first', cl.last_sent_message_id]
+        cl.save(update_fields=['sent_message_ids'])
+        matches = {'first': 'same reply', cl.last_sent_message_id: 'same reply'}
+        with patch('campaigns.tasks.check_for_replies', return_value=matches), patch(
+            'campaigns.tasks._handle_detected_campaign_reply',
+        ) as handle:
+            poll_gmail_for_replies()
+        handle.assert_called_once()
+
+    def test_webhook_accepts_earlier_ids_only_for_matching_recipient(self):
+        for event, expected in [('bounce', 'BOUNCED'), ('reply', 'REPLIED')]:
+            with self.subTest(event=event):
+                email = f'{event}-history@acme.test'
+                cl, _, _ = self._create_reply_setting_case(f'History {event}', email, True)
+                cl.status = 'FINISHED'
+                cl.sent_message_ids = ['first@acme.test', cl.last_sent_message_id]
+                cl.save(update_fields=['sent_message_ids', 'status'])
+                payload = {'event': event, 'email': email, 'messageId': 'first'}
+                self.assertEqual(self._post_webhook(payload).status_code, 200)
+                cl.refresh_from_db()
+                self.assertEqual(cl.status, 'FINISHED')
+                payload['messageId'] = '<first@acme.test>'
+                with patch('campaigns.tasks.notify_email_bounced'):
+                    self.assertEqual(self._post_webhook(payload).status_code, 200)
+                cl.refresh_from_db()
+                self.assertEqual(cl.status, expected)
+
     def test_campaign_mime_unsubscribe_headers_for_gmail_and_smtp(self):
         account = MagicMock(email_address='sender@acme.test')
         url = 'https://example.test/api/v1/unsubscribe/123/signed-token/'
@@ -3317,3 +3440,51 @@ class ReplyAnalyzerTests(APITestCase):
         self.lead.refresh_from_db()
         self.assertEqual(self.clead.reply_classification, 'UNSUBSCRIBE')
         self.assertTrue(self.lead.global_unsubscribe)
+
+class ConnectedAccountTestConnectionTests(APITestCase):
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        from tenants.models import Organization
+        User = get_user_model()
+        self.org = Organization.objects.create(name='SMTP Org')
+        self.user = User.objects.create_user(
+            email='smtp@example.com',
+            password='password123',
+            organization=self.org,
+        )
+        self.client.force_authenticate(user=self.user)
+
+    def test_connection_success_and_failure(self):
+        from unittest.mock import MagicMock, patch
+
+        mock_smtp = MagicMock()
+        mock_imap = MagicMock()
+        with patch('campaigns.mailbox_service._connect_smtp', return_value=mock_smtp), \
+             patch('campaigns.mailbox_service._connect_imap', return_value=mock_imap):
+            res = self.client.post(
+                '/api/v1/connected-accounts/test-connection/',
+                {
+                    'smtp_host': 'smtp.example.com',
+                    'smtp_port': 587,
+                    'smtp_username': 'user@example.com',
+                    'smtp_password': 'secret',
+                    'imap_host': 'imap.example.com',
+                    'imap_port': 993,
+                    'imap_username': 'user@example.com',
+                    'imap_password': 'secret',
+                },
+                format='json',
+            )
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.data['ok'])
+        self.assertEqual(res.data['smtp'], 'connected')
+        self.assertEqual(res.data['imap'], 'connected')
+
+        with patch('campaigns.mailbox_service._connect_smtp', side_effect=RuntimeError('Auth failed')):
+            fail_res = self.client.post(
+                '/api/v1/connected-accounts/test-connection/',
+                {'smtp_host': 'smtp.example.com'},
+                format='json',
+            )
+        self.assertEqual(fail_res.status_code, 400)
+        self.assertFalse(fail_res.data['ok'])

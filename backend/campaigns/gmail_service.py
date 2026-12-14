@@ -11,7 +11,7 @@ from email import policy
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.parser import BytesParser
-from email.utils import parseaddr
+from email.utils import make_msgid, parseaddr
 
 from django.conf import settings
 from google.oauth2.credentials import Credentials
@@ -176,11 +176,20 @@ def build_unsubscribe_url(lead):
     return f"{settings.BACKEND_BASE_URL}/api/v1/unsubscribe/{lead.id}/{token}/"
 
 
-def send_gmail(account, to_email, subject, body_html, unsubscribe_url=None, thread_id=None):
+def add_reply_headers(message, references):
+    """MIME uses angle-bracketed RFC IDs, never Gmail API resource IDs."""
+    ids = [f"<{value.strip('<>')}>" for value in references or ()]
+    if ids:
+        message['In-Reply-To'] = ids[-1]
+        message['References'] = ' '.join(ids)
+
+
+def send_gmail(account, to_email, subject, body_html, unsubscribe_url=None, thread_id=None,
+               *, references=None, return_metadata=False):
     """
     Compose and send an email via the Gmail API.
 
-    Returns the Message-ID string of the sent message (for reply tracking).
+    Returns the Gmail resource ID unless the caller requests threading metadata.
     """
     html_body, text_body = build_email_bodies(body_html, unsubscribe_url)
     service = _build_service(account)
@@ -189,6 +198,8 @@ def send_gmail(account, to_email, subject, body_html, unsubscribe_url=None, thre
     message['to'] = to_email
     message['from'] = account.email_address
     message['subject'] = subject
+    message['Message-ID'] = make_msgid(domain=account.email_address.rsplit('@', 1)[-1])
+    add_reply_headers(message, references)
     if unsubscribe_url:
         message['List-Unsubscribe'] = f"<{unsubscribe_url}>"
         # RFC 8058 one-click unsubscribe, which Gmail and Yahoo require from bulk senders.
@@ -203,6 +214,12 @@ def send_gmail(account, to_email, subject, body_html, unsubscribe_url=None, thre
 
     sent = service.users().messages().send(userId='me', body=body).execute()
     logger.info(f"Gmail sent → {to_email} | messageId={sent.get('id')}")
+    if return_metadata:
+        return {
+            'id': sent['id'],
+            'threadId': sent.get('threadId'),
+            'rfc_id': message['Message-ID'].strip('<>'),
+        }
     return sent.get('id')
 
 
@@ -216,7 +233,8 @@ def check_for_replies(account, sent_message_ids):
     service = _build_service(account)
     replies = {}
 
-    for msg_id in sent_message_ids:
+    threads = {}
+    for msg_id in dict.fromkeys(sent_message_ids):
         try:
             # Get the original message to find its threadId
             original = service.users().messages().get(
@@ -228,9 +246,11 @@ def check_for_replies(account, sent_message_ids):
                 continue
 
             # Get the thread
-            thread = service.users().threads().get(
-                userId='me', id=thread_id, format='metadata', metadataHeaders=['From']
-            ).execute()
+            if thread_id not in threads:
+                threads[thread_id] = service.users().threads().get(
+                    userId='me', id=thread_id, format='metadata', metadataHeaders=['From']
+                ).execute()
+            thread = threads[thread_id]
 
             # The newest message from someone else in the thread is the reply.
             for m in reversed(thread.get('messages', [])):

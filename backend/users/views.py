@@ -1,3 +1,5 @@
+import logging
+
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -7,10 +9,16 @@ from django.contrib.auth.password_validation import validate_password
 from django.core import signing
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.mail import send_mail
+from django.utils import timezone
+from campaigns.tasks import _is_safe_outgoing_webhook_url
+from tenants.custom_domain import CustomDomainValidationError, normalize_tracking_domain, verify_cname_record
+from tenants.models import Organization
 from .models import User
 from .permissions import IsEmailVerified, IsOrgAdmin
-from .serializers import UserSerializer, RegisterSerializer
+from .serializers import OrganizationSerializer, UserSerializer, RegisterSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
+
+logger = logging.getLogger(__name__)
 
 EMAIL_VERIFICATION_SALT = 'email-verification'
 EMAIL_VERIFICATION_MAX_AGE = 60 * 60 * 24  # 24 hours
@@ -79,9 +87,10 @@ class AuthViewSet(viewsets.GenericViewSet):
             try:
                 send_verification_email(user)
             except Exception as exc:
-                return Response(
-                    {'detail': f'Failed to send verification email: {exc}'},
-                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                logger.warning(
+                    'Failed to resend verification email to %s: %s',
+                    user.email,
+                    exc,
                 )
         return Response(
             {'detail': 'If an unverified account exists for this email, a verification link has been sent.'},
@@ -135,11 +144,24 @@ class AuthViewSet(viewsets.GenericViewSet):
             updates_made = False
             gemini_api_key = payload.get('gemini_api_key')
             enable_ai_personalization = payload.get('enable_ai_personalization')
+            webhook_url = payload.get('webhook_url')
+            webhook_secret = payload.get('webhook_secret')
+            custom_tracking_domain = payload.get('custom_tracking_domain')
             organization = request.user.organization
             org_fields = []
 
             # Validate everything before saving anything, so a rejected request changes nothing.
-            if any(value is not None for value in (organization_name, gemini_api_key, enable_ai_personalization)):
+            if any(
+                value is not None
+                for value in (
+                    organization_name,
+                    gemini_api_key,
+                    enable_ai_personalization,
+                    webhook_url,
+                    webhook_secret,
+                    custom_tracking_domain,
+                )
+            ):
                 if not IsOrgAdmin().has_permission(request, self):
                     return Response(
                         {'detail': 'Only organization admins can update organization settings.'},
@@ -161,6 +183,56 @@ class AuthViewSet(viewsets.GenericViewSet):
             if enable_ai_personalization is not None:
                 organization.enable_ai_personalization = bool(enable_ai_personalization)
                 org_fields.append('enable_ai_personalization')
+            if webhook_url is not None:
+                clean_webhook_url = str(webhook_url).strip()
+                if clean_webhook_url and not _is_safe_outgoing_webhook_url(clean_webhook_url):
+                    return Response(
+                        {'webhook_url': ['Webhook URL must be a valid public HTTP(S) URL.']},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                organization.webhook_url = clean_webhook_url
+                org_fields.append('webhook_url')
+            if webhook_secret is not None:
+                # An empty string clears the saved secret.
+                organization.webhook_secret = str(webhook_secret).strip()
+                org_fields.append('webhook_secret')
+            if custom_tracking_domain is not None:
+                raw_domain = str(custom_tracking_domain).strip()
+                if not raw_domain:
+                    organization.custom_tracking_domain = None
+                    organization.custom_tracking_domain_verified = False
+                    organization.custom_tracking_domain_verified_at = None
+                    org_fields.extend([
+                        'custom_tracking_domain',
+                        'custom_tracking_domain_verified',
+                        'custom_tracking_domain_verified_at',
+                    ])
+                else:
+                    try:
+                        normalized_domain = normalize_tracking_domain(raw_domain)
+                    except CustomDomainValidationError as exc:
+                        return Response(
+                            {'custom_tracking_domain': [str(exc)]},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                    if (
+                        Organization.objects.filter(custom_tracking_domain=normalized_domain)
+                        .exclude(pk=organization.pk)
+                        .exists()
+                    ):
+                        return Response(
+                            {'custom_tracking_domain': ['This custom tracking domain is already in use.']},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                    if organization.custom_tracking_domain != normalized_domain:
+                        organization.custom_tracking_domain = normalized_domain
+                        organization.custom_tracking_domain_verified = False
+                        organization.custom_tracking_domain_verified_at = None
+                        org_fields.extend([
+                            'custom_tracking_domain',
+                            'custom_tracking_domain_verified',
+                            'custom_tracking_domain_verified_at',
+                        ])
 
             if new_password:
                 # A stolen access token alone must not be enough to take over the account.
@@ -187,6 +259,56 @@ class AuthViewSet(viewsets.GenericViewSet):
 
         serializer = UserSerializer(request.user)
         return Response(serializer.data)
+
+    @action(
+        detail=False,
+        methods=['post'],
+        permission_classes=[IsAuthenticated, IsEmailVerified, IsOrgAdmin],
+        url_path='verify-tracking-domain',
+    )
+    def verify_tracking_domain(self, request):
+        organization = request.user.organization
+        domain_to_verify = organization.custom_tracking_domain
+        if not domain_to_verify:
+            return Response(
+                {'custom_tracking_domain': ['Save a custom tracking domain before verifying DNS.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            verify_cname_record(domain_to_verify)
+        except CustomDomainValidationError as exc:
+            Organization.objects.filter(
+                pk=organization.pk,
+                custom_tracking_domain=domain_to_verify,
+            ).update(
+                custom_tracking_domain_verified=False,
+                custom_tracking_domain_verified_at=None,
+            )
+            return Response(
+                {'custom_tracking_domain': [str(exc)]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        now = timezone.now()
+        updated = Organization.objects.filter(
+            pk=organization.pk,
+            custom_tracking_domain=domain_to_verify,
+        ).update(
+            custom_tracking_domain_verified=True,
+            custom_tracking_domain_verified_at=now,
+        )
+        if not updated:
+            return Response(
+                {
+                    'custom_tracking_domain': [
+                        'Custom tracking domain was changed during verification. Please verify again.'
+                    ]
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+        organization.refresh_from_db()
+        return Response(OrganizationSerializer(organization).data, status=status.HTTP_200_OK)
 
     @action(detail=False, methods=['delete'], permission_classes=[IsAuthenticated, IsOrgAdmin], url_path='delete-organization')
     def delete_organization(self, request):

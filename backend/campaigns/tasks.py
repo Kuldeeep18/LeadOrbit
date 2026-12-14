@@ -3,6 +3,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import socket
 import time
 import urllib.parse
 
@@ -49,8 +50,23 @@ logger = logging.getLogger(__name__)
 TRACKABLE_LINK_SCHEMES = ('http', 'https')
 
 
+def _is_global_ip_address(raw_ip):
+    """Return True only when raw_ip is a globally routable IPv4 or IPv6 address."""
+    clean_ip = str(raw_ip).split('%', 1)[0].strip()
+    if not clean_ip:
+        return False
+    try:
+        address = ipaddress.ip_address(clean_ip)
+    except ValueError:
+        return False
+    mapped = getattr(address, 'ipv4_mapped', None)
+    if mapped is not None:
+        address = mapped
+    return address.is_global
+
+
 def _is_safe_outgoing_webhook_url(url):
-    """Reject malformed URLs and destinations that directly target local/private hosts."""
+    """Reject malformed URLs and destinations that resolve to local/private hosts."""
     try:
         parsed = urllib.parse.urlsplit(url)
         hostname = (parsed.hostname or '').lower()
@@ -63,11 +79,26 @@ def _is_safe_outgoing_webhook_url(url):
             or hostname.endswith(('.localhost', '.local'))
         ):
             return False
+        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
         try:
-            address = ipaddress.ip_address(hostname)
+            ipaddress.ip_address(hostname.split('%', 1)[0])
         except ValueError:
-            return True
-        return address.is_global
+            try:
+                addrinfo = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+            except (socket.gaierror, OSError):
+                return False
+            if not addrinfo:
+                return False
+            checked_any = False
+            for entry in addrinfo:
+                sockaddr = entry[4] if len(entry) > 4 else None
+                if not sockaddr:
+                    continue
+                if not _is_global_ip_address(sockaddr[0]):
+                    return False
+                checked_any = True
+            return checked_any
+        return _is_global_ip_address(hostname)
     except (TypeError, ValueError):
         return False
 
@@ -421,7 +452,8 @@ def _detect_reply_for_campaign_lead(clead):
     if clead.status == "REPLIED":
         return True
 
-    if not clead.last_sent_message_id:
+    message_ids = clead.message_ids()
+    if not message_ids:
         return False
 
     account = clead.campaign.connected_account
@@ -430,12 +462,12 @@ def _detect_reply_for_campaign_lead(clead):
         return False
 
     try:
-        replies = check_for_replies(account, [clead.last_sent_message_id])
+        replies = check_for_replies(account, message_ids)
     except Exception as err:
         logger.warning(f"Reply lookup failed for {clead.lead.email}: {err}")
         return False
 
-    return clead.last_sent_message_id in replies
+    return any(mid in replies for mid in message_ids)
 
 
 def _execute_condition_event_step(clead, step, event_detected, now=None):
@@ -741,7 +773,7 @@ def _campaign_tracking_enabled(campaign, setting_name):
     return bool(settings.get(setting_name, True))
 
 
-def rewrite_email_links(html_body, campaign_lead_id, step_id):
+def rewrite_email_links(html_body, campaign_lead_id, step_id, organization=None):
     """
     Parses the email body, finds all anchor tags, and replaces the href
     with our tracking redirect URL.
@@ -750,7 +782,14 @@ def rewrite_email_links(html_body, campaign_lead_id, step_id):
         return html_body
 
     soup = BeautifulSoup(html_body, 'html.parser')
-    base_url = getattr(django_settings, 'BACKEND_BASE_URL', 'http://127.0.0.1:8000').rstrip('/')
+    if (
+        organization is not None
+        and getattr(organization, 'custom_tracking_domain', None)
+        and getattr(organization, 'custom_tracking_domain_verified', False)
+    ):
+        base_url = f"https://{organization.custom_tracking_domain}"
+    else:
+        base_url = getattr(django_settings, 'BACKEND_BASE_URL', 'http://127.0.0.1:8000').rstrip('/')
     tracking_endpoint = f"{base_url}/api/v1/clicks/track/"
 
     for a_tag in soup.find_all('a', href=True):
@@ -943,25 +982,42 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
             # Always convert builder text to HTML; tracking is an independent campaign setting.
             body = plain_text_to_html(body)
             if _campaign_tracking_enabled(clead.campaign, 'track_clicks'):
-                body = rewrite_email_links(body, campaign_lead_id, step_id)
+                body = rewrite_email_links(body, campaign_lead_id, step_id, organization=clead.organization)
 
             if account:
+                history = clead.message_ids()
                 if account.provider == 'GOOGLE':
-                    message_id = send_gmail(
+                    # Gmail requires matching subjects as well as threadId and MIME headers.
+                    if clead.gmail_thread_id:
+                        subject = clead.gmail_thread_subject or subject
+                    result = send_gmail(
                         account,
                         clead.lead.email,
                         subject,
                         body,
                         unsubscribe_url=build_unsubscribe_url(clead.lead),
+                        thread_id=clead.gmail_thread_id or None,
+                        references=clead.gmail_references,
+                        return_metadata=True,
                     )
+                    # Older adapters and existing test doubles return only the API ID.
+                    if isinstance(result, dict):
+                        message_id = result['id']
+                        clead.gmail_thread_id = result.get('threadId') or clead.gmail_thread_id
+                        clead.gmail_thread_subject = subject or ''
+                        if result.get('rfc_id'):
+                            clead.gmail_references = [*clead.gmail_references, result['rfc_id']]
+                    else:
+                        message_id = result
                     logger.info(f"Gmail SENT to {clead.lead.email} | msg_id={message_id}")
-                elif account.provider == 'CUSTOM':
+                elif account.provider in ('CUSTOM', 'SMTP'):
                     message_id = send_smtp_email(
                         account,
                         clead.lead.email,
                         subject,
                         body,
                         unsubscribe_url=build_unsubscribe_url(clead.lead),
+                        references=history,
                     )
                     logger.info(f"SMTP SENT to {clead.lead.email} | msg_id={message_id}")
                 else:
@@ -976,8 +1032,12 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
             return
 
         if account:
+            clead.sent_message_ids = list(dict.fromkeys([*history, message_id]))
             clead.last_sent_message_id = message_id
-            clead.save(update_fields=['last_sent_message_id'])
+            clead.save(update_fields=[
+                'last_sent_message_id', 'sent_message_ids', 'gmail_thread_id',
+                'gmail_thread_subject', 'gmail_references',
+            ])
 
         Campaign.objects.filter(id=clead.campaign_id).update(last_sent_at=timezone.now())
 
@@ -1109,8 +1169,8 @@ def poll_gmail_for_replies():
         return "Reply polling disabled"
 
     active_leads = CampaignLead.objects.filter(
+        Q(last_sent_message_id__isnull=False) | ~Q(sent_message_ids=[]),
         status__in=['ACTIVE', 'ENROLLED', 'FINISHED'],
-        last_sent_message_id__isnull=False,
         campaign__connected_account__provider='GOOGLE',
     ).select_related('campaign__connected_account', 'lead')
 
@@ -1125,7 +1185,7 @@ def poll_gmail_for_replies():
     for data in account_map.values():
         account = data['account']
         leads = data['leads']
-        msg_ids = [cl.last_sent_message_id for cl in leads]
+        msg_ids = [mid for cl in leads for mid in cl.message_ids()]
 
         try:
             replies = check_for_replies(account, msg_ids)
@@ -1134,12 +1194,14 @@ def poll_gmail_for_replies():
             continue
 
         for clead in leads:
-            if clead.last_sent_message_id in replies:
+            # A shared thread can match multiple steps. Handle each lead only once.
+            matched = next((mid for mid in reversed(clead.message_ids()) if mid in replies), None)
+            if matched is not None:
                 detected_at = timezone.now()
                 _handle_detected_campaign_reply(
                     clead,
                     now=detected_at,
-                    reply_text=replies.get(clead.last_sent_message_id, ''),
+                    reply_text=replies[matched],
                 )
                 total_replies += 1
                 logger.info(
@@ -1211,7 +1273,7 @@ def check_imap_bounces():
                 try:
                     if account.provider == 'GOOGLE':
                         mark_gmail_message_as_read(account, message_id)
-                    elif account.provider == 'CUSTOM':
+                    elif account.provider in ('CUSTOM', 'SMTP'):
                         mark_imap_message_as_read(account, message_id)
                 except Exception as exc:
                     logger.error(

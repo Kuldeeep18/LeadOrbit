@@ -157,6 +157,10 @@ class CampaignLead(TenantModel):
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='ENROLLED')
     next_execution_time = models.DateTimeField(null=True, blank=True)
     last_sent_message_id = models.CharField(max_length=255, null=True, blank=True)
+    sent_message_ids = models.JSONField(default=list, blank=True)
+    gmail_thread_id = models.CharField(max_length=255, blank=True, default='')
+    gmail_references = models.JSONField(default=list, blank=True)
+    gmail_thread_subject = models.TextField(blank=True, default='')
     last_opened_at = models.DateTimeField(null=True, blank=True)
     last_clicked_at = models.DateTimeField(null=True, blank=True)
     last_replied_at = models.DateTimeField(null=True, blank=True)
@@ -182,6 +186,13 @@ class CampaignLead(TenantModel):
         indexes = [
             models.Index(fields=['status', 'next_execution_time']),
         ]
+
+    def message_ids(self):
+        """Include pre-migration sends until the next successful send saves them."""
+        ids = list(self.sent_message_ids)
+        if self.last_sent_message_id and self.last_sent_message_id not in ids:
+            ids.append(self.last_sent_message_id)
+        return ids
 
     def __str__(self):
         return f"{self.lead.email} in {self.campaign.name}"

@@ -489,6 +489,58 @@ class PrAutomationTests(unittest.TestCase):
         self.assertEqual(calls["n"], 3)
         self.assertEqual(sleeps, [2, 4])
 
+    def test_workflow_file_merge_permission_error_posts_notice_and_continues_sweep(self):
+        pr1 = self._make_pr(number=791, author="alice")
+        pr2 = self._make_pr(number=792, author="bob", body="Closes #747\n\nAdded SMTP test connection endpoint.")
+        client = FakeClient(
+            stargazers=["alice", "bob"],
+            issues={
+                746: {"number": 746, "state": "open", "title": "LO-064 [Advanced]: Playwright E2E", "assignees": [{"login": "alice"}], "labels": [], "user": {"login": "kuldeeep18"}},
+                747: {"number": 747, "state": "open", "title": "LO-065 [Advanced]: SMTP Test", "assignees": [{"login": "bob"}], "labels": [], "user": {"login": "kuldeeep18"}},
+            },
+            open_prs=[pr1, pr2],
+            check_runs={"abc123456789": self._passing_checks()},
+        )
+        orig_merge = client.merge_pr
+
+        def fake_merge(num):
+            if num == 791:
+                raise RuntimeError(
+                    "GraphQL: refusing to allow a GitHub App to create or update workflow `.github/workflows/e2e.yml` without `workflows` permission (mergePullRequest)"
+                )
+            orig_merge(num)
+
+        client.merge_pr = fake_merge
+        merged = ca.process_open_prs(client)
+        self.assertEqual(merged, 1)
+        self.assertEqual(client.merged_prs, [792])
+        self.assertTrue(any("workflow-approval-needed" in body for n, body in client.posted_comments if n == 791))
+        self.assertTrue(any("leadorbit-bot:merged" in body for n, body in client.posted_comments if n == 792))
+
+    def test_unexpected_merge_error_in_sweep_continues_to_next_pr(self):
+        pr1 = self._make_pr(number=793, author="alice")
+        pr2 = self._make_pr(number=794, author="bob", body="Closes #747\n\nAdded SMTP test connection endpoint.")
+        client = FakeClient(
+            stargazers=["alice", "bob"],
+            issues={
+                746: {"number": 746, "state": "open", "title": "LO-135 [Easy]: Title", "assignees": [{"login": "alice"}], "labels": [], "user": {"login": "kuldeeep18"}},
+                747: {"number": 747, "state": "open", "title": "LO-136 [Easy]: Title", "assignees": [{"login": "bob"}], "labels": [], "user": {"login": "kuldeeep18"}},
+            },
+            open_prs=[pr1, pr2],
+            check_runs={"abc123456789": self._passing_checks()},
+        )
+        orig_merge = client.merge_pr
+
+        def fake_merge(num):
+            if num == 793:
+                raise RuntimeError("Transient conflict during merge")
+            orig_merge(num)
+
+        client.merge_pr = fake_merge
+        merged = ca.process_open_prs(client)
+        self.assertEqual(merged, 1)
+        self.assertEqual(client.merged_prs, [794])
+
 
 if __name__ == "__main__":
     unittest.main()

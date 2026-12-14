@@ -485,7 +485,7 @@ function backToTopButton () {
     if (!scrollContainer || document.getElementById("back-to-top")) return;
 
     const button = document.createElement('button');
-    button.type = button;
+    button.type = 'button';
     button.id = 'back-to-top';
     button.className = 'back-to-top-button';
     button.setAttribute('aria-label', 'Back to top');
