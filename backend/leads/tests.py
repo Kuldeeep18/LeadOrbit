@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
+from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework import status
@@ -857,7 +858,77 @@ class LeadScrapeTests(APITestCase):
         )
         self.client.force_authenticate(user=self.user)
 
+    def test_scrape_gemini_key_precedence(self):
+        from leads.tasks import _extract_leads_with_gemini
+
+        for workspace, server, expected in [
+            (' workspace ', '', 'workspace'),
+            ('workspace', 'server', 'workspace'),
+            ('  ', ' server ', 'server'),
+            (None, 'server', 'server'),
+        ]:
+            with self.subTest(workspace=workspace, server=server), self.settings(
+                GEMINI_API_KEY=server, GEMINI_MODEL='test-model',
+            ), patch('google.generativeai.configure') as configure, patch(
+                'google.generativeai.GenerativeModel',
+            ) as model:
+                self.org.gemini_api_key = workspace
+                model.return_value.generate_content.return_value.text = '[{"email":"a@example.org"}]'
+                result = _extract_leads_with_gemini('<p>Acme</p>', 'Acme', self.org)
+                configure.assert_called_once_with(api_key=expected)
+                model.assert_called_once_with('test-model')
+                self.assertEqual(result, [{'email': 'a@example.org'}])
+
+    @override_settings(GEMINI_API_KEY='')
+    def test_unconfigured_or_disabled_scraping_never_queues(self):
+        from leads.models import LeadScrapeJob
+        from leads.tasks import ScrapeConfigurationError, _extract_leads_with_gemini
+
+        for enabled, key, detail in [(True, ' ', 'Gemini API key'), (False, 'tenant-key', 'disabled')]:
+            with self.subTest(enabled=enabled), patch('leads.tasks.scrape_leads_task.delay') as delay, patch(
+                'google.generativeai.configure',
+            ) as configure:
+                self.org.enable_ai_personalization = enabled
+                self.org.gemini_api_key = key
+                self.org.save()
+                with self.assertRaisesRegex(ScrapeConfigurationError, detail):
+                    _extract_leads_with_gemini('<p>Acme</p>', 'Acme', self.org)
+                response = self.client.post(
+                    '/api/v1/leads/scrape/', {'query': 'Software startups', 'limit': 25}, format='json',
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(detail, response.data['detail'])
+                self.assertFalse(LeadScrapeJob.objects.filter(organization=self.org).exists())
+                delay.assert_not_called()
+                configure.assert_not_called()
+
+    @override_settings(GEMINI_API_KEY='')
+    def test_scrape_task_rechecks_configuration_before_navigation(self):
+        from leads.models import LeadScrapeJob
+        from leads.tasks import ScrapeConfigurationError, scrape_leads_task
+
+        job = LeadScrapeJob.objects.create(organization=self.org, query='Acme')
+        with patch('leads.tasks._fetch_page_html') as fetch:
+            with self.assertRaises(ScrapeConfigurationError):
+                scrape_leads_task(str(job.id))
+        fetch.assert_not_called()
+        job.refresh_from_db()
+        self.assertEqual(job.status, 'FAILED')
+        self.assertIn('Gemini API key', job.error_message)
+
+    @override_settings(GEMINI_API_KEY='server-secret')
+    def test_scrape_provider_error_does_not_expose_credentials(self):
+        from leads.tasks import _extract_leads_with_gemini
+
+        with patch('google.generativeai.configure', side_effect=ValueError('server-secret')):
+            with self.assertRaises(RuntimeError) as error:
+                _extract_leads_with_gemini('<p>Acme</p>', 'Acme', self.org)
+        self.assertNotIn('server-secret', str(error.exception))
+
+    @override_settings(GEMINI_API_KEY='')
     def test_start_scrape_job_and_status_and_history(self):
+        self.org.gemini_api_key = 'workspace-key'
+        self.org.save(update_fields=['gemini_api_key'])
         from unittest.mock import patch
         from leads.models import LeadScrapeJob
 
@@ -904,6 +975,7 @@ class LeadScrapeTests(APITestCase):
         )
         self.assertEqual(res_concurrent.status_code, 429)
 
+    @override_settings(GEMINI_API_KEY='server-key')
     def test_scrape_leads_task_deduplicates_and_inserts(self):
         from unittest.mock import patch
         from leads.models import Lead, LeadScrapeJob
@@ -924,8 +996,9 @@ class LeadScrapeTests(APITestCase):
 
         with patch('leads.tasks._is_allowed_by_robots', return_value=True), \
              patch('leads.tasks._fetch_page_html', return_value='<html><body>Acme</body></html>'), \
-             patch('leads.tasks._extract_leads_with_gemini', return_value=extracted_payload):
+             patch('leads.tasks._extract_leads_with_gemini', return_value=extracted_payload) as extract:
             count = scrape_leads_task(str(job.id))
+        extract.assert_called_once_with('<html><body>Acme</body></html>', job.query, organization=self.org)
 
         self.assertEqual(count, 1)
         job.refresh_from_db()

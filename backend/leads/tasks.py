@@ -1,5 +1,7 @@
 import re
 from celery import shared_task
+from django.conf import settings
+from campaigns.ai import _get_gemini_api_key
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from .csv_mapping import STANDARD_FIELD_ALIASES, normalize_header, read_csv
@@ -263,15 +265,27 @@ def _build_source_urls(query, sources):
     return urls
 
 
-def _extract_leads_with_gemini(html_content, query):
-    """Use Gemini 2.0 Flash structured output to extract lead records from raw HTML."""
-    import json
-    import os
-    from bs4 import BeautifulSoup
+class ScrapeConfigurationError(RuntimeError):
+    """Configuration errors safe to display to the workspace."""
 
-    api_key = os.getenv('GEMINI_API_KEY', '').strip()
-    if not api_key:
-        raise RuntimeError('GEMINI_API_KEY is not configured for AI lead extraction.')
+
+def require_scrape_gemini_key(organization=None):
+    if not getattr(organization, 'enable_ai_personalization', True):
+        raise ScrapeConfigurationError('AI personalization is disabled for this workspace.')
+    key = _get_gemini_api_key(organization)
+    if not key:
+        raise ScrapeConfigurationError(
+            'Configure a Gemini API key in Workspace Settings or set GEMINI_API_KEY on the server.'
+        )
+    return key
+
+
+def _extract_leads_with_gemini(html_content, query, organization=None):
+    """Extract structured contacts using the requesting workspace's credentials."""
+    import json
+
+    api_key = require_scrape_gemini_key(organization)
+    from bs4 import BeautifulSoup
 
     soup = BeautifulSoup(html_content, 'html.parser')
     for tag in soup(['script', 'style', 'noscript', 'svg']):
@@ -282,8 +296,6 @@ def _extract_leads_with_gemini(html_content, query):
 
     import google.generativeai as genai
 
-    genai.configure(api_key=api_key)
-    model = genai.GenerativeModel('gemini-2.0-flash')
     prompt = (
         f"Extract business/contact leads matching the query '{query}' from the following "
         "directory page text. Return ONLY a JSON array of objects, each with keys: "
@@ -291,11 +303,17 @@ def _extract_leads_with_gemini(html_content, query):
         "Skip entries without a valid email address. Use empty string for missing fields.\n\n"
         f"{cleaned_text}"
     )
-    response = model.generate_content(
-        prompt,
-        generation_config={'response_mime_type': 'application/json'},
-    )
-    raw_text = getattr(response, 'text', '') or '[]'
+    try:
+        genai.configure(api_key=api_key)
+        model = genai.GenerativeModel(settings.GEMINI_MODEL)
+        response = model.generate_content(
+            prompt,
+            generation_config={'response_mime_type': 'application/json'},
+        )
+        raw_text = getattr(response, 'text', '') or '[]'
+    except Exception:
+        # Provider errors can contain credentials and are persisted in job history.
+        raise RuntimeError('Gemini lead extraction failed. Check the workspace AI configuration.') from None
     parsed = json.loads(raw_text)
     if not isinstance(parsed, list):
         return []
@@ -345,6 +363,8 @@ def scrape_leads_task(self, job_id):
     job.save(update_fields=['status', 'started_at', 'progress_message'])
 
     try:
+        # Credentials may have been removed while this job waited in the queue.
+        require_scrape_gemini_key(job.organization)
         target_urls = _build_source_urls(job.query, job.sources)
         existing_emails = set(
             Lead.objects.filter(organization=job.organization)
@@ -381,7 +401,7 @@ def scrape_leads_task(self, job_id):
                 task_logger.warning(f"CAPTCHA/anti-bot challenge detected on {source_name}; skipping.")
                 continue
 
-            extracted = _extract_leads_with_gemini(html, job.query)
+            extracted = _extract_leads_with_gemini(html, job.query, organization=job.organization)
             for item in extracted:
                 if len(new_leads) >= job.limit:
                     break
