@@ -71,6 +71,7 @@ ALLOWED_HOSTS = [h.strip() for h in os.getenv('ALLOWED_HOSTS', '*').split(',') i
 CSRF_TRUSTED_ORIGINS = [o.strip() for o in os.getenv('CSRF_TRUSTED_ORIGINS', '').split(',') if o.strip()]
 # The reverse proxy (Caddy) terminates TLS and tells Django the original scheme.
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+TRACKING_CNAME_TARGET = os.getenv('TRACKING_CNAME_TARGET', '').strip().rstrip('.').lower()
 CORS_ALLOWED_ORIGINS = [
     "http://localhost:3000",
     "http://127.0.0.1:3000",
@@ -101,6 +102,7 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'tenants.middleware.CustomDomainMiddleware',  # verified custom tracking domains
     'tenants.middleware.TenantMiddleware',  # custom tenant isolation
     'tenants.security.RateLimitMiddleware',  # API rate limiting
     'tenants.security.SecurityHeadersMiddleware',  # security headers
