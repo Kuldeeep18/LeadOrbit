@@ -501,9 +501,17 @@ class WebhookView(APIView):
                     lead__email__iexact=lead_email,
                     status__in=tracked_statuses,
                 )
-                if message_id:
-                    base_qs = base_qs.filter(last_sent_message_id=message_id)
                 cleads = list(base_qs)
+                if message_id:
+                    # JSON array containment isn't available on SQLite. Only inspect
+                    # candidates already scoped to this recipient and status.
+                    mid = str(message_id).strip().strip('<>')
+                    if not mid:
+                        return Response({'detail': 'Invalid message ID'}, status=400)
+                    cleads = [
+                        cl for cl in cleads
+                        if mid in cl.message_ids() or mid in cl.gmail_references
+                    ]
 
                 now = timezone.now()
                 from campaigns.tasks import (

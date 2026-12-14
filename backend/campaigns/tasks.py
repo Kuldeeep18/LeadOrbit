@@ -452,7 +452,8 @@ def _detect_reply_for_campaign_lead(clead):
     if clead.status == "REPLIED":
         return True
 
-    if not clead.last_sent_message_id:
+    message_ids = clead.message_ids()
+    if not message_ids:
         return False
 
     account = clead.campaign.connected_account
@@ -461,12 +462,12 @@ def _detect_reply_for_campaign_lead(clead):
         return False
 
     try:
-        replies = check_for_replies(account, [clead.last_sent_message_id])
+        replies = check_for_replies(account, message_ids)
     except Exception as err:
         logger.warning(f"Reply lookup failed for {clead.lead.email}: {err}")
         return False
 
-    return clead.last_sent_message_id in replies
+    return any(mid in replies for mid in message_ids)
 
 
 def _execute_condition_event_step(clead, step, event_detected, now=None):
@@ -975,14 +976,30 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                 body = rewrite_email_links(body, campaign_lead_id, step_id, organization=clead.organization)
 
             if account:
+                history = clead.message_ids()
                 if account.provider == 'GOOGLE':
-                    message_id = send_gmail(
+                    # Gmail requires matching subjects as well as threadId and MIME headers.
+                    if clead.gmail_thread_id:
+                        subject = clead.gmail_thread_subject or subject
+                    result = send_gmail(
                         account,
                         clead.lead.email,
                         subject,
                         body,
                         unsubscribe_url=build_unsubscribe_url(clead.lead),
+                        thread_id=clead.gmail_thread_id or None,
+                        references=clead.gmail_references,
+                        return_metadata=True,
                     )
+                    # Older adapters and existing test doubles return only the API ID.
+                    if isinstance(result, dict):
+                        message_id = result['id']
+                        clead.gmail_thread_id = result.get('threadId') or clead.gmail_thread_id
+                        clead.gmail_thread_subject = subject or ''
+                        if result.get('rfc_id'):
+                            clead.gmail_references = [*clead.gmail_references, result['rfc_id']]
+                    else:
+                        message_id = result
                     logger.info(f"Gmail SENT to {clead.lead.email} | msg_id={message_id}")
                 elif account.provider in ('CUSTOM', 'SMTP'):
                     message_id = send_smtp_email(
@@ -991,6 +1008,7 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                         subject,
                         body,
                         unsubscribe_url=build_unsubscribe_url(clead.lead),
+                        references=history,
                     )
                     logger.info(f"SMTP SENT to {clead.lead.email} | msg_id={message_id}")
                 else:
@@ -1005,8 +1023,12 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
             return
 
         if account:
+            clead.sent_message_ids = list(dict.fromkeys([*history, message_id]))
             clead.last_sent_message_id = message_id
-            clead.save(update_fields=['last_sent_message_id'])
+            clead.save(update_fields=[
+                'last_sent_message_id', 'sent_message_ids', 'gmail_thread_id',
+                'gmail_thread_subject', 'gmail_references',
+            ])
 
         Campaign.objects.filter(id=clead.campaign_id).update(last_sent_at=timezone.now())
 
@@ -1138,8 +1160,8 @@ def poll_gmail_for_replies():
         return "Reply polling disabled"
 
     active_leads = CampaignLead.objects.filter(
+        Q(last_sent_message_id__isnull=False) | ~Q(sent_message_ids=[]),
         status__in=['ACTIVE', 'ENROLLED', 'FINISHED'],
-        last_sent_message_id__isnull=False,
         campaign__connected_account__provider='GOOGLE',
     ).select_related('campaign__connected_account', 'lead')
 
@@ -1154,7 +1176,7 @@ def poll_gmail_for_replies():
     for data in account_map.values():
         account = data['account']
         leads = data['leads']
-        msg_ids = [cl.last_sent_message_id for cl in leads]
+        msg_ids = [mid for cl in leads for mid in cl.message_ids()]
 
         try:
             replies = check_for_replies(account, msg_ids)
@@ -1163,12 +1185,14 @@ def poll_gmail_for_replies():
             continue
 
         for clead in leads:
-            if clead.last_sent_message_id in replies:
+            # A shared thread can match multiple steps. Handle each lead only once.
+            matched = next((mid for mid in reversed(clead.message_ids()) if mid in replies), None)
+            if matched is not None:
                 detected_at = timezone.now()
                 _handle_detected_campaign_reply(
                     clead,
                     now=detected_at,
-                    reply_text=replies.get(clead.last_sent_message_id, ''),
+                    reply_text=replies[matched],
                 )
                 total_replies += 1
                 logger.info(

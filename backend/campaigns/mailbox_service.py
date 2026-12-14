@@ -8,7 +8,7 @@ from email.parser import BytesParser
 from email.utils import formataddr, make_msgid
 
 from .email_rendering import build_email_bodies
-from .gmail_service import _extract_failed_recipients
+from .gmail_service import _extract_failed_recipients, add_reply_headers
 
 logger = logging.getLogger(__name__)
 IMAP_TIMEOUT_SECONDS = 20
@@ -57,7 +57,7 @@ def _connect_smtp(account):
     return client
 
 
-def send_smtp_email(account, to_email, subject, body_html, unsubscribe_url=None):
+def send_smtp_email(account, to_email, subject, body_html, unsubscribe_url=None, *, references=None):
     """
     Send an HTML email via a custom SMTP account and return the RFC Message-ID.
     """
@@ -68,6 +68,7 @@ def send_smtp_email(account, to_email, subject, body_html, unsubscribe_url=None)
 
     message_id = make_msgid(domain=(account.email_address.split('@', 1)[-1] if '@' in account.email_address else None))
     message['Message-ID'] = message_id
+    add_reply_headers(message, references)
 
     if unsubscribe_url:
         message['List-Unsubscribe'] = f"<{unsubscribe_url}>"
