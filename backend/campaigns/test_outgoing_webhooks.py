@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import socket
 from unittest.mock import Mock, patch
 
 import requests
@@ -9,7 +10,7 @@ from django.test import TestCase, override_settings
 from rest_framework.test import APITestCase
 
 from campaigns.models import Campaign, CampaignLead, SequenceStep
-from campaigns.tasks import dispatch_outgoing_webhook
+from campaigns.tasks import _is_safe_outgoing_webhook_url, dispatch_outgoing_webhook
 from leads.models import Lead
 from tenants.models import Organization
 from users.models import User
@@ -23,8 +24,12 @@ class OutgoingWebhookDispatcherTests(TestCase):
             webhook_secret="test-webhook-secret",
         )
 
+    @patch(
+        "campaigns.tasks.socket.getaddrinfo",
+        return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
     @patch("campaigns.tasks.requests.post")
-    def test_posts_json_payload_with_hmac_signature_and_timeout(self, post):
+    def test_posts_json_payload_with_hmac_signature_and_timeout(self, post, _getaddrinfo):
         post.return_value = Mock(status_code=202)
 
         result = dispatch_outgoing_webhook.apply(
@@ -84,10 +89,14 @@ class OutgoingWebhookDispatcherTests(TestCase):
         post.assert_not_called()
 
     @patch(
+        "campaigns.tasks.socket.getaddrinfo",
+        return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    @patch(
         "campaigns.tasks.requests.post",
         side_effect=requests.ConnectionError("connection refused"),
     )
-    def test_connection_failure_requests_celery_retry(self, post):
+    def test_connection_failure_requests_celery_retry(self, post, _getaddrinfo):
         with self.assertRaises(Retry):
             dispatch_outgoing_webhook.apply(
                 args=(str(self.organization.pk), "lead.replied", {}),
@@ -97,4 +106,79 @@ class OutgoingWebhookDispatcherTests(TestCase):
         # Eager mode immediately executes one retry before surfacing Retry.
         self.assertEqual(post.call_count, 2)
         self.assertEqual(dispatch_outgoing_webhook.max_retries, 3)
+
+    @patch(
+        "campaigns.tasks.socket.getaddrinfo",
+        return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    def test_allows_public_ipv4_dns_resolution(self, _getaddrinfo):
+        self.assertTrue(_is_safe_outgoing_webhook_url("https://hooks.example.com/leadorbit"))
+
+    @patch(
+        "campaigns.tasks.socket.getaddrinfo",
+        return_value=[(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:2800:220:1:248:1893:25c8:1946", 443, 0, 0))],
+    )
+    def test_allows_public_ipv6_dns_resolution(self, _getaddrinfo):
+        self.assertTrue(_is_safe_outgoing_webhook_url("https://hooks.example.com/leadorbit"))
+
+    @patch(
+        "campaigns.tasks.socket.getaddrinfo",
+        return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 443))],
+    )
+    def test_rejects_dns_resolving_to_private_ipv4(self, _getaddrinfo):
+        self.assertFalse(_is_safe_outgoing_webhook_url("https://hooks.example.com/leadorbit"))
+
+    @patch(
+        "campaigns.tasks.socket.getaddrinfo",
+        return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80))],
+    )
+    def test_rejects_dns_resolving_to_link_local(self, _getaddrinfo):
+        self.assertFalse(_is_safe_outgoing_webhook_url("http://hooks.example.com/latest/meta-data"))
+
+    @patch(
+        "campaigns.tasks.socket.getaddrinfo",
+        return_value=[(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:127.0.0.1", 443, 0, 0))],
+    )
+    def test_rejects_ipv4_mapped_ipv6_loopback(self, _getaddrinfo):
+        self.assertFalse(_is_safe_outgoing_webhook_url("https://hooks.example.com/leadorbit"))
+
+    @patch(
+        "campaigns.tasks.socket.getaddrinfo",
+        return_value=[(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fe80::1%eth0", 443, 0, 1))],
+    )
+    def test_rejects_ipv6_with_scope_id(self, _getaddrinfo):
+        self.assertFalse(_is_safe_outgoing_webhook_url("https://hooks.example.com/leadorbit"))
+
+    @patch(
+        "campaigns.tasks.socket.getaddrinfo",
+        return_value=[
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
+        ],
+    )
+    def test_rejects_mixed_public_and_private_dns_results(self, _getaddrinfo):
+        self.assertFalse(_is_safe_outgoing_webhook_url("https://hooks.example.com/leadorbit"))
+
+    @patch("campaigns.tasks.socket.getaddrinfo", side_effect=socket.gaierror("Name or service not known"))
+    def test_rejects_when_dns_lookup_fails(self, _getaddrinfo):
+        self.assertFalse(_is_safe_outgoing_webhook_url("https://nonexistent.example.com/hook"))
+
+    @patch("campaigns.tasks.socket.getaddrinfo", return_value=[])
+    def test_rejects_when_dns_returns_no_addresses(self, _getaddrinfo):
+        self.assertFalse(_is_safe_outgoing_webhook_url("https://empty.example.com/hook"))
+
+    @patch("campaigns.tasks.socket.getaddrinfo", side_effect=socket.gaierror("Name or service not known"))
+    @patch("campaigns.tasks.requests.post")
+    def test_dispatch_rejects_url_when_dns_fails_at_dispatch_time(self, post, _getaddrinfo):
+        result = dispatch_outgoing_webhook.apply(
+            args=(str(self.organization.pk), "email.opened", {})
+        ).get()
+
+        self.assertEqual(result, {"status": "rejected", "reason": "unsafe_webhook_url"})
+        post.assert_not_called()
+
+    def test_rejects_unsupported_schemes_credentials_and_invalid_ports(self):
+        self.assertFalse(_is_safe_outgoing_webhook_url("ftp://hooks.example.com/leadorbit"))
+        self.assertFalse(_is_safe_outgoing_webhook_url("https://user:pass@hooks.example.com/leadorbit"))
+        self.assertFalse(_is_safe_outgoing_webhook_url("https://hooks.example.com:99999/leadorbit"))
 

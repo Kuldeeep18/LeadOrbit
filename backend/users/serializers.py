@@ -6,15 +6,28 @@ from .models import User
 from tenants.models import Organization
 
 class OrganizationSerializer(serializers.ModelSerializer):
-    # The Gemini key is a secret: members only learn whether one is saved.
+    # The Gemini key and webhook secret are secrets: members only learn whether one is saved.
     has_gemini_api_key = serializers.SerializerMethodField()
+    has_webhook_secret = serializers.SerializerMethodField()
 
     class Meta:
         model = Organization
-        fields = ['id', 'name', 'billing_plan', 'created_at', 'enable_ai_personalization', 'has_gemini_api_key']
+        fields = [
+            'id',
+            'name',
+            'billing_plan',
+            'created_at',
+            'enable_ai_personalization',
+            'has_gemini_api_key',
+            'webhook_url',
+            'has_webhook_secret',
+        ]
 
     def get_has_gemini_api_key(self, obj):
         return bool(obj.gemini_api_key)
+
+    def get_has_webhook_secret(self, obj):
+        return bool(obj.webhook_secret)
 
 class UserSerializer(serializers.ModelSerializer):
     organization = OrganizationSerializer(read_only=True)

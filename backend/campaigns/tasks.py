@@ -3,6 +3,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import socket
 import time
 import urllib.parse
 
@@ -49,8 +50,23 @@ logger = logging.getLogger(__name__)
 TRACKABLE_LINK_SCHEMES = ('http', 'https')
 
 
+def _is_global_ip_address(raw_ip):
+    """Return True only when raw_ip is a globally routable IPv4 or IPv6 address."""
+    clean_ip = str(raw_ip).split('%', 1)[0].strip()
+    if not clean_ip:
+        return False
+    try:
+        address = ipaddress.ip_address(clean_ip)
+    except ValueError:
+        return False
+    mapped = getattr(address, 'ipv4_mapped', None)
+    if mapped is not None:
+        address = mapped
+    return address.is_global
+
+
 def _is_safe_outgoing_webhook_url(url):
-    """Reject malformed URLs and destinations that directly target local/private hosts."""
+    """Reject malformed URLs and destinations that resolve to local/private hosts."""
     try:
         parsed = urllib.parse.urlsplit(url)
         hostname = (parsed.hostname or '').lower()
@@ -63,11 +79,26 @@ def _is_safe_outgoing_webhook_url(url):
             or hostname.endswith(('.localhost', '.local'))
         ):
             return False
+        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
         try:
-            address = ipaddress.ip_address(hostname)
+            ipaddress.ip_address(hostname.split('%', 1)[0])
         except ValueError:
-            return True
-        return address.is_global
+            try:
+                addrinfo = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+            except (socket.gaierror, OSError):
+                return False
+            if not addrinfo:
+                return False
+            checked_any = False
+            for entry in addrinfo:
+                sockaddr = entry[4] if len(entry) > 4 else None
+                if not sockaddr:
+                    continue
+                if not _is_global_ip_address(sockaddr[0]):
+                    return False
+                checked_any = True
+            return checked_any
+        return _is_global_ip_address(hostname)
     except (TypeError, ValueError):
         return False
 
