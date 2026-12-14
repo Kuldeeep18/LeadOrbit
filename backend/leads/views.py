@@ -278,7 +278,7 @@ class LeadScrapeStartView(APIView):
         from django.utils import timezone
         from .models import LeadScrapeJob
         from .serializers import LeadScrapeCreateSerializer, LeadScrapeJobSerializer
-        from .tasks import scrape_leads_task
+        from .tasks import ScrapeConfigurationError, require_scrape_gemini_key, scrape_leads_task
 
         org = request.user.organization
 
@@ -303,6 +303,11 @@ class LeadScrapeStartView(APIView):
 
         serializer = LeadScrapeCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+
+        try:
+            require_scrape_gemini_key(org)
+        except ScrapeConfigurationError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
         job = LeadScrapeJob.objects.create(
             organization=org,
