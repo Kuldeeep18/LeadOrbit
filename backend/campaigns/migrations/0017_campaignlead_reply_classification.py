@@ -6,7 +6,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('campaigns', '0015_mailbox_warmup'),
+        ('campaigns', '0016_campaignlead_threading'),
     ]
 
     operations = [
