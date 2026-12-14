@@ -371,6 +371,120 @@ class EmailVerificationFlowTests(APITestCase):
         self.assertEqual(org.webhook_url, '')
         self.assertEqual(res.data['organization']['webhook_url'], '')
 
+    @patch('users.views.verify_cname_record', return_value='track.leadorbit.example.com')
+    def test_admin_can_set_verify_and_clear_custom_tracking_domain(self, _verify):
+        org = Organization.objects.create(name='Custom Domain Org')
+        admin = User.objects.create_user(
+            email='cd-admin@example.com',
+            password='Password123!',
+            organization=org,
+            role='ADMIN',
+            is_email_verified=True,
+        )
+        self.client.force_authenticate(user=admin)
+
+        res = self.client.patch(
+            '/api/v1/auth/me/',
+            {'custom_tracking_domain': 'Track.Company.COM.'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data['organization']['custom_tracking_domain'], 'track.company.com')
+        self.assertFalse(res.data['organization']['custom_tracking_domain_verified'])
+
+        verify_res = self.client.post('/api/v1/auth/verify-tracking-domain/', format='json')
+        self.assertEqual(verify_res.status_code, 200)
+        self.assertTrue(verify_res.data['custom_tracking_domain_verified'])
+        self.assertIsNotNone(verify_res.data['custom_tracking_domain_verified_at'])
+
+        clear_res = self.client.patch(
+            '/api/v1/auth/me/',
+            {'custom_tracking_domain': ''},
+            format='json',
+        )
+        self.assertEqual(clear_res.status_code, 200)
+        self.assertIsNone(clear_res.data['organization']['custom_tracking_domain'])
+        self.assertFalse(clear_res.data['organization']['custom_tracking_domain_verified'])
+
+    def test_member_cannot_set_or_verify_custom_tracking_domain(self):
+        org = Organization.objects.create(name='Member CD Org')
+        member = User.objects.create_user(
+            email='cd-member@example.com',
+            password='Password123!',
+            organization=org,
+            role='MEMBER',
+            is_email_verified=True,
+        )
+        self.client.force_authenticate(user=member)
+
+        res = self.client.patch(
+            '/api/v1/auth/me/',
+            {'custom_tracking_domain': 'track.member.example.com'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, 403)
+
+        verify_res = self.client.post('/api/v1/auth/verify-tracking-domain/', format='json')
+        self.assertEqual(verify_res.status_code, 403)
+
+    @patch(
+        'users.views.verify_cname_record',
+        side_effect=Exception('should not be called') if False else None,
+    )
+    def test_failed_verification_resets_stale_verified_status(self, verify_mock):
+        from tenants.custom_domain import CustomDomainValidationError
+
+        verify_mock.side_effect = CustomDomainValidationError('No CNAME record found.')
+        org = Organization.objects.create(
+            name='Stale CD Org',
+            custom_tracking_domain='track.stale.example.com',
+            custom_tracking_domain_verified=True,
+        )
+        admin = User.objects.create_user(
+            email='stale-admin@example.com',
+            password='Password123!',
+            organization=org,
+            role='ADMIN',
+            is_email_verified=True,
+        )
+        self.client.force_authenticate(user=admin)
+
+        res = self.client.post('/api/v1/auth/verify-tracking-domain/', format='json')
+        self.assertEqual(res.status_code, 400)
+        org.refresh_from_db()
+        self.assertFalse(org.custom_tracking_domain_verified)
+        self.assertIsNone(org.custom_tracking_domain_verified_at)
+
+    @patch('users.views.verify_cname_record')
+    def test_concurrent_domain_change_during_verification_returns_409(self, verify_mock):
+        org = Organization.objects.create(
+            name='Race CD Org',
+            custom_tracking_domain='track.first.example.com',
+            custom_tracking_domain_verified=False,
+        )
+        admin = User.objects.create_user(
+            email='race-admin@example.com',
+            password='Password123!',
+            organization=org,
+            role='ADMIN',
+            is_email_verified=True,
+        )
+        self.client.force_authenticate(user=admin)
+
+        def change_domain_mid_verification(_domain):
+            Organization.objects.filter(pk=org.pk).update(
+                custom_tracking_domain='track.second.example.com',
+                custom_tracking_domain_verified=False,
+            )
+            return 'track.leadorbit.example.com'
+
+        verify_mock.side_effect = change_domain_mid_verification
+        res = self.client.post('/api/v1/auth/verify-tracking-domain/', format='json')
+        self.assertEqual(res.status_code, 409)
+        org.refresh_from_db()
+        self.assertEqual(org.custom_tracking_domain, 'track.second.example.com')
+        self.assertFalse(org.custom_tracking_domain_verified)
+
 
 class ResendVerificationTests(APITestCase):
     ENDPOINT = '/api/v1/auth/resend-verification/'

@@ -155,6 +155,21 @@
                                 <div id="webhook-secret-status" class="form-text">No webhook secret saved.</div>
                                 <button type="button" class="btn btn-outline-danger btn-sm mt-2 d-none" id="clear-webhook-secret-btn">Clear Secret</button>
                             </div>
+                            <hr class="my-3">
+                            <div class="mb-0">
+                                <div class="d-flex align-items-center justify-content-between mb-1">
+                                    <label class="form-label small text-muted fw-semibold mb-0" for="custom-tracking-domain">Custom Tracking Domain</label>
+                                    <span id="tracking-domain-badge" class="badge bg-secondary">Not configured</span>
+                                </div>
+                                <input type="text" class="form-control" id="custom-tracking-domain" placeholder="track.company.com" autocomplete="off">
+                                <div id="tracking-domain-instructions" class="form-text">
+                                    Point a <code>CNAME</code> record from your subdomain to <code id="tracking-cname-target">(configured on server)</code>, save, then click Verify CNAME.
+                                </div>
+                                <div class="d-flex gap-2 mt-2">
+                                    <button type="button" class="btn btn-outline-primary btn-sm d-none" id="verify-tracking-domain-btn">Verify CNAME</button>
+                                    <button type="button" class="btn btn-outline-danger btn-sm d-none" id="clear-tracking-domain-btn">Clear Domain</button>
+                                </div>
+                            </div>
                         </div>
                     </div>
 
@@ -367,6 +382,7 @@
         // save handler only sends the toggle when it differs from this.
         let initialAiPersonalization = true;
         let initialWebhookUrl = '';
+        let initialCustomTrackingDomain = '';
 
         function updateGeminiKeyStatus(hasSavedKey) {
             const input = document.getElementById('gemini-api-key');
@@ -384,6 +400,31 @@
             if (input) input.placeholder = hasSavedSecret ? 'Saved — enter a new secret to replace it' : 'Enter your webhook signing secret';
             if (status) status.textContent = hasSavedSecret ? 'Saved — enter a new secret to replace it.' : 'No webhook secret saved.';
             if (clearBtn) clearBtn.classList.toggle('d-none', !hasSavedSecret);
+        }
+
+        function updateTrackingDomainStatus(org) {
+            const domain = (org && org.custom_tracking_domain) || '';
+            const verified = Boolean(org && org.custom_tracking_domain_verified);
+            const target = (org && org.tracking_cname_target) || '';
+            const badge = document.getElementById('tracking-domain-badge');
+            const verifyBtn = document.getElementById('verify-tracking-domain-btn');
+            const clearBtn = document.getElementById('clear-tracking-domain-btn');
+            const targetEl = document.getElementById('tracking-cname-target');
+            if (targetEl) targetEl.textContent = target || '(set TRACKING_CNAME_TARGET on server)';
+            if (badge) {
+                if (!domain) {
+                    badge.className = 'badge bg-secondary';
+                    badge.textContent = 'Not configured';
+                } else if (verified) {
+                    badge.className = 'badge bg-success';
+                    badge.textContent = 'Verified';
+                } else {
+                    badge.className = 'badge bg-warning text-dark';
+                    badge.textContent = 'Pending verification';
+                }
+            }
+            if (verifyBtn) verifyBtn.classList.toggle('d-none', !domain || verified);
+            if (clearBtn) clearBtn.classList.toggle('d-none', !domain);
         }
 
         function copyToClipboard(text, button) {
@@ -489,6 +530,9 @@
                         initialWebhookUrl = user.organization.webhook_url || '';
                         document.getElementById('webhook-url').value = initialWebhookUrl;
                         updateWebhookSecretStatus(user.organization.has_webhook_secret === true);
+                        initialCustomTrackingDomain = user.organization.custom_tracking_domain || '';
+                        document.getElementById('custom-tracking-domain').value = initialCustomTrackingDomain;
+                        updateTrackingDomainStatus(user.organization);
                     }
                 }
             } catch (e) {
@@ -549,6 +593,51 @@
                 });
             }
 
+            const verifyTrackingDomainBtn = document.getElementById('verify-tracking-domain-btn');
+            if (verifyTrackingDomainBtn) {
+                verifyTrackingDomainBtn.addEventListener('click', async () => {
+                    verifyTrackingDomainBtn.disabled = true;
+                    verifyTrackingDomainBtn.textContent = 'Verifying...';
+                    try {
+                        const res = await fetchWithAuth('/auth/verify-tracking-domain/', { method: 'POST' });
+                        const data = await res.json().catch(() => ({}));
+                        if (!res.ok) {
+                            alert(extractApiErrorMessage(data, 'CNAME verification failed.'));
+                            return;
+                        }
+                        updateTrackingDomainStatus(data);
+                        alert('Custom tracking domain verified.');
+                    } catch (e) {
+                        alert('Could not verify custom tracking domain right now.');
+                    } finally {
+                        verifyTrackingDomainBtn.disabled = false;
+                        verifyTrackingDomainBtn.textContent = 'Verify CNAME';
+                    }
+                });
+            }
+
+            const clearTrackingDomainBtn = document.getElementById('clear-tracking-domain-btn');
+            if (clearTrackingDomainBtn) {
+                clearTrackingDomainBtn.addEventListener('click', () => {
+                    showConfirmModal('Clear Custom Tracking Domain', 'Remove the custom tracking domain? Future emails will fall back to the default LeadOrbit tracking URL.', 'Clear Domain', async () => {
+                        try {
+                            const res = await fetchWithAuth('/auth/me/', { method: 'PATCH', body: JSON.stringify({ custom_tracking_domain: '' }) });
+                            const data = await res.json().catch(() => ({}));
+                            if (!res.ok) {
+                                alert(extractApiErrorMessage(data, 'Could not clear custom tracking domain.'));
+                                return;
+                            }
+                            initialCustomTrackingDomain = '';
+                            document.getElementById('custom-tracking-domain').value = '';
+                            updateTrackingDomainStatus(data.organization || {});
+                            alert('Custom tracking domain cleared.');
+                        } catch (e) {
+                            alert('Could not clear custom tracking domain right now.');
+                        }
+                    });
+                });
+            }
+
             const saveBtn = document.getElementById('save-profile-btn');
             if (saveBtn) {
                 saveBtn.addEventListener('click', async () => {
@@ -565,6 +654,7 @@
                     const enable_ai_personalization = document.getElementById('enable-ai-personalization').checked;
                     const webhook_url = document.getElementById('webhook-url').value.trim();
                     const webhook_secret = document.getElementById('webhook-secret').value.trim();
+                    const custom_tracking_domain = document.getElementById('custom-tracking-domain').value.trim();
                     const payload = {};
                     if (organization_name) payload.organization_name = organization_name;
                     if (new_password) {
@@ -583,6 +673,9 @@
                         payload.webhook_url = webhook_url;
                     }
                     if (webhook_secret) payload.webhook_secret = webhook_secret;
+                    if (custom_tracking_domain !== initialCustomTrackingDomain) {
+                        payload.custom_tracking_domain = custom_tracking_domain;
+                    }
                     if (Object.keys(payload).length === 0) {
                         alert('Nothing to update.');
                         return;
@@ -596,7 +689,7 @@
                         });
                         if (!res.ok) {
                             const err = await res.json().catch(() => ({}));
-                            const msg = err.current_password?.[0] || err.new_password?.[0] || err.organization_name?.[0] || err.webhook_url?.[0] || err.webhook_secret?.[0] || err.detail || 'Failed to save settings.';
+                            const msg = err.current_password?.[0] || err.new_password?.[0] || err.organization_name?.[0] || err.webhook_url?.[0] || err.webhook_secret?.[0] || err.custom_tracking_domain?.[0] || err.detail || 'Failed to save settings.';
                             alert(msg);
                         } else {
                             const updated = await res.json();
@@ -607,6 +700,9 @@
                                 initialWebhookUrl = updated.organization.webhook_url || '';
                                 document.getElementById('webhook-url').value = initialWebhookUrl;
                                 updateWebhookSecretStatus(updated.organization.has_webhook_secret === true);
+                                initialCustomTrackingDomain = updated.organization.custom_tracking_domain || '';
+                                document.getElementById('custom-tracking-domain').value = initialCustomTrackingDomain;
+                                updateTrackingDomainStatus(updated.organization);
                             }
                             document.getElementById('current-password').value = '';
                             document.getElementById('new-password').value = '';

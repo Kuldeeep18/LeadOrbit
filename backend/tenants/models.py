@@ -15,6 +15,42 @@ class Organization(models.Model):
     )
     webhook_url = models.URLField(blank=True, default='')
     webhook_secret = models.CharField(max_length=128, blank=True, default='')
+    custom_tracking_domain = models.CharField(
+        max_length=253,
+        blank=True,
+        null=True,
+        unique=True,
+    )
+    custom_tracking_domain_verified = models.BooleanField(default=False)
+    custom_tracking_domain_verified_at = models.DateTimeField(blank=True, null=True)
+
+    def save(self, *args, **kwargs):
+        if self.custom_tracking_domain is not None:
+            normalized = self.custom_tracking_domain.strip().rstrip('.').lower()
+            self.custom_tracking_domain = normalized or None
+
+        reset_verification = False
+        if self.custom_tracking_domain is None:
+            reset_verification = True
+        elif not self._state.adding:
+            previous = (
+                Organization.objects.filter(pk=self.pk)
+                .values_list('custom_tracking_domain', flat=True)
+                .first()
+            )
+            if previous != self.custom_tracking_domain:
+                reset_verification = True
+
+        if reset_verification:
+            self.custom_tracking_domain_verified = False
+            self.custom_tracking_domain_verified_at = None
+            if kwargs.get('update_fields') is not None:
+                kwargs['update_fields'] = list(
+                    set(kwargs['update_fields'])
+                    | {'custom_tracking_domain_verified', 'custom_tracking_domain_verified_at'}
+                )
+
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return self.name
