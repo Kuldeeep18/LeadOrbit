@@ -349,6 +349,7 @@ class CampaignViewSet(viewsets.ModelViewSet):
                 'lead_id': str(cl.lead.id),
                 'email': cl.lead.email,
                 'status': cl.status,
+                'reply_classification': cl.reply_classification,
                 'current_step': cl.current_step.step_order if cl.current_step else None,
                 'last_sent_message_id': cl.last_sent_message_id,
                 'last_opened_at': cl.last_opened_at.isoformat() if cl.last_opened_at else None,
