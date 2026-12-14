@@ -49,6 +49,7 @@ class CampaignViewSet(viewsets.ModelViewSet):
         'launch',
         'pause',
         'resume',
+        'process_now',
     })
     resource_intensive_actions = frozenset({'enroll', 'launch', 'process_now'})
 
@@ -210,7 +211,7 @@ class CampaignViewSet(viewsets.ModelViewSet):
             # Keep launch endpoint responsive; run only a bounded number of immediate passes.
             immediate_passes = max(0, int(getattr(django_settings, 'LAUNCH_IMMEDIATE_PASSES', 1)))
             for _ in range(immediate_passes):
-                processed = process_active_leads_once()
+                processed = process_active_leads_once(campaign_id=campaign.id)
                 immediate_processed += processed
                 if processed == 0:
                     break
@@ -383,7 +384,7 @@ class CampaignViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        processed = process_active_leads_once()
+        processed = process_active_leads_once(campaign_id=campaign.id)
 
         return Response(
             {
