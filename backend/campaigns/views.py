@@ -855,6 +855,9 @@ class ClickTrackingView(APIView):
 
         try:
             lead = CampaignLead.objects.select_related('campaign', 'current_step').get(id=campaign_lead_id)
+            custom_domain_org = getattr(request, 'custom_domain_org', None)
+            if custom_domain_org is not None and lead.organization_id != custom_domain_org.id:
+                return HttpResponseBadRequest("Invalid or tampered tracking token.")
             from .tasks import _campaign_tracking_enabled
 
             if _campaign_tracking_enabled(lead.campaign, 'track_clicks'):

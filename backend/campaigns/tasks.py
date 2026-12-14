@@ -763,7 +763,7 @@ def _campaign_tracking_enabled(campaign, setting_name):
     return bool(settings.get(setting_name, True))
 
 
-def rewrite_email_links(html_body, campaign_lead_id, step_id):
+def rewrite_email_links(html_body, campaign_lead_id, step_id, organization=None):
     """
     Parses the email body, finds all anchor tags, and replaces the href
     with our tracking redirect URL.
@@ -772,7 +772,14 @@ def rewrite_email_links(html_body, campaign_lead_id, step_id):
         return html_body
 
     soup = BeautifulSoup(html_body, 'html.parser')
-    base_url = getattr(django_settings, 'BACKEND_BASE_URL', 'http://127.0.0.1:8000').rstrip('/')
+    if (
+        organization is not None
+        and getattr(organization, 'custom_tracking_domain', None)
+        and getattr(organization, 'custom_tracking_domain_verified', False)
+    ):
+        base_url = f"https://{organization.custom_tracking_domain}"
+    else:
+        base_url = getattr(django_settings, 'BACKEND_BASE_URL', 'http://127.0.0.1:8000').rstrip('/')
     tracking_endpoint = f"{base_url}/api/v1/clicks/track/"
 
     for a_tag in soup.find_all('a', href=True):
@@ -965,7 +972,7 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
             # Always convert builder text to HTML; tracking is an independent campaign setting.
             body = plain_text_to_html(body)
             if _campaign_tracking_enabled(clead.campaign, 'track_clicks'):
-                body = rewrite_email_links(body, campaign_lead_id, step_id)
+                body = rewrite_email_links(body, campaign_lead_id, step_id, organization=clead.organization)
 
             if account:
                 if account.provider == 'GOOGLE':
