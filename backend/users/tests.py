@@ -484,3 +484,100 @@ class EmailVerificationFlowTests(APITestCase):
         org.refresh_from_db()
         self.assertEqual(org.custom_tracking_domain, 'track.second.example.com')
         self.assertFalse(org.custom_tracking_domain_verified)
+
+
+class ResendVerificationTests(APITestCase):
+    ENDPOINT = '/api/v1/auth/resend-verification/'
+    GENERIC_RESPONSE = {
+        'detail': 'If an unverified account exists for this email, a verification link has been sent.',
+    }
+
+    def test_resend_verification_missing_email_returns_400(self):
+        response = self.client.post(self.ENDPOINT, {}, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.data, {'detail': 'Email is required.'})
+
+    def test_resend_verification_unknown_email_returns_generic_response(self):
+        with override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend'):
+            response = self.client.post(
+                self.ENDPOINT,
+                {'email': 'unknown@example.com'},
+                format='json',
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data, self.GENERIC_RESPONSE)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_resend_verification_verified_user_returns_generic_response_without_sending(self):
+        org = Organization.objects.create(name='Verified Org')
+        User.objects.create_user(
+            email='verified@example.com',
+            password='StrongPass123!',
+            organization=org,
+            role=User.ROLE_ADMIN,
+            is_email_verified=True,
+        )
+
+        with override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend'):
+            response = self.client.post(
+                self.ENDPOINT,
+                {'email': 'verified@example.com'},
+                format='json',
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data, self.GENERIC_RESPONSE)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_resend_verification_unverified_user_sends_email(self):
+        org = Organization.objects.create(name='Unverified Org')
+        User.objects.create_user(
+            email='unverified@example.com',
+            password='StrongPass123!',
+            organization=org,
+            role=User.ROLE_ADMIN,
+            is_email_verified=False,
+        )
+
+        with override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend'):
+            response = self.client.post(
+                self.ENDPOINT,
+                {'email': 'unverified@example.com'},
+                format='json',
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data, self.GENERIC_RESPONSE)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn('token=', mail.outbox[0].body)
+
+    @patch('users.views.send_mail')
+    def test_resend_verification_email_failure_logs_warning_and_returns_generic_response(
+        self, mock_send_mail
+    ):
+        org = Organization.objects.create(name='SMTP Failure Org')
+        User.objects.create_user(
+            email='failing@example.com',
+            password='StrongPass123!',
+            organization=org,
+            role=User.ROLE_ADMIN,
+            is_email_verified=False,
+        )
+        mock_send_mail.side_effect = Exception('Sensitive SMTP server error')
+
+        with self.assertLogs('users.views', level='WARNING') as captured_logs:
+            response = self.client.post(
+                self.ENDPOINT,
+                {'email': 'failing@example.com'},
+                format='json',
+            )
+
+        mock_send_mail.assert_called_once()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data, self.GENERIC_RESPONSE)
+        self.assertNotIn('Sensitive SMTP server error', response.content.decode('utf-8'))
+        self.assertTrue(
+            any('Sensitive SMTP server error' in message for message in captured_logs.output)
+        )

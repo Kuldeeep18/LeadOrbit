@@ -1,3 +1,5 @@
+import logging
+
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -15,6 +17,8 @@ from .models import User
 from .permissions import IsEmailVerified, IsOrgAdmin
 from .serializers import OrganizationSerializer, UserSerializer, RegisterSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
+
+logger = logging.getLogger(__name__)
 
 EMAIL_VERIFICATION_SALT = 'email-verification'
 EMAIL_VERIFICATION_MAX_AGE = 60 * 60 * 24  # 24 hours
@@ -83,9 +87,10 @@ class AuthViewSet(viewsets.GenericViewSet):
             try:
                 send_verification_email(user)
             except Exception as exc:
-                return Response(
-                    {'detail': f'Failed to send verification email: {exc}'},
-                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                logger.warning(
+                    'Failed to resend verification email to %s: %s',
+                    user.email,
+                    exc,
                 )
         return Response(
             {'detail': 'If an unverified account exists for this email, a verification link has been sent.'},
