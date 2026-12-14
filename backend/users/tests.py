@@ -1,3 +1,8 @@
+import socket
+from unittest.mock import patch
+
+from django.core import mail
+from django.test import override_settings
 from rest_framework import status
 from rest_framework.test import APITestCase
 
@@ -210,10 +215,6 @@ class RegistrationAndLoginTests(APITestCase):
 
 class EmailVerificationFlowTests(APITestCase):
     def test_full_email_verification_flow(self):
-        from django.core import mail
-        from django.test import override_settings
-        from users.models import User
-
         with override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend'):
             reg_res = self.client.post(
                 '/api/v1/auth/register/',
@@ -252,3 +253,120 @@ class EmailVerificationFlowTests(APITestCase):
     def test_invalid_verification_token_returns_400(self):
         res = self.client.get('/api/v1/auth/verify-email/invalid-token/')
         self.assertEqual(res.status_code, 400)
+
+    @patch(
+        'campaigns.tasks.socket.getaddrinfo',
+        return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 443))],
+    )
+    def test_admin_can_update_and_clear_webhook_settings_without_exposing_secret(self, _getaddrinfo):
+        org = Organization.objects.create(name='Webhook Org')
+        admin = User.objects.create_user(
+            email='webhook-admin@example.com',
+            password='Password123!',
+            organization=org,
+            role='ADMIN',
+            is_email_verified=True,
+        )
+        self.client.force_authenticate(user=admin)
+
+        res = self.client.patch(
+            '/api/v1/auth/me/',
+            {
+                'webhook_url': 'https://hooks.example.com/leadorbit',
+                'webhook_secret': 'super-secret-value',
+            },
+            format='json',
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data['organization']['webhook_url'], 'https://hooks.example.com/leadorbit')
+        self.assertTrue(res.data['organization']['has_webhook_secret'])
+        self.assertNotIn('webhook_secret', res.data['organization'])
+
+        # Omitting webhook_secret preserves the existing secret.
+        res_omit = self.client.patch(
+            '/api/v1/auth/me/',
+            {'organization_name': 'Webhook Org Renamed'},
+            format='json',
+        )
+        self.assertEqual(res_omit.status_code, 200)
+        org.refresh_from_db()
+        self.assertEqual(org.webhook_secret, 'super-secret-value')
+        self.assertTrue(res_omit.data['organization']['has_webhook_secret'])
+
+        # Empty string clears webhook_secret.
+        res_clear = self.client.patch(
+            '/api/v1/auth/me/',
+            {'webhook_secret': ''},
+            format='json',
+        )
+        self.assertEqual(res_clear.status_code, 200)
+        org.refresh_from_db()
+        self.assertEqual(org.webhook_secret, '')
+        self.assertFalse(res_clear.data['organization']['has_webhook_secret'])
+
+    def test_member_cannot_update_webhook_settings(self):
+        org = Organization.objects.create(name='Member Webhook Org')
+        member = User.objects.create_user(
+            email='webhook-member@example.com',
+            password='Password123!',
+            organization=org,
+            role='MEMBER',
+            is_email_verified=True,
+        )
+        self.client.force_authenticate(user=member)
+
+        res = self.client.patch(
+            '/api/v1/auth/me/',
+            {'webhook_url': 'https://hooks.example.com/leadorbit'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, 403)
+
+    @patch(
+        'campaigns.tasks.socket.getaddrinfo',
+        return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 80))],
+    )
+    def test_patch_me_rejects_unsafe_webhook_url(self, _getaddrinfo):
+        org = Organization.objects.create(name='Unsafe Webhook Org')
+        admin = User.objects.create_user(
+            email='unsafe-admin@example.com',
+            password='Password123!',
+            organization=org,
+            role='ADMIN',
+            is_email_verified=True,
+        )
+        self.client.force_authenticate(user=admin)
+
+        res = self.client.patch(
+            '/api/v1/auth/me/',
+            {'webhook_url': 'http://internal.example.com/hook'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertIn('webhook_url', res.data)
+        org.refresh_from_db()
+        self.assertEqual(org.webhook_url, '')
+
+    def test_admin_can_clear_webhook_url_with_empty_string(self):
+        org = Organization.objects.create(
+            name='Clear URL Org',
+            webhook_url='https://hooks.example.com/leadorbit',
+        )
+        admin = User.objects.create_user(
+            email='clear-url-admin@example.com',
+            password='Password123!',
+            organization=org,
+            role='ADMIN',
+            is_email_verified=True,
+        )
+        self.client.force_authenticate(user=admin)
+
+        res = self.client.patch(
+            '/api/v1/auth/me/',
+            {'webhook_url': ''},
+            format='json',
+        )
+        self.assertEqual(res.status_code, 200)
+        org.refresh_from_db()
+        self.assertEqual(org.webhook_url, '')
+        self.assertEqual(res.data['organization']['webhook_url'], '')

@@ -143,6 +143,18 @@
                                 <input class="form-check-input" type="checkbox" id="enable-ai-personalization" checked>
                                 <label class="form-check-label small text-muted fw-semibold" for="enable-ai-personalization">Enable AI Personalization</label>
                             </div>
+                            <hr class="my-3">
+                            <div class="mb-3">
+                                <label class="form-label small text-muted fw-semibold" for="webhook-url">Outgoing Webhook URL</label>
+                                <input type="url" class="form-control" id="webhook-url" placeholder="https://hooks.example.com/leadorbit" autocomplete="off">
+                                <div class="form-text">Receive signed campaign events (<code>X-LeadOrbit-Signature</code>).</div>
+                            </div>
+                            <div class="mb-0">
+                                <label class="form-label small text-muted fw-semibold" for="webhook-secret">Webhook Secret</label>
+                                <input type="password" class="form-control" id="webhook-secret" placeholder="Enter your webhook signing secret" autocomplete="off">
+                                <div id="webhook-secret-status" class="form-text">No webhook secret saved.</div>
+                                <button type="button" class="btn btn-outline-danger btn-sm mt-2 d-none" id="clear-webhook-secret-btn">Clear Secret</button>
+                            </div>
                         </div>
                     </div>
 
@@ -354,6 +366,7 @@
         // Server value of the AI personalization toggle, captured on load. The
         // save handler only sends the toggle when it differs from this.
         let initialAiPersonalization = true;
+        let initialWebhookUrl = '';
 
         function updateGeminiKeyStatus(hasSavedKey) {
             const input = document.getElementById('gemini-api-key');
@@ -362,6 +375,15 @@
             if (input) input.placeholder = hasSavedKey ? 'Saved — enter a new key to replace it' : 'Enter your Gemini API Key';
             if (status) status.textContent = hasSavedKey ? 'Saved — enter a new key to replace it.' : 'No Gemini API key saved.';
             if (clearBtn) clearBtn.classList.toggle('d-none', !hasSavedKey);
+        }
+
+        function updateWebhookSecretStatus(hasSavedSecret) {
+            const input = document.getElementById('webhook-secret');
+            const status = document.getElementById('webhook-secret-status');
+            const clearBtn = document.getElementById('clear-webhook-secret-btn');
+            if (input) input.placeholder = hasSavedSecret ? 'Saved — enter a new secret to replace it' : 'Enter your webhook signing secret';
+            if (status) status.textContent = hasSavedSecret ? 'Saved — enter a new secret to replace it.' : 'No webhook secret saved.';
+            if (clearBtn) clearBtn.classList.toggle('d-none', !hasSavedSecret);
         }
 
         function copyToClipboard(text, button) {
@@ -464,6 +486,9 @@
                         updateGeminiKeyStatus(user.organization.has_gemini_api_key === true);
                         initialAiPersonalization = user.organization.enable_ai_personalization !== false;
                         document.getElementById('enable-ai-personalization').checked = initialAiPersonalization;
+                        initialWebhookUrl = user.organization.webhook_url || '';
+                        document.getElementById('webhook-url').value = initialWebhookUrl;
+                        updateWebhookSecretStatus(user.organization.has_webhook_secret === true);
                     }
                 }
             } catch (e) {
@@ -503,6 +528,27 @@
                 });
             });
 
+            const clearWebhookSecretBtn = document.getElementById('clear-webhook-secret-btn');
+            if (clearWebhookSecretBtn) {
+                clearWebhookSecretBtn.addEventListener('click', () => {
+                    showConfirmModal('Clear Webhook Secret', 'Remove the saved webhook signing secret from this organization? Outgoing webhooks will stop firing until a new secret is added.', 'Clear Secret', async () => {
+                        try {
+                            const res = await fetchWithAuth('/auth/me/', { method: 'PATCH', body: JSON.stringify({ webhook_secret: '' }) });
+                            if (!res.ok) {
+                                const err = await res.json().catch(() => ({}));
+                                alert(err.detail || 'Could not clear webhook secret.');
+                                return;
+                            }
+                            document.getElementById('webhook-secret').value = '';
+                            updateWebhookSecretStatus(false);
+                            alert('Webhook secret cleared.');
+                        } catch (e) {
+                            alert('Could not clear webhook secret right now.');
+                        }
+                    });
+                });
+            }
+
             const saveBtn = document.getElementById('save-profile-btn');
             if (saveBtn) {
                 saveBtn.addEventListener('click', async () => {
@@ -517,6 +563,8 @@
                     }
                     const gemini_api_key = document.getElementById('gemini-api-key').value.trim();
                     const enable_ai_personalization = document.getElementById('enable-ai-personalization').checked;
+                    const webhook_url = document.getElementById('webhook-url').value.trim();
+                    const webhook_secret = document.getElementById('webhook-secret').value.trim();
                     const payload = {};
                     if (organization_name) payload.organization_name = organization_name;
                     if (new_password) {
@@ -531,6 +579,10 @@
                     if (enable_ai_personalization !== initialAiPersonalization) {
                         payload.enable_ai_personalization = enable_ai_personalization;
                     }
+                    if (webhook_url !== initialWebhookUrl) {
+                        payload.webhook_url = webhook_url;
+                    }
+                    if (webhook_secret) payload.webhook_secret = webhook_secret;
                     if (Object.keys(payload).length === 0) {
                         alert('Nothing to update.');
                         return;
@@ -544,7 +596,7 @@
                         });
                         if (!res.ok) {
                             const err = await res.json().catch(() => ({}));
-                            const msg = err.current_password?.[0] || err.new_password?.[0] || err.organization_name?.[0] || err.detail || 'Failed to save settings.';
+                            const msg = err.current_password?.[0] || err.new_password?.[0] || err.organization_name?.[0] || err.webhook_url?.[0] || err.webhook_secret?.[0] || err.detail || 'Failed to save settings.';
                             alert(msg);
                         } else {
                             const updated = await res.json();
@@ -552,10 +604,14 @@
                                 document.getElementById('org-name').value = updated.organization.name || organization_name;
                                 updateGeminiKeyStatus(updated.organization.has_gemini_api_key === true);
                                 initialAiPersonalization = updated.organization.enable_ai_personalization !== false;
+                                initialWebhookUrl = updated.organization.webhook_url || '';
+                                document.getElementById('webhook-url').value = initialWebhookUrl;
+                                updateWebhookSecretStatus(updated.organization.has_webhook_secret === true);
                             }
                             document.getElementById('current-password').value = '';
                             document.getElementById('new-password').value = '';
                             document.getElementById('gemini-api-key').value = '';
+                            document.getElementById('webhook-secret').value = '';
                             alert('Settings saved.');
                         }
                     } catch (e) {
