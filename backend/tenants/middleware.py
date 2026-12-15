@@ -116,6 +116,33 @@ class TenantMiddleware(MiddlewareMixin):
             del _thread_locals.tenant
         return response
 
+class TenantIsolationMiddleware(MiddlewareMixin):
+    """Install the tenant-query validator during DEBUG requests only."""
+
+    def process_request(self, request):
+        request._tenant_isolation_validator = None
+        if not getattr(settings, 'DEBUG', False):
+            return None
+        validator = TenantQueryIsolationValidator()
+        request._tenant_isolation_validator = validator
+        connection.execute_wrapper(validator)
+        return None
+
+    def process_response(self, request, response):
+        validator = getattr(request, '_tenant_isolation_validator', None)
+        if validator is not None:
+            try:
+                connection.execute_wrappers.remove(validator)
+            except ValueError:
+                pass
+            request._tenant_isolation_validator = None
+        return response
+
+    def process_exception(self, request, exception):
+        self.process_response(request, None)
+        return None
+
+
 class TenantManagerMixin(models.Manager):
     """
     Custom manager that automatically filters all queries by the active tenant.
