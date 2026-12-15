@@ -25,7 +25,7 @@ def _send_reconnect_warning(account):
         return False
 
     frontend_url = (getattr(settings, "FRONTEND_BASE_URL", "") or "").rstrip("/")
-    reconnect_url = f"{frontend_url}/settings" if frontend_url else "your LeadOrbit mailbox settings"
+    reconnect_url = f"{frontend_url}/settings.html" if frontend_url else "your LeadOrbit mailbox settings"
     message = (
         f"We could not authenticate the connected mailbox {account.email_address}.\n\n"
         "Your campaigns may stop sending until you reconnect this mailbox.\n\n"
