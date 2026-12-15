@@ -104,6 +104,7 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'tenants.middleware.CustomDomainMiddleware',  # verified custom tracking domains
     'tenants.middleware.TenantMiddleware',  # custom tenant isolation
+    'tenants.middleware.TenantIsolationMiddleware',  # DEBUG tenant query guard
     'tenants.security.RateLimitMiddleware',  # API rate limiting
     'tenants.security.SecurityHeadersMiddleware',  # security headers
     'django.contrib.messages.middleware.MessageMiddleware',

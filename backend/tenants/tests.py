@@ -1,12 +1,16 @@
+import logging
 import uuid
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.core.cache import cache
+from django.http import HttpResponse
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from rest_framework.test import APITestCase
 
 from campaigns.views import CampaignViewSet
+from leads.models import Lead
+from tenants.middleware import TenantIsolationMiddleware
 from tenants.models import Organization
 from tenants.security import RateLimitMiddleware, get_client_ip
 from tenants.throttles import TenantAIThrottle, TenantRateThrottle
@@ -195,3 +199,66 @@ class TenantThrottleAPITests(APITestCase):
             [type(throttle) for throttle in view.get_throttles()],
             [TenantRateThrottle],
         )
+
+
+class TenantIsolationMiddlewareTests(TestCase):
+    def setUp(self):
+        self.factory = RequestFactory()
+        self.organization = Organization.objects.create(name='Isolation Org')
+
+    def test_warns_on_unscoped_tenant_query_in_debug(self):
+        request = self.factory.get('/api/v1/leads/')
+
+        def get_response(req):
+            list(Lead.objects.all())
+            return HttpResponse('ok')
+
+        middleware = TenantIsolationMiddleware(get_response)
+        with override_settings(DEBUG=True):
+            with self.assertLogs('tenants.middleware', level='WARNING') as captured:
+                response = middleware(request)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(any('Unscoped tenant query detected' in msg for msg in captured.output))
+
+    def test_scoped_tenant_query_does_not_warn(self):
+        request = self.factory.get('/api/v1/leads/')
+
+        def get_response(req):
+            list(Lead.objects.filter(organization=self.organization))
+            return HttpResponse('ok')
+
+        middleware = TenantIsolationMiddleware(get_response)
+        with override_settings(DEBUG=True):
+            with self.assertNoLogs('tenants.middleware', level='WARNING'):
+                response = middleware(request)
+
+        self.assertEqual(response.status_code, 200)
+
+    def test_non_tenant_query_does_not_warn(self):
+        request = self.factory.get('/api/v1/leads/')
+
+        def get_response(req):
+            list(Organization.objects.all())
+            return HttpResponse('ok')
+
+        middleware = TenantIsolationMiddleware(get_response)
+        with override_settings(DEBUG=True):
+            with self.assertNoLogs('tenants.middleware', level='WARNING'):
+                response = middleware(request)
+
+        self.assertEqual(response.status_code, 200)
+
+    def test_debug_off_does_not_install_validator(self):
+        request = self.factory.get('/api/v1/leads/')
+
+        def get_response(req):
+            list(Lead.objects.all())
+            return HttpResponse('ok')
+
+        middleware = TenantIsolationMiddleware(get_response)
+        with override_settings(DEBUG=False):
+            with self.assertNoLogs('tenants.middleware', level='WARNING'):
+                response = middleware(request)
+
+        self.assertEqual(response.status_code, 200)
