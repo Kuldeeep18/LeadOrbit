@@ -1,9 +1,69 @@
+import logging
+import re
 import threading
+
+from django.apps import apps
+from django.conf import settings
 from django.core.exceptions import DisallowedHost
-from django.db import models
+from django.db import connection, models
 from django.utils.deprecation import MiddlewareMixin
 
+logger = logging.getLogger(__name__)
 _thread_locals = threading.local()
+_TENANT_TABLES = None
+_TENANT_QUERY_PATTERN = re.compile(r"^\s*(select|update|delete)\b", re.IGNORECASE)
+_WHERE_PATTERN = re.compile(r"\bwhere\b", re.IGNORECASE)
+
+
+def get_tenant_model_tables():
+    """Return DB table names for concrete models inheriting TenantModel."""
+    global _TENANT_TABLES
+    if _TENANT_TABLES is None:
+        from tenants.models import TenantModel
+
+        tables = set()
+        for model in apps.get_models():
+            try:
+                is_tenant_model = issubclass(model, TenantModel) and not model._meta.abstract
+            except Exception:
+                continue
+            if is_tenant_model:
+                tables.add(model._meta.db_table)
+        _TENANT_TABLES = frozenset(tables)
+    return _TENANT_TABLES
+
+
+class TenantQueryIsolationValidator:
+    """Warn when tenant-table queries are missing an organization_id WHERE filter."""
+
+    def __call__(self, execute, sql, params, many, context):
+        try:
+            self._check(sql)
+        except Exception:
+            logger.debug("Tenant isolation validator could not inspect query.", exc_info=True)
+        return execute(sql, params, many, context)
+
+    def _check(self, sql):
+        statement = sql or ""
+        if not _TENANT_QUERY_PATTERN.match(statement):
+            return
+
+        lowered = statement.lower()
+        matched_tables = [table for table in get_tenant_model_tables() if table.lower() in lowered]
+        if not matched_tables:
+            return
+
+        where_match = _WHERE_PATTERN.search(lowered)
+        where_clause = lowered[where_match.start():] if where_match else ""
+        if "organization_id" in where_clause:
+            return
+
+        logger.warning(
+            "Unscoped tenant query detected for table(s): %s. SQL: %s",
+            ", ".join(sorted(matched_tables)),
+            statement,
+        )
+
 
 def get_current_tenant():
     return getattr(_thread_locals, 'tenant', None)
