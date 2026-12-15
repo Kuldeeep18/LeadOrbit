@@ -585,8 +585,8 @@ class DashboardAnalyticsView(APIView):
 
     def get(self, request, *args, **kwargs):
         from django.utils import timezone
-        from datetime import timedelta
-        from django.db.models import Count, Q, Sum
+        from datetime import datetime, time, timedelta, timezone as dt_timezone
+        from django.db.models import Count, Sum
         from django.db.models.functions import TruncDate
 
         org = getattr(request.user, 'organization', None)
@@ -603,7 +603,12 @@ class DashboardAnalyticsView(APIView):
             days = 30
         days = max(1, min(days, 365))
 
-        cutoff = timezone.now() - timedelta(days=days)
+        today = timezone.now().astimezone(dt_timezone.utc).date()
+        window_start = datetime.combine(
+            today - timedelta(days=days - 1),
+            time.min,
+            tzinfo=dt_timezone.utc,
+        )
 
         # ── Aggregate KPIs using cached counters on Campaign ──
         # Sum cached counters across all campaigns for instant metrics
@@ -630,27 +635,36 @@ class DashboardAnalyticsView(APIView):
         bounce_rate = round((bounced / emails_sent * 100) if emails_sent > 0 else 0, 1)
 
         # ── Time-series: daily aggregates within the window ──
-        # Still need to query CampaignLead for time-series breakdown
-        all_cls = CampaignLead.objects.filter(organization=org, created_at__gte=cutoff)
-
+        # Filter each series independently from window_start (00:00:00 UTC)
+        # so older enrollments with recent opens/replies are included.
         sent_statuses = ['ACTIVE', 'FINISHED', 'REPLIED', 'BOUNCED']
         sent_by_day = dict(
-            all_cls.filter(status__in=sent_statuses)
-            .annotate(day=TruncDate('created_at'))
+            CampaignLead.objects.filter(
+                organization=org,
+                created_at__gte=window_start,
+                status__in=sent_statuses,
+            )
+            .annotate(day=TruncDate('created_at', tzinfo=dt_timezone.utc))
             .values('day')
             .annotate(count=Count('id'))
             .values_list('day', 'count')
         )
         opened_by_day = dict(
-            all_cls.filter(last_opened_at__isnull=False)
-            .annotate(day=TruncDate('last_opened_at'))
+            CampaignLead.objects.filter(
+                organization=org,
+                last_opened_at__gte=window_start,
+            )
+            .annotate(day=TruncDate('last_opened_at', tzinfo=dt_timezone.utc))
             .values('day')
             .annotate(count=Count('id'))
             .values_list('day', 'count')
         )
         replied_by_day = dict(
-            all_cls.filter(last_replied_at__isnull=False)
-            .annotate(day=TruncDate('last_replied_at'))
+            CampaignLead.objects.filter(
+                organization=org,
+                last_replied_at__gte=window_start,
+            )
+            .annotate(day=TruncDate('last_replied_at', tzinfo=dt_timezone.utc))
             .values('day')
             .annotate(count=Count('id'))
             .values_list('day', 'count')
@@ -660,7 +674,6 @@ class DashboardAnalyticsView(APIView):
         sent_series = []
         opened_series = []
         replied_series = []
-        today = timezone.now().date()
         for i in range(days):
             d = today - timedelta(days=days - 1 - i)
             labels.append(d.isoformat())
