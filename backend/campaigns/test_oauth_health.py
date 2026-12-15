@@ -51,6 +51,22 @@ class OAuthTokenHealthTests(TestCase):
         self.assertIsNotNone(self.account.oauth_health_notified_at)
         self.assertEqual(send_mail_mock.call_args.args[0], "Action Required: Reconnect your mailbox")
         self.assertEqual(send_mail_mock.call_args.args[3], [self.user.email])
+        self.assertIn(
+            "Reconnect it here: https://app.example.test/settings.html\n",
+            send_mail_mock.call_args.args[1],
+        )
+
+    @override_settings(FRONTEND_BASE_URL="")
+    @patch("campaigns.oauth_health._build_service", side_effect=RuntimeError("invalid_grant"))
+    @patch("campaigns.oauth_health.send_mail", return_value=1)
+    def test_warning_without_frontend_url_points_to_settings_text(
+        self, send_mail_mock, build_service_mock
+    ):
+        verify_oauth_tokens_health()
+
+        body = send_mail_mock.call_args.args[1]
+        self.assertIn("Reconnect it here: your LeadOrbit mailbox settings", body)
+        self.assertNotIn("/settings", body)
 
     @patch("campaigns.oauth_health._build_service")
     @patch("campaigns.oauth_health.send_mail", return_value=1)
