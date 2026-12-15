@@ -8,13 +8,13 @@ We welcome contributions of all sizes, including bug fixes, documentation improv
 
 ## Contribution Rules (Star → Issue → PR → Merge)
 
-**Follow this 4-step workflow for every contribution: Star the repository → Open a new issue (or claim an open one) → Raise a PR → Get merged.**
+**Follow this workflow for every contribution: ⭐ Star the repository → Open a new issue yourself (or claim an existing one) → Raise a PR (`Closes #<issue-number>`) → Get merged.**
 
-1. **Star & Fork the Repository:** ⭐ Star [`Kuldeeep18/LeadOrbit`](https://github.com/Kuldeeep18/LeadOrbit) on GitHub and fork it to your account. Starring is verified before issue assignment and PR merging.
-2. **Open a New Issue (or Claim an Existing One):**
-   * **New bug or feature:** If the change is not covered by an existing issue, **open a new issue first** using our Bug Report or Feature Request template and wait for maintainer approval/assignment before writing code.
-   * **Existing issue:** Browse the open issues and comment `/assign` (optionally with your short implementation plan). Once your star is verified and you don't already have an active assigned issue, our automation bot will assign it to you quickly! To keep things fair, contributors are assigned **one open issue at a time**.
-   * **No unsolicited PRs:** Pull Requests without a linked, approved/assigned issue (`Closes #<issue-number>`) will not be merged.
+1. **Star & Fork the Repository:** ⭐ Star [`Kuldeeep18/LeadOrbit`](https://github.com/Kuldeeep18/LeadOrbit) on GitHub and fork it to your account. Starring is verified before issue assignment and PR auto-merging.
+2. **Create a New Issue (or Claim an Existing One):**
+   * **Create your own issue → submit a PR:** Spotted a genuine bug, missing test, documentation gap, or useful improvement not already covered? **Open a new issue yourself** using the Bug Report or Feature Request template (no duplicate or trivial spam issues), make sure you've **⭐ starred the repo**, and **submit a Pull Request right away** referencing `Closes #<issue-number>`. You don't need to wait for `/assign` when you authored the issue yourself.
+   * **Claim an existing issue:** Browse open unassigned issues and comment `/assign` (optionally with your short implementation plan). Once your star is verified and you don't already have an active assigned issue, the bot assigns it to you (max **one assigned open issue at a time**).
+   * **Linked issue required:** Pull Requests without a linked open issue (`Closes #<issue-number>`) will not be merged.
 3. **Raise a Pull Request:** Branch from `main`, test your changes locally, push to your fork, and open a Pull Request linking `Closes #<issue-number>`.
 4. **Get Merged:**
    * Purely automated or AI-dumped PRs are not accepted. Contributors must test changes locally, understand every line they submit, and pass all CI checks before getting merged.
@@ -158,16 +158,16 @@ Ensure all tests pass successfully.
 
 ## Pull Request Workflow
 
-1. **Star** and fork the repository on GitHub
-2. **Open a new issue first** (using the Bug Report / Feature Request template) or claim an existing open issue (`/assign`) and wait for assignment
+1. **Star** ⭐ [`Kuldeeep18/LeadOrbit`](https://github.com/Kuldeeep18/LeadOrbit) and fork the repository on GitHub
+2. **Create a new issue** (for a genuine new bug, feature, test, or docs improvement) **or claim an existing open issue** (`/assign`)
 3. Create a new branch from `main` (e.g., `fix/135-duplicate-title-tags`)
 4. Make your changes cleanly and test them locally
 5. Commit using conventional commits
 6. Push your branch to your fork
-7. **Raise a Pull Request**, fill out the PR template, and link the related issue (`Closes #<issue-number>`)
-8. **Get merged** once all CI checks pass and maintainer review feedback is resolved
+7. **Raise a Pull Request**, fill out the PR template, and link your issue (`Closes #<issue-number>`)
+8. **Get merged** once your star, linked issue, and all CI checks pass (up to 2 merged PRs per day UTC)
 
-> ⚠️ **Important:** Do **not** raise a PR directly without first opening an issue (or being assigned to an existing one). Unlinked PRs without prior issue approval will not be merged.
+> ⚠️ **Important:** Every PR must reference an open issue (`Closes #<issue-number>`). You can **create your own new issue, star the repo, and submit your PR right away**, or claim an existing open issue via `/assign` — unlinked PRs without a matching open issue will not be merged.
 
 Example:
 
