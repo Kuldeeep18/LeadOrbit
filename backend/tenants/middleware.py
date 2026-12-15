@@ -120,22 +120,19 @@ class TenantIsolationMiddleware(MiddlewareMixin):
     """Install the tenant-query validator during DEBUG requests only."""
 
     def process_request(self, request):
-        request._tenant_isolation_validator = None
+        request._tenant_isolation_wrapper = None
         if not getattr(settings, 'DEBUG', False):
             return None
-        validator = TenantQueryIsolationValidator()
-        request._tenant_isolation_validator = validator
-        connection.execute_wrapper(validator)
+        wrapper = connection.execute_wrapper(TenantQueryIsolationValidator())
+        wrapper.__enter__()
+        request._tenant_isolation_wrapper = wrapper
         return None
 
     def process_response(self, request, response):
-        validator = getattr(request, '_tenant_isolation_validator', None)
-        if validator is not None:
-            try:
-                connection.execute_wrappers.remove(validator)
-            except ValueError:
-                pass
-            request._tenant_isolation_validator = None
+        wrapper = getattr(request, '_tenant_isolation_wrapper', None)
+        if wrapper is not None:
+            wrapper.__exit__(None, None, None)
+            request._tenant_isolation_wrapper = None
         return response
 
     def process_exception(self, request, exception):
