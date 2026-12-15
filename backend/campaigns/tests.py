@@ -1,6 +1,6 @@
 import itertools
 from base64 import urlsafe_b64decode
-from datetime import timedelta
+from datetime import datetime, time, timedelta, timezone as dt_timezone
 from types import SimpleNamespace
 from email import message_from_bytes, message_from_string
 from unittest.mock import MagicMock, patch
@@ -3495,6 +3495,243 @@ class ConnectedAccountTestConnectionTests(APITestCase):
             )
         self.assertEqual(fail_res.status_code, 400)
         self.assertFalse(fail_res.data['ok'])
+
+
+class DashboardAnalyticsTimeSeriesTests(APITestCase):
+    ENDPOINT = '/api/v1/analytics/dashboard/'
+    FIXED_NOW = datetime(2026, 6, 15, 18, 30, 0, tzinfo=dt_timezone.utc)
+
+    def setUp(self):
+        self.organization = Organization.objects.create(name='Analytics Org')
+        self.user = User.objects.create_user(
+            email='analytics@acme.test',
+            password='StrongPass123!',
+            organization=self.organization,
+            role=User.ROLE_ADMIN,
+            is_email_verified=True,
+        )
+        self.campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Analytics Campaign',
+            status='ACTIVE',
+        )
+        self._lead_counter = 0
+        self.client.force_authenticate(self.user)
+
+    def _create_campaign_lead(
+        self,
+        *,
+        organization=None,
+        campaign=None,
+        status_value='ACTIVE',
+        created_at=None,
+        last_opened_at=None,
+        last_replied_at=None,
+    ):
+        org = organization or self.organization
+        camp = campaign or self.campaign
+        self._lead_counter += 1
+        lead = Lead.objects.create(
+            organization=org,
+            email=f'lead-{self._lead_counter}@acme.test',
+        )
+        cl = CampaignLead.objects.create(
+            organization=org,
+            campaign=camp,
+            lead=lead,
+            status=status_value,
+            last_opened_at=last_opened_at,
+            last_replied_at=last_replied_at,
+        )
+        if created_at is not None:
+            CampaignLead.objects.filter(pk=cl.pk).update(created_at=created_at)
+            cl.refresh_from_db()
+        return cl
+
+    def test_older_enrollment_with_recent_open_appears_in_opened_series(self):
+        old_enrollment = self.FIXED_NOW - timedelta(days=45)
+        recent_open = datetime(2026, 6, 13, 9, 15, 0, tzinfo=dt_timezone.utc)
+        self._create_campaign_lead(
+            status_value='ACTIVE',
+            created_at=old_enrollment,
+            last_opened_at=recent_open,
+        )
+
+        with patch('django.utils.timezone.now', return_value=self.FIXED_NOW):
+            response = self.client.get(f'{self.ENDPOINT}?days=7')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ts = response.data['time_series']
+        self.assertEqual(len(ts['labels']), 7)
+        open_idx = ts['labels'].index('2026-06-13')
+        expected_opened = [0] * 7
+        expected_opened[open_idx] = 1
+        self.assertEqual(ts['opened'], expected_opened)
+        self.assertEqual(ts['sent'], [0] * 7)
+        self.assertEqual(ts['replied'], [0] * 7)
+
+    def test_older_enrollment_with_recent_reply_appears_in_replied_series(self):
+        old_enrollment = self.FIXED_NOW - timedelta(days=60)
+        recent_reply = datetime(2026, 6, 14, 22, 45, 0, tzinfo=dt_timezone.utc)
+        self._create_campaign_lead(
+            status_value='REPLIED',
+            created_at=old_enrollment,
+            last_replied_at=recent_reply,
+        )
+
+        with patch('django.utils.timezone.now', return_value=self.FIXED_NOW):
+            response = self.client.get(f'{self.ENDPOINT}?days=7')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ts = response.data['time_series']
+        reply_idx = ts['labels'].index('2026-06-14')
+        expected_replied = [0] * 7
+        expected_replied[reply_idx] = 1
+        self.assertEqual(ts['replied'], expected_replied)
+        self.assertEqual(ts['sent'], [0] * 7)
+        self.assertEqual(ts['opened'], [0] * 7)
+
+    def test_events_before_window_start_are_excluded(self):
+        # For days=7 on 2026-06-15, window_start is 2026-06-09 00:00:00 UTC.
+        before_window = datetime(2026, 6, 8, 23, 59, 59, tzinfo=dt_timezone.utc)
+        self._create_campaign_lead(
+            status_value='ACTIVE',
+            created_at=self.FIXED_NOW - timedelta(days=30),
+            last_opened_at=before_window,
+        )
+        self._create_campaign_lead(
+            status_value='REPLIED',
+            created_at=self.FIXED_NOW - timedelta(days=30),
+            last_replied_at=before_window,
+        )
+
+        with patch('django.utils.timezone.now', return_value=self.FIXED_NOW):
+            response = self.client.get(f'{self.ENDPOINT}?days=7')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ts = response.data['time_series']
+        self.assertEqual(ts['sent'], [0] * 7)
+        self.assertEqual(ts['opened'], [0] * 7)
+        self.assertEqual(ts['replied'], [0] * 7)
+
+    def test_oldest_calendar_day_early_morning_event_is_included(self):
+        # FIXED_NOW is 18:30 UTC; oldest day for days=7 is 2026-06-09.
+        # Events at 00:05 / 01:00 UTC are earlier than 18:30 but on the oldest calendar day.
+        oldest_day_open = datetime(2026, 6, 9, 0, 5, 0, tzinfo=dt_timezone.utc)
+        oldest_day_reply = datetime(2026, 6, 9, 1, 0, 0, tzinfo=dt_timezone.utc)
+        oldest_day_sent = datetime(2026, 6, 9, 2, 0, 0, tzinfo=dt_timezone.utc)
+
+        self._create_campaign_lead(
+            status_value='ACTIVE',
+            created_at=self.FIXED_NOW - timedelta(days=20),
+            last_opened_at=oldest_day_open,
+        )
+        self._create_campaign_lead(
+            status_value='REPLIED',
+            created_at=oldest_day_sent,
+            last_replied_at=oldest_day_reply,
+        )
+
+        with patch('django.utils.timezone.now', return_value=self.FIXED_NOW):
+            with timezone.override('America/New_York'):
+                response = self.client.get(f'{self.ENDPOINT}?days=7')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ts = response.data['time_series']
+        self.assertEqual(ts['labels'][0], '2026-06-09')
+        self.assertEqual(ts['opened'][0], 1)
+        self.assertEqual(ts['replied'][0], 1)
+        self.assertEqual(ts['sent'][0], 1)
+
+    def test_time_series_isolates_events_by_tenant(self):
+        other_org = Organization.objects.create(name='Other Analytics Org')
+        other_campaign = Campaign.objects.create(
+            organization=other_org,
+            name='Other Campaign',
+            status='ACTIVE',
+        )
+        inside_window = datetime(2026, 6, 14, 12, 0, 0, tzinfo=dt_timezone.utc)
+        self._create_campaign_lead(
+            organization=other_org,
+            campaign=other_campaign,
+            status_value='REPLIED',
+            created_at=inside_window,
+            last_opened_at=inside_window,
+            last_replied_at=inside_window,
+        )
+
+        with patch('django.utils.timezone.now', return_value=self.FIXED_NOW):
+            response = self.client.get(f'{self.ENDPOINT}?days=7')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ts = response.data['time_series']
+        self.assertEqual(ts['sent'], [0] * 7)
+        self.assertEqual(ts['opened'], [0] * 7)
+        self.assertEqual(ts['replied'], [0] * 7)
+
+    def test_days_clamping_and_single_day_window(self):
+        today_early = datetime.combine(
+            self.FIXED_NOW.date(),
+            time(0, 10, 0),
+            tzinfo=dt_timezone.utc,
+        )
+        yesterday_late = datetime(2026, 6, 14, 23, 59, 59, tzinfo=dt_timezone.utc)
+
+        self._create_campaign_lead(
+            status_value='ACTIVE',
+            created_at=self.FIXED_NOW - timedelta(days=10),
+            last_opened_at=today_early,
+        )
+        self._create_campaign_lead(
+            status_value='ACTIVE',
+            created_at=self.FIXED_NOW - timedelta(days=10),
+            last_opened_at=yesterday_late,
+        )
+
+        with patch('django.utils.timezone.now', return_value=self.FIXED_NOW):
+            for param in ('1', '0', '-5'):
+                res = self.client.get(f'{self.ENDPOINT}?days={param}')
+                self.assertEqual(res.status_code, status.HTTP_200_OK)
+                ts = res.data['time_series']
+                self.assertEqual(ts['labels'], ['2026-06-15'])
+                self.assertEqual(ts['opened'], [1])
+
+            for param in ('365', '999'):
+                res = self.client.get(f'{self.ENDPOINT}?days={param}')
+                self.assertEqual(res.status_code, status.HTTP_200_OK)
+                self.assertEqual(len(res.data['time_series']['labels']), 365)
+
+            invalid_res = self.client.get(f'{self.ENDPOINT}?days=invalid')
+            self.assertEqual(invalid_res.status_code, status.HTTP_200_OK)
+            self.assertEqual(len(invalid_res.data['time_series']['labels']), 30)
+
+    def test_opened_and_replied_use_independent_timestamps(self):
+        open_dt = datetime(2026, 6, 11, 10, 0, 0, tzinfo=dt_timezone.utc)
+        reply_dt = datetime(2026, 6, 14, 16, 0, 0, tzinfo=dt_timezone.utc)
+
+        # Single CampaignLead opened on June 11 and replied on June 14.
+        self._create_campaign_lead(
+            status_value='REPLIED',
+            created_at=self.FIXED_NOW - timedelta(days=30),
+            last_opened_at=open_dt,
+            last_replied_at=reply_dt,
+        )
+
+        with patch('django.utils.timezone.now', return_value=self.FIXED_NOW):
+            response = self.client.get(f'{self.ENDPOINT}?days=7')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ts = response.data['time_series']
+        open_idx = ts['labels'].index('2026-06-11')
+        reply_idx = ts['labels'].index('2026-06-14')
+
+        expected_opened = [0] * 7
+        expected_opened[open_idx] = 1
+        expected_replied = [0] * 7
+        expected_replied[reply_idx] = 1
+
+        self.assertEqual(ts['opened'], expected_opened)
+        self.assertEqual(ts['replied'], expected_replied)
 
 
 class ProcessNowSecurityAndIsolationTests(APITestCase):
