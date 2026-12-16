@@ -3458,15 +3458,42 @@ class ConnectedAccountTestConnectionTests(APITestCase):
             email='smtp@example.com',
             password='password123',
             organization=self.org,
+            role='MANAGER',
+        )
+        self.member = User.objects.create_user(
+            email='member-smtp@example.com',
+            password='password123',
+            organization=self.org,
+            role='MEMBER',
         )
         self.client.force_authenticate(user=self.user)
 
-    def test_connection_success_and_failure(self):
+    def test_member_forbidden_on_test_connection(self):
+        self.client.force_authenticate(user=self.member)
+        res = self.client.post(
+            '/api/v1/connected-accounts/test-connection/',
+            {'smtp_host': 'smtp.example.com'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, 403)
+
+    def test_ssrf_hosts_rejected(self):
+        for unsafe_host in ('127.0.0.1', '169.254.169.254', 'localhost'):
+            res = self.client.post(
+                '/api/v1/connected-accounts/test-connection/',
+                {'smtp_host': unsafe_host},
+                format='json',
+            )
+            self.assertEqual(res.status_code, 400)
+            self.assertFalse(res.data['ok'])
+
+    def test_connection_success_and_sanitized_failure(self):
         from unittest.mock import MagicMock, patch
 
         mock_smtp = MagicMock()
         mock_imap = MagicMock()
-        with patch('campaigns.mailbox_service._connect_smtp', return_value=mock_smtp), \
+        with patch('campaigns.views._validate_public_mail_host', return_value=None), \
+             patch('campaigns.mailbox_service._connect_smtp', return_value=mock_smtp), \
              patch('campaigns.mailbox_service._connect_imap', return_value=mock_imap):
             res = self.client.post(
                 '/api/v1/connected-accounts/test-connection/',
@@ -3487,7 +3514,8 @@ class ConnectedAccountTestConnectionTests(APITestCase):
         self.assertEqual(res.data['smtp'], 'connected')
         self.assertEqual(res.data['imap'], 'connected')
 
-        with patch('campaigns.mailbox_service._connect_smtp', side_effect=RuntimeError('Auth failed')):
+        with patch('campaigns.views._validate_public_mail_host', return_value=None), \
+             patch('campaigns.mailbox_service._connect_smtp', side_effect=RuntimeError('secret internal banner')):
             fail_res = self.client.post(
                 '/api/v1/connected-accounts/test-connection/',
                 {'smtp_host': 'smtp.example.com'},
@@ -3495,6 +3523,7 @@ class ConnectedAccountTestConnectionTests(APITestCase):
             )
         self.assertEqual(fail_res.status_code, 400)
         self.assertFalse(fail_res.data['ok'])
+        self.assertNotIn('secret internal banner', fail_res.data['detail'])
 
 
 class DashboardAnalyticsTimeSeriesTests(APITestCase):
