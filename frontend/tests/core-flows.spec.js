@@ -304,3 +304,46 @@ test('back-to-top button has type button', async ({ page }) => {
     await expect(button).toBeAttached();
     await expect(button).toHaveAttribute('type', 'button');
 });
+
+test.describe('8. Analytics channel breakdown', () => {
+  test.beforeEach(async ({ page }) => signedIn(page));
+  test('includes Phone Call (CALL) steps alongside existing channels', async ({ page, mockApi }) => {
+    await mockApi('**/api/v1/analytics/dashboard/**', DASHBOARD);
+    await mockApi('**/api/v1/auth/me/', PROFILE);
+    await mockApi('**/api/v1/campaigns/', [
+      {
+        id: 21,
+        name: 'Outbound Calls',
+        status: 'ACTIVE',
+        enrolled_count: 4,
+        steps: [
+          { channel_type: 'EMAIL' },
+          { channel_type: 'CALL' },
+          { channel_type: 'CALL' },
+          { channel_type: 'SMS' },
+        ],
+      },
+    ]);
+
+    await page.goto('/analytics.html');
+
+    await expect.poll(() =>
+      page.evaluate(() => {
+        const chart = window.Chart?.getChart(document.getElementById('channelChart'));
+        if (!chart) return null;
+        return {
+          labels: chart.data.labels,
+          data: chart.data.datasets[0].data,
+          colors: chart.data.datasets[0].backgroundColor,
+        };
+      })
+    ).toEqual({
+      labels: ['Email', 'LinkedIn', 'SMS', 'Phone Call', 'WhatsApp', 'Wait', 'Manual', 'Open', 'Reply', 'Click'],
+      data: [1, 0, 1, 2, 0, 0, 0, 0, 0, 0],
+      colors: [
+        '#0d6efd', '#0a66c2', '#16a34a', '#f97316', '#25d366', '#94a3b8',
+        '#64748b', '#14b8a6', '#f59e0b', '#ef4444',
+      ],
+    });
+  });
+});
