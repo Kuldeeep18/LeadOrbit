@@ -14,7 +14,7 @@ from django.views.decorators.http import require_http_methods
 
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
-from users.permissions import IsEmailVerified
+from users.permissions import IsEmailVerified, IsOrgManager
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
@@ -914,9 +914,42 @@ class ClickTrackingView(APIView):
         return HttpResponse(html, content_type='text/html')
 
 
+def _validate_public_mail_host(host, port):
+    """Reject loopback, private, link-local, and non-global hosts to prevent SSRF."""
+    import ipaddress
+    import socket
+
+    cleaned = (host or '').strip().lower().rstrip('.')
+    if not cleaned or cleaned in ('localhost', 'ip6-localhost') or cleaned.endswith(('.localhost', '.local', '.internal')):
+        raise ValueError('Unsafe or private mail host is not allowed.')
+
+    try:
+        ip_obj = ipaddress.ip_address(cleaned.strip('[]'))
+        if not ip_obj.is_global:
+            raise ValueError('Unsafe or private mail host is not allowed.')
+        return
+    except ValueError as exc:
+        if 'Unsafe or private' in str(exc):
+            raise
+
+    try:
+        addr_info = socket.getaddrinfo(cleaned, port, type=socket.SOCK_STREAM)
+    except OSError:
+        raise ValueError('Could not resolve mail host.')
+
+    if not addr_info:
+        raise ValueError('Could not resolve mail host.')
+
+    for _, _, _, _, sockaddr in addr_info:
+        ip_str = sockaddr[0].split('%')[0]
+        ip_obj = ipaddress.ip_address(ip_str)
+        if not ip_obj.is_global:
+            raise ValueError('Unsafe or private mail host is not allowed.')
+
+
 class ConnectedAccountTestConnectionView(APIView):
     """POST /api/v1/connected-accounts/test-connection/ — Verify SMTP/IMAP credentials."""
-    permission_classes = [IsAuthenticated, IsEmailVerified]
+    permission_classes = [IsAuthenticated, IsEmailVerified, IsOrgManager]
 
     def post(self, request):
         from types import SimpleNamespace
@@ -952,6 +985,17 @@ class ConnectedAccountTestConnectionView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        imap_host = str(data.get('imap_host') or '').strip()
+        try:
+            _validate_public_mail_host(smtp_host, smtp_port)
+            if imap_host:
+                _validate_public_mail_host(imap_host, imap_port)
+        except ValueError as exc:
+            return Response(
+                {'ok': False, 'detail': str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         account_stub = SimpleNamespace(
             email_address=str(data.get('email_address') or data.get('smtp_username') or '').strip(),
             smtp_host=smtp_host,
@@ -960,7 +1004,7 @@ class ConnectedAccountTestConnectionView(APIView):
             smtp_password=str(data.get('smtp_password') or ''),
             smtp_use_tls=smtp_use_tls,
             smtp_use_ssl=smtp_use_ssl,
-            imap_host=str(data.get('imap_host') or '').strip(),
+            imap_host=imap_host,
             imap_port=imap_port,
             imap_username=str(data.get('imap_username') or '').strip(),
             imap_password=str(data.get('imap_password') or ''),
@@ -988,7 +1032,8 @@ class ConnectedAccountTestConnectionView(APIView):
                 status=status.HTTP_200_OK,
             )
         except Exception as exc:
+            logger.warning("Mailbox test connection failed: %s", exc)
             return Response(
-                {'ok': False, 'detail': str(exc)},
+                {'ok': False, 'detail': 'Connection test failed. Please verify host, port, and credentials.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
