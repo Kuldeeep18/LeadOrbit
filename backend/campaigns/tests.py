@@ -3903,3 +3903,48 @@ class NativeOpenTrackingTests(APITestCase):
         self.assertEqual(res.status_code, 200)
         self.clead.refresh_from_db()
         self.assertIsNone(self.clead.last_opened_at)
+
+
+class EmailTemplateUseEndpointTests(APITestCase):
+    def setUp(self):
+        from campaigns.models import EmailTemplate
+
+        self.org = Organization.objects.create(name='Template Org')
+        self.other_org = Organization.objects.create(name='Other Template Org')
+        self.user = User.objects.create_user(
+            email='templates@orga.test', password='testpass123',
+            organization=self.org, role='MEMBER', is_email_verified=True,
+        )
+        self.template = EmailTemplate.objects.create(
+            organization=self.org, name='Intro', subject='Hi', body='Body', usage_count=3,
+        )
+        self.other_template = EmailTemplate.objects.create(
+            organization=self.other_org, name='Theirs', subject='Hi', body='Body', usage_count=7,
+        )
+        self.client.force_authenticate(user=self.user)
+
+    def test_use_increments_usage_count_and_returns_template(self):
+        res = self.client.post(f'/api/v1/email-templates/{self.template.id}/use/')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data['usage_count'], 4)
+        self.template.refresh_from_db()
+        self.assertEqual(self.template.usage_count, 4)
+
+    def test_use_increments_from_db_value_not_stale_client_count(self):
+        type(self.template).objects.filter(pk=self.template.pk).update(usage_count=10)
+        res = self.client.post(f'/api/v1/email-templates/{self.template.id}/use/')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data['usage_count'], 11)
+
+    def test_use_is_scoped_to_own_organization(self):
+        res = self.client.post(f'/api/v1/email-templates/{self.other_template.id}/use/')
+        self.assertEqual(res.status_code, 404)
+        self.other_template.refresh_from_db()
+        self.assertEqual(self.other_template.usage_count, 7)
+
+    def test_use_requires_authentication(self):
+        self.client.force_authenticate(user=None)
+        res = self.client.post(f'/api/v1/email-templates/{self.template.id}/use/')
+        self.assertIn(res.status_code, (401, 403))
+        self.template.refresh_from_db()
+        self.assertEqual(self.template.usage_count, 3)

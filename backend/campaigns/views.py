@@ -6,7 +6,7 @@ from datetime import timedelta
 from html import escape
 
 from django.core.exceptions import ValidationError
-from django.db.models import BooleanField, ExpressionWrapper, Q
+from django.db.models import BooleanField, ExpressionWrapper, F, Q
 from django.http import HttpResponseRedirect, HttpResponseBadRequest
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -85,6 +85,7 @@ class CampaignViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         serializer.save(organization=self.request.user.organization)
+
 
     @action(detail=True, methods=['post'])
     def enroll(self, request, pk=None):
@@ -426,6 +427,18 @@ class EmailTemplateViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         serializer.save(organization=self.request.user.organization)
+
+    @action(detail=True, methods=['post'])
+    def use(self, request, pk=None):
+        # Atomic increment so concurrent inserts can't lose an update the
+        # way a client-calculated usage_count + 1 PATCH could. get_object()
+        # goes through get_queryset(), so other orgs' templates 404.
+        template = self.get_object()
+        EmailTemplate.objects.filter(pk=template.pk).update(
+            usage_count=F('usage_count') + 1
+        )
+        template.refresh_from_db(fields=['usage_count'])
+        return Response(self.get_serializer(template).data)
 
 from rest_framework.views import APIView
 from django.utils import timezone
