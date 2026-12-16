@@ -9,16 +9,27 @@ const LEADORBIT_REPO_URL = 'https://github.com/Kuldeeep18/LeadOrbit';
 // THEME MANAGEMENT
 // ==========================================
 
-function decodeJwt(token) {
+export function decodeJwt(token) {
     try {
-        const payload = token.split('.')[1];
-        return JSON.parse(atob(payload));
+        if (typeof token !== 'string') return null;
+        const parts = token.split('.');
+        if (parts.length !== 3 || !parts[1]) return null;
+
+        const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const remainder = base64.length % 4;
+        if (remainder === 1) return null;
+
+        const padded = remainder === 0 ? base64 : base64.padEnd(base64.length + (4 - remainder), '=');
+        const binary = atob(padded);
+        const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+        const json = new TextDecoder().decode(bytes);
+        return JSON.parse(json);
     } catch {
         return null;
     }
 }
 
-function getTokenExpiryTime() {
+export function getTokenExpiryTime() {
     const token = localStorage.getItem('access_token');
     if (!token) return null;
 
