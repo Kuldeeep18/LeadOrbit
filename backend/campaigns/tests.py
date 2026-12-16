@@ -3796,3 +3796,81 @@ class ProcessNowSecurityAndIsolationTests(APITestCase):
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.data['processed_leads'], 1)
         self.assertEqual(mocked_delay.call_count, 1)
+
+
+class NativeOpenTrackingTests(APITestCase):
+    def setUp(self):
+        from tenants.models import Organization
+        from leads.models import Lead
+        from campaigns.models import Campaign, CampaignLead, SequenceStep
+
+        self.org = Organization.objects.create(
+            name='Open Org',
+            custom_tracking_domain='track.openorg.test',
+            custom_tracking_domain_verified=True,
+        )
+        self.other_org = Organization.objects.create(
+            name='Other Open Org',
+            custom_tracking_domain='track.other.test',
+            custom_tracking_domain_verified=True,
+        )
+        self.lead = Lead.objects.create(organization=self.org, email='open@example.com')
+        self.campaign = Campaign.objects.create(
+            organization=self.org,
+            name='Open Camp',
+            status='ACTIVE',
+            settings={'track_opens': True},
+        )
+        self.step = SequenceStep.objects.create(
+            organization=self.org,
+            campaign=self.campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hi',
+            template_body='Hello world',
+        )
+        self.clead = CampaignLead.objects.create(
+            organization=self.org,
+            campaign=self.campaign,
+            lead=self.lead,
+            current_step=self.step,
+        )
+
+    def test_open_token_roundtrip_and_invalid(self):
+        from campaigns.utils import generate_open_token, read_open_token
+        token = generate_open_token(self.clead.id, self.step.id)
+        self.assertEqual(read_open_token(token), (str(self.clead.id), str(self.step.id)))
+        self.assertIsNone(read_open_token('tampered-token'))
+
+    def test_pixel_injection_respects_track_opens_and_custom_domain(self):
+        from campaigns.tasks import inject_open_tracking_pixel
+        html = '<html><body><p>Hello</p></body></html>'
+        injected = inject_open_tracking_pixel(html, self.clead.id, self.step.id, organization=self.org)
+        self.assertIn('https://track.openorg.test/api/v1/opens/track/?t=', injected)
+        self.assertIn('width="1" height="1"', injected)
+
+    def test_open_tracking_endpoint_gif_and_recording(self):
+        from campaigns.utils import generate_open_token
+        token = generate_open_token(self.clead.id, self.step.id)
+        res = self.client.get(f'/api/v1/opens/track/?t={token}')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res['Content-Type'], 'image/gif')
+        self.assertEqual(res['Cache-Control'], 'no-store, no-cache, must-revalidate, private')
+        self.assertTrue(res.content.startswith(b'GIF89a'))
+
+        self.clead.refresh_from_db()
+        self.campaign.refresh_from_db()
+        self.assertIsNotNone(self.clead.last_opened_at)
+        self.assertGreaterEqual(self.campaign.open_count, 1)
+
+    def test_open_tracking_custom_domain_tenant_isolation(self):
+        from campaigns.utils import generate_open_token
+        token = generate_open_token(self.clead.id, self.step.id)
+        res = self.client.get(
+            f'/o/?t={token}',
+            HTTP_HOST='track.other.test',
+        )
+        self.assertEqual(res.status_code, 200)
+        self.clead.refresh_from_db()
+        self.assertIsNone(self.clead.last_opened_at)

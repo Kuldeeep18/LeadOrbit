@@ -992,3 +992,61 @@ class ConnectedAccountTestConnectionView(APIView):
                 {'ok': False, 'detail': str(exc)},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+
+TRANSPARENT_1X1_GIF = (
+    b'GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!'
+    b'\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00'
+    b'\x00\x02\x02D\x01\x00;'
+)
+
+
+class OpenTrackingView(APIView):
+    """GET /api/v1/opens/track/?t=<token> — Record email open and return a 1x1 transparent GIF."""
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    @staticmethod
+    def _gif_response():
+        response = HttpResponse(TRANSPARENT_1X1_GIF, content_type='image/gif')
+        response['Cache-Control'] = 'no-store, no-cache, must-revalidate, private'
+        return response
+
+    def get(self, request):
+        from django.core.exceptions import ValidationError
+        from django.db import transaction
+        from django.db.models import F
+        from django.utils import timezone
+        from .tasks import _campaign_tracking_enabled, _execute_condition_open_step, _queue_outgoing_webhook
+        from .utils import read_open_token
+
+        token = request.GET.get('t', '')
+        parsed = read_open_token(token) if token else None
+        if not parsed:
+            return self._gif_response()
+
+        campaign_lead_id, _step_id = parsed
+        try:
+            lead = CampaignLead.objects.select_related('campaign', 'current_step', 'organization').get(
+                id=campaign_lead_id
+            )
+            custom_org = getattr(request, 'custom_domain_org', None)
+            if custom_org is not None and lead.organization_id != custom_org.id:
+                return self._gif_response()
+
+            if _campaign_tracking_enabled(lead.campaign, 'track_opens'):
+                now = timezone.now()
+                lead.last_opened_at = now
+                lead.save(update_fields=['last_opened_at'])
+                Campaign.objects.filter(id=lead.campaign_id).update(open_count=F('open_count') + 1)
+
+                transaction.on_commit(
+                    lambda: _queue_outgoing_webhook(lead, 'email.opened', now=now)
+                )
+
+                if lead.current_step and lead.current_step.channel_type == 'CONDITION_OPEN':
+                    _execute_condition_open_step(lead, lead.current_step, now=now)
+        except (CampaignLead.DoesNotExist, ValidationError):
+            pass
+
+        return self._gif_response()

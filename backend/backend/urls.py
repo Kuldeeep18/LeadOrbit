@@ -38,7 +38,7 @@ from campaigns.google_auth_views import (
     ConnectedAccountsListView,
     ConnectedAccountDetailView,
 )
-from campaigns.views import ConnectedAccountTestConnectionView
+from campaigns.views import ConnectedAccountTestConnectionView, OpenTrackingView
 
 
 def api_root(_request):
@@ -71,6 +71,7 @@ urlpatterns = [
     
     
     path('api/v1/clicks/track/', ClickTrackingView.as_view(), name='click-tracking'),
+    path('api/v1/opens/track/', OpenTrackingView.as_view(), name='open-tracking'),
 
     # Google OAuth
     path('api/v1/auth/google/start/', GoogleOAuthStartView.as_view(), name='google_oauth_start'),
