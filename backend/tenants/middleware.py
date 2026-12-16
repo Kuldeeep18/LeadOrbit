@@ -75,6 +75,7 @@ class CustomDomainMiddleware(MiddlewareMixin):
     internally route tracking paths to the click-tracking endpoint.
     """
     _CLICK_ALIASES = {'/track/click', '/track/click/', '/c', '/c/'}
+    _OPEN_ALIASES = {'/track/open', '/track/open/', '/o', '/o/'}
 
     def process_request(self, request):
         request.custom_domain_org = None
@@ -99,6 +100,8 @@ class CustomDomainMiddleware(MiddlewareMixin):
         request.custom_domain_org = org
         if request.path_info in self._CLICK_ALIASES:
             request.path_info = '/api/v1/clicks/track/'
+        elif request.path_info in self._OPEN_ALIASES:
+            request.path_info = '/api/v1/opens/track/'
         return None
 
 class TenantMiddleware(MiddlewareMixin):
