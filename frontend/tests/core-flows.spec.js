@@ -347,3 +347,57 @@ test.describe('8. Analytics channel breakdown', () => {
     });
   });
 });
+
+test.describe('9. Base64URL JWT decoding and session warning', () => {
+  test('decodes unpadded base64url UTF-8 JWT payloads with - and _ and schedules session warning', async ({ page, mockApi }) => {
+    const toBase64Url = (obj) =>
+      Buffer.from(JSON.stringify(obj), 'utf8')
+        .toString('base64')
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_')
+        .replace(/=+$/, '');
+
+    const exp = Math.floor(Date.now() / 1000) + 60;
+    const header = toBase64Url({ alg: 'HS256', typ: 'JWT' });
+    const payload = toBase64Url({ sub: 'user-1', marker: '>>>???', label: 'café', exp });
+    expect(payload).toContain('-');
+    expect(payload).toContain('_');
+    expect(payload).not.toContain('=');
+    expect(payload.length % 4).not.toBe(0);
+    const token = `${header}.${payload}.sig`;
+
+    await page.addInitScript((accessToken) => {
+      localStorage.setItem('api_base_url', `${window.location.origin}/api/v1`);
+      localStorage.setItem('access_token', accessToken);
+      localStorage.setItem('refresh_token', 'e2e-refresh-token');
+    }, token);
+
+    await mockApi('**/api/v1/analytics/dashboard/', DASHBOARD);
+    await mockApi('**/api/v1/auth/me/', PROFILE);
+
+    await page.goto('/dashboard.html');
+
+    // Verify decodeJwt + getTokenExpiryTime directly in browser context (including UTF-8 and malformed tokens)
+    const results = await page.evaluate(async (jwt) => {
+      const { decodeJwt, getTokenExpiryTime } = await import('/main.js');
+      return {
+        decoded: decodeJwt(jwt),
+        expiry: getTokenExpiryTime(),
+        missingSegments: decodeJwt('only-one-part'),
+        twoSegments: decodeJwt('a.b'),
+        emptyPayload: decodeJwt('a..c'),
+        nonString: decodeJwt(null),
+      };
+    }, token);
+
+    expect(results.decoded).toEqual({ sub: 'user-1', marker: '>>>???', label: 'café', exp });
+    expect(results.expiry).toBe(exp * 1000);
+    expect(results.missingSegments).toBeNull();
+    expect(results.twoSegments).toBeNull();
+    expect(results.emptyPayload).toBeNull();
+    expect(results.nonString).toBeNull();
+
+    // Token expires in 60s (< 2m warning window), so scheduleSessionWarning shows the modal immediately
+    await expect(page.locator('#sessionTimeoutModal')).toBeVisible();
+  });
+});
