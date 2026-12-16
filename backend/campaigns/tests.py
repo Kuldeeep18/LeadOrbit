@@ -1131,12 +1131,14 @@ class CampaignWorkflowTests(APITestCase):
                 self.assertEqual(campaign_lead.current_step_id, wait_step.id)
                 self.assertEqual(campaign_lead.last_sent_message_id, 'msg-1')
 
-                process_active_leads_once(now=now + timedelta(minutes=2, seconds=1))
-                campaign_lead.refresh_from_db()
-                if campaign_lead.status != 'FINISHED':
-                    self.assertEqual(campaign_lead.current_step_id, second_email.id)
-                    process_active_leads_once(now=now + timedelta(minutes=2, seconds=1))
+                future_now = now + timedelta(minutes=2, seconds=1)
+                with patch('campaigns.tasks.timezone.now', return_value=future_now):
+                    process_active_leads_once(now=future_now)
                     campaign_lead.refresh_from_db()
+                    if campaign_lead.status != 'FINISHED':
+                        self.assertEqual(campaign_lead.current_step_id, second_email.id)
+                        process_active_leads_once(now=future_now)
+                        campaign_lead.refresh_from_db()
                 self.assertEqual(campaign_lead.status, 'FINISHED')
                 self.assertEqual(campaign_lead.last_sent_message_id, 'msg-2')
 
@@ -2929,6 +2931,9 @@ class CampaignWorkflowTests(APITestCase):
         self._send_with_mocks(cl, step, RuntimeError('offline'))
         cl.refresh_from_db()
         self.assertEqual(cl.message_ids(), ['old'])
+        # Advance past the 15-minute retry deferral before invoking the retry send.
+        cl.next_execution_time = timezone.now() - timedelta(minutes=1)
+        cl.save(update_fields=['next_execution_time'])
         self._send_with_mocks(cl, step, 'new')
         cl.refresh_from_db()
         self.assertEqual(cl.sent_message_ids, ['old', 'new'])
@@ -3796,3 +3801,128 @@ class ProcessNowSecurityAndIsolationTests(APITestCase):
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.data['processed_leads'], 1)
         self.assertEqual(mocked_delay.call_count, 1)
+
+
+class SendEmailStepStateAndDueGuardsTests(APITestCase):
+    def setUp(self):
+        self.organization = Organization.objects.create(name='Guard Org')
+        self.user = User.objects.create_user(
+            email='guard-owner@acme.test',
+            password='password123',
+            organization=self.organization,
+            role='ADMIN',
+        )
+        self.account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='sender@guard.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+
+    def _make_lead(
+        self,
+        email,
+        *,
+        campaign_status='ACTIVE',
+        lead_status='ACTIVE',
+        next_execution_time=None,
+        ooo_resume_at=None,
+    ):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name=f'Campaign {email}',
+            status=campaign_status,
+            connected_account=self.account,
+        )
+        step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hello',
+            template_body='Body',
+        )
+        lead = Lead.objects.create(organization=self.organization, email=email)
+        clead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=step,
+            status=lead_status,
+            next_execution_time=next_execution_time,
+            ooo_resume_at=ooo_resume_at,
+        )
+        return campaign, clead, step
+
+    def test_paused_campaign_skips_send_and_preserves_state(self):
+        due_at = timezone.now() - timedelta(minutes=2)
+        _, clead, step = self._make_lead(
+            'paused-camp@guard.test',
+            campaign_status='PAUSED',
+            lead_status='ACTIVE',
+            next_execution_time=due_at,
+        )
+        with patch('campaigns.tasks.send_gmail') as send_email:
+            send_email_step(clead.id, step.id)
+
+        send_email.assert_not_called()
+        clead.refresh_from_db()
+        self.assertEqual(clead.status, 'ACTIVE')
+        self.assertEqual(clead.next_execution_time, due_at)
+
+    def test_ooo_paused_lead_skips_send_and_preserves_ooo_fields(self):
+        resume_at = timezone.now() + timedelta(days=7)
+        _, clead, step = self._make_lead(
+            'ooo-lead@guard.test',
+            campaign_status='ACTIVE',
+            lead_status='PAUSED',
+            next_execution_time=resume_at,
+            ooo_resume_at=resume_at,
+        )
+        with patch('campaigns.tasks.send_gmail') as send_email:
+            send_email_step(clead.id, step.id)
+
+        send_email.assert_not_called()
+        clead.refresh_from_db()
+        self.assertEqual(clead.status, 'PAUSED')
+        self.assertEqual(clead.next_execution_time, resume_at)
+        self.assertEqual(clead.ooo_resume_at, resume_at)
+
+    def test_terminal_lead_statuses_skip_send_and_preserve_state(self):
+        due_at = timezone.now() - timedelta(minutes=5)
+        for terminal_status in ('REPLIED', 'BOUNCED', 'SKIPPED', 'FINISHED'):
+            with self.subTest(status=terminal_status):
+                _, clead, step = self._make_lead(
+                    f'{terminal_status.lower()}@guard.test',
+                    campaign_status='ACTIVE',
+                    lead_status=terminal_status,
+                    next_execution_time=due_at,
+                )
+                with patch('campaigns.tasks.send_gmail') as send_email:
+                    send_email_step(clead.id, step.id)
+
+                send_email.assert_not_called()
+                clead.refresh_from_db()
+                self.assertEqual(clead.status, terminal_status)
+                self.assertEqual(clead.next_execution_time, due_at)
+
+    def test_future_next_execution_time_skips_scheduled_send_but_allows_manual(self):
+        future_at = timezone.now() + timedelta(minutes=30)
+        _, clead, step = self._make_lead(
+            'future@guard.test',
+            campaign_status='ACTIVE',
+            lead_status='ACTIVE',
+            next_execution_time=future_at,
+        )
+        with patch('campaigns.tasks.send_gmail', return_value='msg-manual') as send_email:
+            send_email_step(clead.id, step.id)
+            send_email.assert_not_called()
+            clead.refresh_from_db()
+            self.assertEqual(clead.status, 'ACTIVE')
+            self.assertEqual(clead.next_execution_time, future_at)
+
+            send_email_step(clead.id, step.id, is_manual=True)
+            send_email.assert_called_once()
