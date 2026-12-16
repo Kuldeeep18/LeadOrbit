@@ -1644,11 +1644,11 @@ async function copyCampaignId() {
 
         async function incrementTemplateUsage(templateId) {
             try {
-                const template = emailTemplates.find(item => item.id === templateId);
+                // dataset ids are strings, template ids are numbers
+                const template = emailTemplates.find(item => String(item.id) === String(templateId));
                 if (!template) return;
-                const res = await fetchWithAuth(`/email-templates/${templateId}/`, {
-                    method: 'PATCH',
-                    body: JSON.stringify({ usage_count: (template.usage_count || 0) + 1 }),
+                const res = await fetchWithAuth(`/email-templates/${templateId}/use/`, {
+                    method: 'POST',
                     timeoutMs: 15000,
                 });
                 if (res.ok) {
