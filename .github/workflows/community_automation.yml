@@ -50,6 +50,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          LEADORBIT_ISSUE_HOLD_HOURS: "24"
           COMMENT_BODY: ${{ github.event.comment.body }}
         run: |
           python .github/scripts/community_automation.py \
@@ -91,6 +92,7 @@ jobs:
           LEADORBIT_ACTIVE_EPOCH: "2026-11-01T00:00:00Z"
           LEADORBIT_WORKFLOW_CUTOFF: "2026-11-27T14:35:00Z"
           LEADORBIT_MAX_PRS_PER_DAY: "2"
+          LEADORBIT_ISSUE_HOLD_HOURS: "24"
           LEADORBIT_REQUIRED_CHECKS: "backend-tests,frontend-checks"
           STARRED_USER: ${{ (github.event_name == 'watch' && github.event.action == 'started') && github.event.sender.login || '' }}
         run: |

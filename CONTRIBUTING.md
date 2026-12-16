@@ -14,6 +14,7 @@ We welcome contributions of all sizes, including bug fixes, documentation improv
 2. **Create a New Issue (or Claim an Existing One):**
    * **Create your own issue → submit a PR:** Spotted a genuine bug, missing test, documentation gap, or useful improvement not already covered? **Open a new issue yourself** using the Bug Report or Feature Request template (no duplicate or trivial spam issues), make sure you've **⭐ starred the repo**, and **submit a Pull Request right away** referencing `Closes #<issue-number>`. You don't need to wait for `/assign` when you authored the issue yourself.
    * **Claim an existing issue:** Browse open unassigned issues and comment `/assign` (optionally with your short implementation plan). Once your star is verified and you don't already have an active assigned issue, the bot assigns it to you (max **one assigned open issue at a time**).
+   * **24-hour (1-day) issue hold limit:** If an assigned issue is held for more than **24 hours** without opening a linked Pull Request (`Closes #<issue-number>`), the automation automatically unassigns it or reassigns it to another waiting contributor.
    * **Linked issue required:** Pull Requests without a linked open issue (`Closes #<issue-number>`) will not be merged.
 3. **Raise a Pull Request:** Branch from `main`, test your changes locally, push to your fork, and open a Pull Request linking `Closes #<issue-number>`.
 4. **Get Merged:**

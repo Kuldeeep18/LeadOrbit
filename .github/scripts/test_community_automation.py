@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 import sys
 
@@ -22,6 +23,7 @@ class FakeClient:
         merged_today=None,
         check_runs=None,
         workflow_runs=None,
+        issue_events=None,
         repo_owner="kuldeeep18",
     ):
         self._stargazers = {u.lower() for u in (stargazers or [])}
@@ -35,6 +37,7 @@ class FakeClient:
         self._merged_today = {k.lower(): v for k, v in (merged_today or {}).items()}
         self._check_runs = check_runs or {}
         self._workflow_runs = workflow_runs or {}
+        self._issue_events = issue_events or {}
         self._repo_owner = repo_owner.lower()
         self.assigned_calls = []
         self.unassigned_calls = []
@@ -64,11 +67,28 @@ class FakeClient:
     def get_open_assigned_issues(self, username):
         return self._open_assigned.get(username.lower(), [])
 
+    def get_open_issues(self):
+        return [i for i in self._issues.values() if i.get("state") == "open"]
+
+    def get_issue_events(self, issue_number):
+        return self._issue_events.get(issue_number, [])
+
     def assign_issue(self, issue_number, username):
         self.assigned_calls.append((issue_number, username))
+        issue = self._issues.get(issue_number)
+        if issue is not None:
+            assignees = issue.setdefault("assignees", [])
+            if not any((a.get("login") or "").lower() == username.lower() for a in assignees):
+                assignees.append({"login": username})
 
     def unassign_issue(self, issue_number, username):
         self.unassigned_calls.append((issue_number, username))
+        issue = self._issues.get(issue_number)
+        if issue is not None:
+            issue["assignees"] = [
+                a for a in issue.get("assignees", [])
+                if (a.get("login") or "").lower() != username.lower()
+            ]
 
     def post_comment(self, number, body):
         self.posted_comments.append((number, body))
@@ -182,6 +202,112 @@ class IssueCommentAutomationTests(unittest.TestCase):
         ca.handle_issue_comment(client, 747, "alice", "User", "/assign")
         self.assertEqual(client.assigned_calls, [])
         self.assertIn("one issue at a time", client.posted_comments[0][1])
+
+    def test_issue_held_under_24h_is_not_reassigned(self):
+        now = datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc)
+        client = FakeClient(
+            stargazers=["alice", "bob"],
+            issues={815: {"number": 815, "state": "open", "assignees": [{"login": "alice"}]}},
+            issue_events={
+                815: [{"event": "assigned", "assignee": {"login": "alice"}, "created_at": "2026-12-16T05:00:00Z"}]
+            },
+        )
+        ca.handle_issue_comment(client, 815, "bob", "User", "/assign", now=now)
+        self.assertEqual(client.unassigned_calls, [])
+        self.assertEqual(client.assigned_calls, [])
+        self.assertIn("already assigned to @alice", client.posted_comments[0][1])
+
+    def test_issue_held_over_24h_without_pr_is_reassigned_on_assign_request(self):
+        now = datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc)
+        client = FakeClient(
+            stargazers=["alice", "bob"],
+            issues={815: {"number": 815, "state": "open", "assignees": [{"login": "alice"}]}},
+            issue_events={
+                815: [{"event": "assigned", "assignee": {"login": "alice"}, "created_at": "2026-12-15T10:00:00Z"}]
+            },
+        )
+        ca.handle_issue_comment(client, 815, "bob", "User", "/assign", now=now)
+        self.assertEqual(client.unassigned_calls, [(815, "alice")])
+        self.assertEqual(client.assigned_calls, [(815, "bob")])
+        self.assertIn("@alice", client.posted_comments[0][1])
+        self.assertIn("You have been **assigned**", client.posted_comments[0][1])
+
+    def test_issue_held_over_24h_with_open_pr_keeps_original_assignee(self):
+        now = datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc)
+        client = FakeClient(
+            stargazers=["alice", "bob"],
+            issues={815: {"number": 815, "state": "open", "assignees": [{"login": "alice"}]}},
+            issue_events={
+                815: [{"event": "assigned", "assignee": {"login": "alice"}, "created_at": "2026-12-14T10:00:00Z"}]
+            },
+            open_prs=[{"number": 900, "title": "fix: decodeJwt", "author": {"login": "alice"}, "body": "Closes #815"}],
+        )
+        ca.handle_issue_comment(client, 815, "bob", "User", "/assign", now=now)
+        self.assertEqual(client.unassigned_calls, [])
+        self.assertEqual(client.assigned_calls, [])
+        self.assertIn("already assigned to @alice", client.posted_comments[0][1])
+
+    def test_issue_held_over_24h_unassigns_even_if_requester_not_starred(self):
+        now = datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc)
+        client = FakeClient(
+            stargazers=["alice"],
+            issues={815: {"number": 815, "state": "open", "assignees": [{"login": "alice"}]}},
+            issue_events={
+                815: [{"event": "assigned", "assignee": {"login": "alice"}, "created_at": "2026-12-15T10:00:00Z"}]
+            },
+        )
+        ca.handle_issue_comment(client, 815, "newuser", "User", "/assign", now=now)
+        self.assertEqual(client.unassigned_calls, [(815, "alice")])
+        self.assertEqual(client.assigned_calls, [])
+        self.assertTrue(any("unassigned" in body for _, body in client.posted_comments))
+        self.assertTrue(any("Repository Star Required" in body for _, body in client.posted_comments))
+
+    def test_sweep_releases_stale_issue_and_reassigns_waiting_stargazer(self):
+        now = datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc)
+        client = FakeClient(
+            stargazers=["alice", "bob"],
+            issues={
+                815: {"number": 815, "state": "open", "assignees": [{"login": "alice"}]},
+                816: {"number": 816, "state": "open", "assignees": [{"login": "carol"}]},
+                817: {"number": 817, "state": "open", "assignees": [{"login": "dave"}]},
+            },
+            issue_events={
+                815: [{"event": "assigned", "assignee": {"login": "alice"}, "created_at": "2026-12-15T12:00:00Z"}],
+                816: [{"event": "assigned", "assignee": {"login": "carol"}, "created_at": "2026-12-15T12:00:00Z"}],
+                817: [{"event": "assigned", "assignee": {"login": "dave"}, "created_at": "2026-12-14T12:00:00Z"}],
+            },
+            comments={
+                815: [
+                    {"user": {"login": "bob", "type": "User"}, "body": "/assign", "created_at": "2026-12-16T01:00:00Z"},
+                ],
+                816: [],
+                817: [],
+            },
+            open_prs=[{"number": 901, "title": "fix: guard send_email_step (#817)", "author": {"login": "dave"}, "body": ""}],
+        )
+        released, reassigned = ca.release_stale_issue_assignments(client, open_prs=client.get_open_prs(), now=now)
+        self.assertEqual((released, reassigned), (2, 1))
+        self.assertEqual(client.unassigned_calls, [(815, "alice"), (816, "carol")])
+        self.assertEqual(client.assigned_calls, [(815, "bob")])
+        self.assertIn("You have been **assigned**", client.posted_comments[0][1])
+        self.assertIn("has been **unassigned**", client.posted_comments[1][1])
+
+    def test_stale_detection_falls_back_to_assigned_marker_comment_timestamp(self):
+        now = datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc)
+        client = FakeClient(
+            stargazers=["alice", "bob"],
+            issues={818: {"number": 818, "state": "open", "assignees": [{"login": "alice"}]}},
+            comments={
+                818: [{
+                    "user": {"login": "github-actions[bot]", "type": "Bot"},
+                    "body": "<!-- leadorbit-bot:assigned:@alice -->\nAssigned!",
+                    "created_at": "2026-12-15T10:00:00Z",
+                }],
+            },
+        )
+        released, reassigned = ca.release_stale_issue_assignments(client, open_prs=[], now=now)
+        self.assertEqual((released, reassigned), (1, 0))
+        self.assertEqual(client.unassigned_calls, [(818, "alice")])
 
 
 class PrAutomationTests(unittest.TestCase):

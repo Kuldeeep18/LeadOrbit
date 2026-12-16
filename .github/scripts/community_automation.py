@@ -8,8 +8,9 @@ Enforces repository contribution rules for Winter of Code Social (WoCS):
    - Fast auto-assignment when a user requests assignment (/assign, assign/, /claim, etc.),
      provided:
        * They have starred the repository.
-       * The issue is open and unassigned.
+       * The issue is open and unassigned (or held > 24h with no open linked PR).
        * They do not already have another open assigned issue (1 issue at a time).
+   - Releases/reassigns open issues held >= ISSUE_HOLD_TIMEOUT_HOURS (24h) without an open linked PR.
 2. Pull requests:
    - Evaluates open PRs created on or after ACTIVE_EPOCH_ISO (2026-11-01T00:00:00Z).
    - Verifies author starred the repository (posts a reminder once if not).
@@ -23,7 +24,7 @@ Enforces repository contribution rules for Winter of Code Social (WoCS):
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
@@ -37,6 +38,7 @@ DEFAULT_REPO = os.environ.get("GITHUB_REPOSITORY", "Kuldeeep18/LeadOrbit")
 ACTIVE_EPOCH_ISO = os.environ.get("LEADORBIT_ACTIVE_EPOCH", "2026-11-01T00:00:00Z")
 WORKFLOW_CUTOFF_ISO = os.environ.get("LEADORBIT_WORKFLOW_CUTOFF", "2026-11-27T14:35:00Z")
 MAX_MERGES_PER_DAY = int(os.environ.get("LEADORBIT_MAX_PRS_PER_DAY", "2"))
+ISSUE_HOLD_TIMEOUT_HOURS = int(os.environ.get("LEADORBIT_ISSUE_HOLD_HOURS", "24"))
 REQUIRED_CI_CHECK_NAMES = tuple(
     name.strip()
     for name in os.environ.get("LEADORBIT_REQUIRED_CHECKS", "backend-tests,frontend-checks").split(",")
@@ -179,6 +181,17 @@ class GitHubClient:
     def get_open_assigned_issues(self, username: str) -> list[dict[str, Any]]:
         items = self.api_json(f"repos/{self.repo}/issues?state=open&assignee={username}&per_page=100") or []
         return [item for item in items if "pull_request" not in item]
+
+    def get_open_issues(self) -> list[dict[str, Any]]:
+        items = self.api_json(f"repos/{self.repo}/issues?state=open&per_page=100", paginate=True) or []
+        return [item for item in items if isinstance(item, dict) and "pull_request" not in item]
+
+    def get_issue_events(self, issue_number: int) -> list[dict[str, Any]]:
+        try:
+            data = self.api_json(f"repos/{self.repo}/issues/{issue_number}/events", paginate=True)
+            return data if isinstance(data, list) else []
+        except RuntimeError:
+            return []
 
     def assign_issue(self, issue_number: int, username: str) -> None:
         if self.dry_run:
@@ -329,6 +342,234 @@ def has_comment_marker(comments: list[dict[str, Any]], marker: str) -> bool:
     return any(marker in (c.get("body") or "") for c in comments)
 
 
+def parse_iso_datetime(value: str | None) -> datetime | None:
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def get_issue_assigned_at(
+    client: Any,
+    issue: dict[str, Any],
+    assignee: str,
+    comments: list[dict[str, Any]],
+) -> datetime | None:
+    """Return the latest assignment UTC timestamp for `assignee` on `issue`."""
+    target = assignee.lower()
+    issue_num = issue["number"]
+
+    events = client.get_issue_events(issue_num)
+    latest_event_ts: datetime | None = None
+    for event in events:
+        if event.get("event") != "assigned":
+            continue
+        ev_user = ((event.get("assignee") or {}).get("login") or "").lower()
+        if ev_user != target:
+            continue
+        ts = parse_iso_datetime(event.get("created_at"))
+        if ts and (latest_event_ts is None or ts > latest_event_ts):
+            latest_event_ts = ts
+    if latest_event_ts is not None:
+        return latest_event_ts
+
+    # Fallback to our assignment bot marker comment timestamp when events are unavailable.
+    marker = f"<!-- leadorbit-bot:assigned:@{target} -->"
+    latest_comment_ts: datetime | None = None
+    for comment in comments:
+        if marker not in (comment.get("body") or ""):
+            continue
+        ts = parse_iso_datetime(comment.get("created_at"))
+        if ts and (latest_comment_ts is None or ts > latest_comment_ts):
+            latest_comment_ts = ts
+    return latest_comment_ts
+
+
+def assignee_has_open_pr_for_issue(
+    open_prs: list[dict[str, Any]],
+    issue_number: int,
+    username: str,
+) -> bool:
+    """True when `username` has an open PR explicitly linking `issue_number`."""
+    target = username.lower()
+    for pr in open_prs:
+        author = ((pr.get("author") or {}).get("login") or "").lower()
+        if author != target:
+            continue
+        linked = extract_linked_issue_numbers(pr.get("body") or "", pr.get("title") or "")
+        if issue_number in linked:
+            return True
+    return False
+
+
+def find_stale_assignees(
+    client: Any,
+    issue: dict[str, Any],
+    comments: list[dict[str, Any]],
+    open_prs: list[dict[str, Any]],
+    *,
+    now: datetime | None = None,
+    hold_hours: int = ISSUE_HOLD_TIMEOUT_HOURS,
+) -> tuple[list[str], datetime | None]:
+    """Return (stale_assignee_logins, latest_stale_assigned_at) when hold_hours elapsed without an open PR."""
+    if hold_hours <= 0:
+        return [], None
+    now = now or datetime.now(timezone.utc)
+    issue_num = issue["number"]
+    cutoff = timedelta(hours=hold_hours)
+
+    stale: list[str] = []
+    latest_stale_at: datetime | None = None
+    for assignee in issue.get("assignees", []):
+        login = (assignee.get("login") or "").strip()
+        if not login:
+            continue
+        if assignee_has_open_pr_for_issue(open_prs, issue_num, login):
+            continue
+        assigned_at = get_issue_assigned_at(client, issue, login, comments)
+        if assigned_at is None:
+            continue
+        if now - assigned_at >= cutoff:
+            stale.append(login)
+            if latest_stale_at is None or assigned_at > latest_stale_at:
+                latest_stale_at = assigned_at
+    return stale, latest_stale_at
+
+
+def _build_assigned_comment(issue_number: int, username: str, *, previous_holders: list[str] | None = None) -> str:
+    marker = f"<!-- leadorbit-bot:assigned:@{username.lower()} -->"
+    handoff_note = ""
+    if previous_holders:
+        prev_mentions = ", ".join(f"@{u}" for u in previous_holders)
+        handoff_note = (
+            f"*(Released after being held over {ISSUE_HOLD_TIMEOUT_HOURS}h without an open PR by {prev_mentions}.)*\n\n"
+        )
+    return (
+        f"{marker}\n"
+        f"Hi @{username} 👋\n\n"
+        f"{handoff_note}"
+        "You have been **assigned** to this issue! ✅ (Repository ⭐ star verified — thank you!)\n\n"
+        "Before opening your Pull Request:\n"
+        "- 🍴 Work on a dedicated branch from your fork (never commit directly to `main`)\n"
+        "- 🧪 Test your changes locally and verify every line yourself (no purely automated/AI-dumped PRs)\n"
+        f"- 🔗 Include `Closes #{issue_number}` in your PR description\n"
+        f"- ⏳ Submit a PR within **{ISSUE_HOLD_TIMEOUT_HOURS} hours** (1 day), otherwise the issue may be reassigned to another contributor\n"
+        "- ⏱️ Note our **max 2 PRs merged per day** limit per contributor\n\n"
+        "Happy coding! 🚀"
+    )
+
+
+def _post_stale_unassigned_comment(
+    client: Any,
+    issue_number: int,
+    stale_logins: list[str],
+    *,
+    hold_hours: int = ISSUE_HOLD_TIMEOUT_HOURS,
+    open_for_assign: bool = False,
+) -> None:
+    prev_mentions = ", ".join(f"@{u}" for u in stale_logins)
+    suffix = (
+        "\n\nAny stargazer without another active issue can comment `/assign` to pick it up!"
+        if open_for_assign
+        else ""
+    )
+    client.post_comment(
+        issue_number,
+        f"<!-- leadorbit-bot:stale-unassigned:{issue_number} -->\n"
+        f"Hi {prev_mentions} 👋 — this issue was held for over **{hold_hours} hours** (1 day) without an open linked PR, "
+        f"so it has been **unassigned** to keep issues moving.{suffix}",
+    )
+
+
+def _find_waiting_eligible_requester(
+    client: Any,
+    issue_number: int,
+    comments: list[dict[str, Any]],
+    *,
+    after: datetime | None,
+    exclude_users: set[str],
+) -> str | None:
+    """Return earliest waiting stargazer who asked to work on this issue after `after` and has no other open issue."""
+    for comment in comments:
+        user = comment.get("user") or {}
+        login = (user.get("login") or "").strip()
+        user_type = user.get("type") or "User"
+        if is_bot_user(login, user_type) or login.lower() == client._repo_owner:
+            continue
+        if login.lower() in exclude_users:
+            continue
+        ts = parse_iso_datetime(comment.get("created_at"))
+        if after is not None and ts is not None and ts <= after:
+            continue
+        if not wants_issue_assignment(comment.get("body") or ""):
+            continue
+        if not client.is_stargazer(login):
+            continue
+        other_assigned = [i for i in client.get_open_assigned_issues(login) if i.get("number") != issue_number]
+        if other_assigned:
+            continue
+        return login
+    return None
+
+
+def release_stale_issue_assignments(
+    client: Any,
+    *,
+    open_prs: list[dict[str, Any]] | None = None,
+    now: datetime | None = None,
+    hold_hours: int = ISSUE_HOLD_TIMEOUT_HOURS,
+) -> tuple[int, int]:
+    """Unassign issues held >= hold_hours without an open PR, and assign to the next eligible requester if waiting."""
+    if hold_hours <= 0:
+        return 0, 0
+    now = now or datetime.now(timezone.utc)
+    assigned_issues = [i for i in client.get_open_issues() if i.get("assignees")]
+    if not assigned_issues:
+        return 0, 0
+
+    if open_prs is None:
+        open_prs = client.get_open_prs(limit=200)
+
+    released_count = 0
+    reassigned_count = 0
+    for issue in sorted(assigned_issues, key=lambda item: item.get("number", 0)):
+        num = issue["number"]
+        assignees = [a.get("login", "") for a in issue.get("assignees", []) if a.get("login")]
+        comments = client.get_issue_comments(num)
+        stale_logins, latest_stale_at = find_stale_assignees(
+            client, issue, comments, open_prs, now=now, hold_hours=hold_hours,
+        )
+        if not stale_logins or len(stale_logins) < len(assignees):
+            continue
+
+        for login in stale_logins:
+            client.unassign_issue(num, login)
+        released_count += 1
+
+        next_member = _find_waiting_eligible_requester(
+            client,
+            num,
+            comments,
+            after=latest_stale_at,
+            exclude_users={u.lower() for u in stale_logins},
+        )
+        if next_member:
+            client.assign_issue(num, next_member)
+            client.post_comment(num, _build_assigned_comment(num, next_member, previous_holders=stale_logins))
+            reassigned_count += 1
+        else:
+            _post_stale_unassigned_comment(client, num, stale_logins, hold_hours=hold_hours, open_for_assign=True)
+    return released_count, reassigned_count
+
+
 def evaluate_ci_checks(
     check_runs: list[dict[str, Any]],
     required_checks: tuple[str, ...] = REQUIRED_CI_CHECK_NAMES,
@@ -361,7 +602,15 @@ def evaluate_ci_checks(
     return True, "All CI checks passed."
 
 
-def handle_issue_comment(client: GitHubClient, issue_number: int, commenter: str, commenter_type: str, comment_body: str) -> None:
+def handle_issue_comment(
+    client: GitHubClient,
+    issue_number: int,
+    commenter: str,
+    commenter_type: str,
+    comment_body: str,
+    *,
+    now: datetime | None = None,
+) -> None:
     if is_bot_user(commenter, commenter_type):
         print(f"Skipping bot comment by @{commenter}.")
         return
@@ -427,19 +676,31 @@ def handle_issue_comment(client: GitHubClient, issue_number: int, commenter: str
         print(f"@{commenter} is already assigned to #{issue_number}.")
         return
 
+    previous_holders: list[str] = []
     if assignees:
-        marker = f"<!-- leadorbit-bot:already-assigned:@{commenter.lower()} -->"
-        if not has_comment_marker(comments, marker):
-            assignee_list = ", ".join(f"@{a}" for a in assignees)
-            client.post_comment(
-                issue_number,
-                f"{marker}\n"
-                f"Hi @{commenter} 👋 — this issue is already assigned to {assignee_list}. "
-                "Please pick another open unassigned issue so everyone has a fair chance to contribute!",
-            )
-        return
+        open_prs = client.get_open_prs(limit=200)
+        stale_logins, _ = find_stale_assignees(client, issue, comments, open_prs, now=now)
+        if stale_logins and len(stale_logins) == len(assignees):
+            for login in stale_logins:
+                client.unassign_issue(issue_number, login)
+            previous_holders = stale_logins
+            assignees = []
+        else:
+            marker = f"<!-- leadorbit-bot:already-assigned:@{commenter.lower()} -->"
+            if not has_comment_marker(comments, marker):
+                assignee_list = ", ".join(f"@{a}" for a in assignees)
+                client.post_comment(
+                    issue_number,
+                    f"{marker}\n"
+                    f"Hi @{commenter} 👋 — this issue is already assigned to {assignee_list}. "
+                    f"Please pick another open unassigned issue so everyone has a fair chance to contribute! "
+                    f"(Assigned issues held over **{ISSUE_HOLD_TIMEOUT_HOURS} hours** without an open PR are automatically released.)",
+                )
+            return
 
     if not is_starred:
+        if previous_holders:
+            _post_stale_unassigned_comment(client, issue_number, previous_holders)
         marker = f"<!-- leadorbit-bot:star-to-assign:@{commenter.lower()} -->"
         if not has_comment_marker(comments, marker):
             client.post_comment(
@@ -456,6 +717,8 @@ def handle_issue_comment(client: GitHubClient, issue_number: int, commenter: str
 
     open_assigned = [i for i in client.get_open_assigned_issues(commenter) if i.get("number") != issue_number]
     if open_assigned:
+        if previous_holders:
+            _post_stale_unassigned_comment(client, issue_number, previous_holders)
         marker = f"<!-- leadorbit-bot:one-issue-limit:@{commenter.lower()} -->"
         if not has_comment_marker(comments, marker):
             existing_nums = ", ".join(f"#{i['number']}" for i in open_assigned[:3])
@@ -471,18 +734,10 @@ def handle_issue_comment(client: GitHubClient, issue_number: int, commenter: str
     # Eligible! Assign immediately.
     client.assign_issue(issue_number, commenter)
     assigned_marker = f"<!-- leadorbit-bot:assigned:@{commenter.lower()} -->"
-    if not has_comment_marker(comments, assigned_marker):
+    if previous_holders or not has_comment_marker(comments, assigned_marker):
         client.post_comment(
             issue_number,
-            f"{assigned_marker}\n"
-            f"Hi @{commenter} 👋\n\n"
-            "You have been **assigned** to this issue! ✅ (Repository ⭐ star verified — thank you!)\n\n"
-            "Before opening your Pull Request:\n"
-            "- 🍴 Work on a dedicated branch from your fork (never commit directly to `main`)\n"
-            "- 🧪 Test your changes locally and verify every line yourself (no purely automated/AI-dumped PRs)\n"
-            f"- 🔗 Include `Closes #{issue_number}` in your PR description\n"
-            "- ⏱️ Note our **max 2 PRs merged per day** limit per contributor\n\n"
-            "Happy coding! 🚀",
+            _build_assigned_comment(issue_number, commenter, previous_holders=previous_holders or None),
         )
 
 
@@ -815,8 +1070,10 @@ def main() -> int:
         print(f"Processed PR #{args.pr}; merged={merged}")
         return 0
 
+    open_prs = client.get_open_prs(limit=200)
+    released, reassigned = release_stale_issue_assignments(client, open_prs=open_prs)
     merged = process_open_prs(client, pr_number=None)
-    print(f"Sweep complete; merged={merged} PR(s).")
+    print(f"Sweep complete; released={released}, reassigned={reassigned}, merged={merged} PR(s).")
     return 0
 
 
