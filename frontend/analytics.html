@@ -367,6 +367,7 @@
                     EMAIL: 0,
                     LINKEDIN: 0,
                     SMS: 0,
+                    CALL: 0,
                     WHATSAPP: 0,
                     WAIT: 0,
                     MANUAL: 0,
@@ -386,13 +387,14 @@
                 channelChart = new Chart(document.getElementById('channelChart'), {
                     type: 'bar',
                     data: {
-                        labels: ['Email', 'LinkedIn', 'SMS', 'WhatsApp', 'Wait', 'Manual', 'Open', 'Reply', 'Click'],
+                        labels: ['Email', 'LinkedIn', 'SMS', 'Phone Call', 'WhatsApp', 'Wait', 'Manual', 'Open', 'Reply', 'Click'],
                         datasets: [{
                             label: 'Steps',
                             data: [
                                 channelCounts.EMAIL,
                                 channelCounts.LINKEDIN,
                                 channelCounts.SMS,
+                                channelCounts.CALL,
                                 channelCounts.WHATSAPP,
                                 channelCounts.WAIT,
                                 channelCounts.MANUAL,
@@ -401,7 +403,7 @@
                                 channelCounts.CONDITION_CLICK,
                             ],
                             backgroundColor: [
-                                '#0d6efd', '#0a66c2', '#16a34a', '#25d366', '#94a3b8',
+                                '#0d6efd', '#0a66c2', '#16a34a', '#f97316', '#25d366', '#94a3b8',
                                 '#64748b', '#14b8a6', '#f59e0b', '#ef4444'
                             ],
                             borderRadius: 6,
