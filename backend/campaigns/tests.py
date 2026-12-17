@@ -3463,15 +3463,42 @@ class ConnectedAccountTestConnectionTests(APITestCase):
             email='smtp@example.com',
             password='password123',
             organization=self.org,
+            role='MANAGER',
+        )
+        self.member = User.objects.create_user(
+            email='member-smtp@example.com',
+            password='password123',
+            organization=self.org,
+            role='MEMBER',
         )
         self.client.force_authenticate(user=self.user)
 
-    def test_connection_success_and_failure(self):
+    def test_member_forbidden_on_test_connection(self):
+        self.client.force_authenticate(user=self.member)
+        res = self.client.post(
+            '/api/v1/connected-accounts/test-connection/',
+            {'smtp_host': 'smtp.example.com'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, 403)
+
+    def test_ssrf_hosts_rejected(self):
+        for unsafe_host in ('127.0.0.1', '169.254.169.254', 'localhost'):
+            res = self.client.post(
+                '/api/v1/connected-accounts/test-connection/',
+                {'smtp_host': unsafe_host},
+                format='json',
+            )
+            self.assertEqual(res.status_code, 400)
+            self.assertFalse(res.data['ok'])
+
+    def test_connection_success_and_sanitized_failure(self):
         from unittest.mock import MagicMock, patch
 
         mock_smtp = MagicMock()
         mock_imap = MagicMock()
-        with patch('campaigns.mailbox_service._connect_smtp', return_value=mock_smtp), \
+        with patch('campaigns.views._validate_public_mail_host', return_value=None), \
+             patch('campaigns.mailbox_service._connect_smtp', return_value=mock_smtp), \
              patch('campaigns.mailbox_service._connect_imap', return_value=mock_imap):
             res = self.client.post(
                 '/api/v1/connected-accounts/test-connection/',
@@ -3492,7 +3519,8 @@ class ConnectedAccountTestConnectionTests(APITestCase):
         self.assertEqual(res.data['smtp'], 'connected')
         self.assertEqual(res.data['imap'], 'connected')
 
-        with patch('campaigns.mailbox_service._connect_smtp', side_effect=RuntimeError('Auth failed')):
+        with patch('campaigns.views._validate_public_mail_host', return_value=None), \
+             patch('campaigns.mailbox_service._connect_smtp', side_effect=RuntimeError('secret internal banner')):
             fail_res = self.client.post(
                 '/api/v1/connected-accounts/test-connection/',
                 {'smtp_host': 'smtp.example.com'},
@@ -3500,6 +3528,7 @@ class ConnectedAccountTestConnectionTests(APITestCase):
             )
         self.assertEqual(fail_res.status_code, 400)
         self.assertFalse(fail_res.data['ok'])
+        self.assertNotIn('secret internal banner', fail_res.data['detail'])
 
 
 class DashboardAnalyticsTimeSeriesTests(APITestCase):
@@ -3926,3 +3955,126 @@ class SendEmailStepStateAndDueGuardsTests(APITestCase):
 
             send_email_step(clead.id, step.id, is_manual=True)
             send_email.assert_called_once()
+
+
+class NativeOpenTrackingTests(APITestCase):
+    def setUp(self):
+        from tenants.models import Organization
+        from leads.models import Lead
+        from campaigns.models import Campaign, CampaignLead, SequenceStep
+
+        self.org = Organization.objects.create(
+            name='Open Org',
+            custom_tracking_domain='track.openorg.test',
+            custom_tracking_domain_verified=True,
+        )
+        self.other_org = Organization.objects.create(
+            name='Other Open Org',
+            custom_tracking_domain='track.other.test',
+            custom_tracking_domain_verified=True,
+        )
+        self.lead = Lead.objects.create(organization=self.org, email='open@example.com')
+        self.campaign = Campaign.objects.create(
+            organization=self.org,
+            name='Open Camp',
+            status='ACTIVE',
+            settings={'track_opens': True},
+        )
+        self.step = SequenceStep.objects.create(
+            organization=self.org,
+            campaign=self.campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hi',
+            template_body='Hello world',
+        )
+        self.clead = CampaignLead.objects.create(
+            organization=self.org,
+            campaign=self.campaign,
+            lead=self.lead,
+            current_step=self.step,
+        )
+
+    def test_open_token_roundtrip_and_invalid(self):
+        from campaigns.utils import generate_open_token, read_open_token
+        token = generate_open_token(self.clead.id, self.step.id)
+        self.assertEqual(read_open_token(token), (str(self.clead.id), str(self.step.id)))
+        self.assertIsNone(read_open_token('tampered-token'))
+
+    def test_pixel_injection_respects_track_opens_and_custom_domain(self):
+        from campaigns.tasks import inject_open_tracking_pixel
+        html = '<html><body><p>Hello</p></body></html>'
+        injected = inject_open_tracking_pixel(html, self.clead.id, self.step.id, organization=self.org)
+        self.assertIn('https://track.openorg.test/api/v1/opens/track/?t=', injected)
+        self.assertIn('width="1" height="1"', injected)
+
+    def test_open_tracking_endpoint_gif_and_recording(self):
+        from campaigns.utils import generate_open_token
+        token = generate_open_token(self.clead.id, self.step.id)
+        res = self.client.get(f'/api/v1/opens/track/?t={token}')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res['Content-Type'], 'image/gif')
+        self.assertEqual(res['Cache-Control'], 'no-store, no-cache, must-revalidate, private')
+        self.assertTrue(res.content.startswith(b'GIF89a'))
+
+        self.clead.refresh_from_db()
+        self.campaign.refresh_from_db()
+        self.assertIsNotNone(self.clead.last_opened_at)
+        self.assertGreaterEqual(self.campaign.open_count, 1)
+
+    def test_open_tracking_custom_domain_tenant_isolation(self):
+        from campaigns.utils import generate_open_token
+        token = generate_open_token(self.clead.id, self.step.id)
+        res = self.client.get(
+            f'/o/?t={token}',
+            HTTP_HOST='track.other.test',
+        )
+        self.assertEqual(res.status_code, 200)
+        self.clead.refresh_from_db()
+        self.assertIsNone(self.clead.last_opened_at)
+
+
+class EmailTemplateUseEndpointTests(APITestCase):
+    def setUp(self):
+        from campaigns.models import EmailTemplate
+
+        self.org = Organization.objects.create(name='Template Org')
+        self.other_org = Organization.objects.create(name='Other Template Org')
+        self.user = User.objects.create_user(
+            email='templates@orga.test', password='testpass123',
+            organization=self.org, role='MEMBER', is_email_verified=True,
+        )
+        self.template = EmailTemplate.objects.create(
+            organization=self.org, name='Intro', subject='Hi', body='Body', usage_count=3,
+        )
+        self.other_template = EmailTemplate.objects.create(
+            organization=self.other_org, name='Theirs', subject='Hi', body='Body', usage_count=7,
+        )
+        self.client.force_authenticate(user=self.user)
+
+    def test_use_increments_usage_count_and_returns_template(self):
+        res = self.client.post(f'/api/v1/email-templates/{self.template.id}/use/')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data['usage_count'], 4)
+        self.template.refresh_from_db()
+        self.assertEqual(self.template.usage_count, 4)
+
+    def test_use_increments_from_db_value_not_stale_client_count(self):
+        type(self.template).objects.filter(pk=self.template.pk).update(usage_count=10)
+        res = self.client.post(f'/api/v1/email-templates/{self.template.id}/use/')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data['usage_count'], 11)
+
+    def test_use_is_scoped_to_own_organization(self):
+        res = self.client.post(f'/api/v1/email-templates/{self.other_template.id}/use/')
+        self.assertEqual(res.status_code, 404)
+        self.other_template.refresh_from_db()
+        self.assertEqual(self.other_template.usage_count, 7)
+
+    def test_use_requires_authentication(self):
+        self.client.force_authenticate(user=None)
+        res = self.client.post(f'/api/v1/email-templates/{self.template.id}/use/')
+        self.assertIn(res.status_code, (401, 403))
+        self.template.refresh_from_db()
+        self.assertEqual(self.template.usage_count, 3)

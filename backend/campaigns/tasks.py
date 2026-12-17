@@ -15,7 +15,7 @@ from celery import shared_task
 from django.conf import settings as django_settings
 from django.core.cache import cache
 from django.db import transaction
-from django.db.models import F, Q
+from django.db.models import Exists, F, OuterRef, Q
 from django.utils import timezone
 
 from .ai import analyze_reply, classify_reply, personalize_email
@@ -42,7 +42,7 @@ from .models import (
     MailboxDailySendCount,
     SequenceStep,
 )
-from .utils import generate_click_token
+from .utils import generate_click_token, generate_open_token
 from leads.models import BlockedDomain, normalize_domain
 from tenants.models import Organization
 
@@ -773,6 +773,34 @@ def _campaign_tracking_enabled(campaign, setting_name):
     return bool(settings.get(setting_name, True))
 
 
+def _resolve_tracking_base_url(organization=None):
+    if (
+        organization is not None
+        and getattr(organization, 'custom_tracking_domain', None)
+        and getattr(organization, 'custom_tracking_domain_verified', False)
+    ):
+        return f"https://{organization.custom_tracking_domain}"
+    return getattr(django_settings, 'BACKEND_BASE_URL', 'http://127.0.0.1:8000').rstrip('/')
+
+
+def inject_open_tracking_pixel(html_body, campaign_lead_id, step_id, organization=None):
+    """Inject a 1x1 invisible open-tracking pixel into an HTML email body."""
+    if not html_body:
+        return html_body
+
+    base_url = _resolve_tracking_base_url(organization=organization)
+    query = urllib.parse.urlencode({'t': generate_open_token(campaign_lead_id, step_id)})
+    pixel_url = f"{base_url}/api/v1/opens/track/?{query}"
+    pixel_tag = (
+        f'<img src="{pixel_url}" alt="" width="1" height="1" '
+        'style="display:none;width:1px;height:1px;border:0;" />'
+    )
+    if '</body>' in html_body.lower():
+        idx = html_body.lower().rfind('</body>')
+        return html_body[:idx] + pixel_tag + html_body[idx:]
+    return html_body + pixel_tag
+
+
 def rewrite_email_links(html_body, campaign_lead_id, step_id, organization=None):
     """
     Parses the email body, finds all anchor tags, and replaces the href
@@ -967,17 +995,21 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
 
         # Atomic guard: claim this send by nullifying next_execution_time only while
         # the campaign and lead remain active and (for scheduled runs) due.
+        # Check campaign status via Exists so lead predicates stay on the updated row.
         claim_filters = {
             'id': campaign_lead_id,
             'current_step_id': step_id,
-            'campaign__status': 'ACTIVE',
             'status__in': ['ENROLLED', 'ACTIVE'],
             'next_execution_time__isnull': False,
         }
         if not is_manual:
             claim_filters['next_execution_time__lte'] = now
 
-        claimed = CampaignLead.objects.filter(**claim_filters).update(next_execution_time=None)
+        claimed = (
+            CampaignLead.objects.filter(**claim_filters)
+            .filter(Exists(Campaign.objects.filter(pk=OuterRef('campaign_id'), status='ACTIVE')))
+            .update(next_execution_time=None)
+        )
         if not claimed:
             logger.info(
                 f"Skipping duplicate or ineligible send for {clead.lead.email} on step {step.step_order}"
@@ -986,8 +1018,9 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
 
         organization = clead.campaign.organization
         account = clead.campaign.connected_account
-        if not _reserve_campaign_send(organization, account, now.date()):
-            clead.next_execution_time = _start_of_next_day(now)
+        quota_now = timezone.now()
+        if not _reserve_campaign_send(organization, account, quota_now.date()):
+            clead.next_execution_time = _start_of_next_day(quota_now)
             clead.save(update_fields=['next_execution_time'])
             logger.info(
                 f"Organization or mailbox daily send limit reached; "
@@ -1001,6 +1034,8 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
             body = plain_text_to_html(body)
             if _campaign_tracking_enabled(clead.campaign, 'track_clicks'):
                 body = rewrite_email_links(body, campaign_lead_id, step_id, organization=clead.organization)
+            if _campaign_tracking_enabled(clead.campaign, 'track_opens'):
+                body = inject_open_tracking_pixel(body, campaign_lead_id, step_id, organization=clead.organization)
 
             if account:
                 history = clead.message_ids()
@@ -1044,7 +1079,7 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                 logger.info(f"Mock SENDING EMAIL to {clead.lead.email} | Subject: {subject}")
         except Exception as send_err:
             logger.error(f"Email send failed for {clead.lead.email}: {send_err}")
-            _release_campaign_send(organization, account, now.date())
+            _release_campaign_send(organization, account, quota_now.date())
             clead.next_execution_time = timezone.now() + timedelta(minutes=15)
             clead.save(update_fields=['next_execution_time'])
             return

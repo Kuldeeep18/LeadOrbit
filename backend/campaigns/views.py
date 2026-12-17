@@ -6,7 +6,7 @@ from datetime import timedelta
 from html import escape
 
 from django.core.exceptions import ValidationError
-from django.db.models import BooleanField, ExpressionWrapper, Q
+from django.db.models import BooleanField, ExpressionWrapper, F, Q
 from django.http import HttpResponseRedirect, HttpResponseBadRequest
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -14,7 +14,7 @@ from django.views.decorators.http import require_http_methods
 
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
-from users.permissions import IsEmailVerified
+from users.permissions import IsEmailVerified, IsOrgManager
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
@@ -85,6 +85,7 @@ class CampaignViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         serializer.save(organization=self.request.user.organization)
+
 
     @action(detail=True, methods=['post'])
     def enroll(self, request, pk=None):
@@ -426,6 +427,18 @@ class EmailTemplateViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         serializer.save(organization=self.request.user.organization)
+
+    @action(detail=True, methods=['post'])
+    def use(self, request, pk=None):
+        # Atomic increment so concurrent inserts can't lose an update the
+        # way a client-calculated usage_count + 1 PATCH could. get_object()
+        # goes through get_queryset(), so other orgs' templates 404.
+        template = self.get_object()
+        EmailTemplate.objects.filter(pk=template.pk).update(
+            usage_count=F('usage_count') + 1
+        )
+        template.refresh_from_db(fields=['usage_count'])
+        return Response(self.get_serializer(template).data)
 
 from rest_framework.views import APIView
 from django.utils import timezone
@@ -914,9 +927,42 @@ class ClickTrackingView(APIView):
         return HttpResponse(html, content_type='text/html')
 
 
+def _validate_public_mail_host(host, port):
+    """Reject loopback, private, link-local, and non-global hosts to prevent SSRF."""
+    import ipaddress
+    import socket
+
+    cleaned = (host or '').strip().lower().rstrip('.')
+    if not cleaned or cleaned in ('localhost', 'ip6-localhost') or cleaned.endswith(('.localhost', '.local', '.internal')):
+        raise ValueError('Unsafe or private mail host is not allowed.')
+
+    try:
+        ip_obj = ipaddress.ip_address(cleaned.strip('[]'))
+        if not ip_obj.is_global:
+            raise ValueError('Unsafe or private mail host is not allowed.')
+        return
+    except ValueError as exc:
+        if 'Unsafe or private' in str(exc):
+            raise
+
+    try:
+        addr_info = socket.getaddrinfo(cleaned, port, type=socket.SOCK_STREAM)
+    except OSError:
+        raise ValueError('Could not resolve mail host.')
+
+    if not addr_info:
+        raise ValueError('Could not resolve mail host.')
+
+    for _, _, _, _, sockaddr in addr_info:
+        ip_str = sockaddr[0].split('%')[0]
+        ip_obj = ipaddress.ip_address(ip_str)
+        if not ip_obj.is_global:
+            raise ValueError('Unsafe or private mail host is not allowed.')
+
+
 class ConnectedAccountTestConnectionView(APIView):
     """POST /api/v1/connected-accounts/test-connection/ — Verify SMTP/IMAP credentials."""
-    permission_classes = [IsAuthenticated, IsEmailVerified]
+    permission_classes = [IsAuthenticated, IsEmailVerified, IsOrgManager]
 
     def post(self, request):
         from types import SimpleNamespace
@@ -952,6 +998,17 @@ class ConnectedAccountTestConnectionView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        imap_host = str(data.get('imap_host') or '').strip()
+        try:
+            _validate_public_mail_host(smtp_host, smtp_port)
+            if imap_host:
+                _validate_public_mail_host(imap_host, imap_port)
+        except ValueError as exc:
+            return Response(
+                {'ok': False, 'detail': str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         account_stub = SimpleNamespace(
             email_address=str(data.get('email_address') or data.get('smtp_username') or '').strip(),
             smtp_host=smtp_host,
@@ -960,7 +1017,7 @@ class ConnectedAccountTestConnectionView(APIView):
             smtp_password=str(data.get('smtp_password') or ''),
             smtp_use_tls=smtp_use_tls,
             smtp_use_ssl=smtp_use_ssl,
-            imap_host=str(data.get('imap_host') or '').strip(),
+            imap_host=imap_host,
             imap_port=imap_port,
             imap_username=str(data.get('imap_username') or '').strip(),
             imap_password=str(data.get('imap_password') or ''),
@@ -988,7 +1045,66 @@ class ConnectedAccountTestConnectionView(APIView):
                 status=status.HTTP_200_OK,
             )
         except Exception as exc:
+            logger.warning("Mailbox test connection failed: %s", exc)
             return Response(
-                {'ok': False, 'detail': str(exc)},
+                {'ok': False, 'detail': 'Connection test failed. Please verify host, port, and credentials.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+
+TRANSPARENT_1X1_GIF = (
+    b'GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!'
+    b'\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00'
+    b'\x00\x02\x02D\x01\x00;'
+)
+
+
+class OpenTrackingView(APIView):
+    """GET /api/v1/opens/track/?t=<token> — Record email open and return a 1x1 transparent GIF."""
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    @staticmethod
+    def _gif_response():
+        response = HttpResponse(TRANSPARENT_1X1_GIF, content_type='image/gif')
+        response['Cache-Control'] = 'no-store, no-cache, must-revalidate, private'
+        return response
+
+    def get(self, request):
+        from django.core.exceptions import ValidationError
+        from django.db import transaction
+        from django.db.models import F
+        from django.utils import timezone
+        from .tasks import _campaign_tracking_enabled, _execute_condition_open_step, _queue_outgoing_webhook
+        from .utils import read_open_token
+
+        token = request.GET.get('t', '')
+        parsed = read_open_token(token) if token else None
+        if not parsed:
+            return self._gif_response()
+
+        campaign_lead_id, _step_id = parsed
+        try:
+            lead = CampaignLead.objects.select_related('campaign', 'current_step', 'organization').get(
+                id=campaign_lead_id
+            )
+            custom_org = getattr(request, 'custom_domain_org', None)
+            if custom_org is not None and lead.organization_id != custom_org.id:
+                return self._gif_response()
+
+            if _campaign_tracking_enabled(lead.campaign, 'track_opens'):
+                now = timezone.now()
+                lead.last_opened_at = now
+                lead.save(update_fields=['last_opened_at'])
+                Campaign.objects.filter(id=lead.campaign_id).update(open_count=F('open_count') + 1)
+
+                transaction.on_commit(
+                    lambda: _queue_outgoing_webhook(lead, 'email.opened', now=now)
+                )
+
+                if lead.current_step and lead.current_step.channel_type == 'CONDITION_OPEN':
+                    _execute_condition_open_step(lead, lead.current_step, now=now)
+        except (CampaignLead.DoesNotExist, ValidationError):
+            pass
+
+        return self._gif_response()
