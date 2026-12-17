@@ -15,7 +15,7 @@ from celery import shared_task
 from django.conf import settings as django_settings
 from django.core.cache import cache
 from django.db import transaction
-from django.db.models import F, Q
+from django.db.models import Exists, F, OuterRef, Q
 from django.utils import timezone
 
 from .ai import analyze_reply, classify_reply, personalize_email
@@ -951,6 +951,19 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
     try:
         clead = CampaignLead.objects.select_related('lead', 'campaign__connected_account').get(id=campaign_lead_id)
         step = SequenceStep.objects.get(id=step_id)
+        now = timezone.now()
+
+        if (
+            clead.campaign.status != 'ACTIVE'
+            or clead.status not in ('ENROLLED', 'ACTIVE')
+            or (not is_manual and (clead.next_execution_time is None or clead.next_execution_time > now))
+        ):
+            logger.info(
+                f"Skipping email step for {clead.lead.email} on step {step.step_order} "
+                f"(campaign_status={clead.campaign.status}, lead_status={clead.status}, "
+                f"next_execution_time={clead.next_execution_time})."
+            )
+            return
 
         if clead.lead.global_unsubscribe:
             logger.info(
@@ -980,24 +993,34 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                 raise self.retry(countdown=min(window, 10), queue=target_queue)
             return
 
-        # Atomic guard: claim this send by nullifying next_execution_time.
-        # Only one concurrent caller can win; prevents duplicate sends.
-        claimed = CampaignLead.objects.filter(
-            id=campaign_lead_id,
-            current_step_id=step_id,
-            next_execution_time__isnull=False,
-        ).update(next_execution_time=None)
+        # Atomic guard: claim this send by nullifying next_execution_time only while
+        # the campaign and lead remain active and (for scheduled runs) due.
+        # Check campaign status via Exists so lead predicates stay on the updated row.
+        claim_filters = {
+            'id': campaign_lead_id,
+            'current_step_id': step_id,
+            'status__in': ['ENROLLED', 'ACTIVE'],
+            'next_execution_time__isnull': False,
+        }
+        if not is_manual:
+            claim_filters['next_execution_time__lte'] = now
+
+        claimed = (
+            CampaignLead.objects.filter(**claim_filters)
+            .filter(Exists(Campaign.objects.filter(pk=OuterRef('campaign_id'), status='ACTIVE')))
+            .update(next_execution_time=None)
+        )
         if not claimed:
             logger.info(
-                f"Skipping duplicate send for {clead.lead.email} on step {step.step_order}"
+                f"Skipping duplicate or ineligible send for {clead.lead.email} on step {step.step_order}"
             )
             return
 
         organization = clead.campaign.organization
         account = clead.campaign.connected_account
-        now = timezone.now()
-        if not _reserve_campaign_send(organization, account, now.date()):
-            clead.next_execution_time = _start_of_next_day(now)
+        quota_now = timezone.now()
+        if not _reserve_campaign_send(organization, account, quota_now.date()):
+            clead.next_execution_time = _start_of_next_day(quota_now)
             clead.save(update_fields=['next_execution_time'])
             logger.info(
                 f"Organization or mailbox daily send limit reached; "
@@ -1056,7 +1079,7 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                 logger.info(f"Mock SENDING EMAIL to {clead.lead.email} | Subject: {subject}")
         except Exception as send_err:
             logger.error(f"Email send failed for {clead.lead.email}: {send_err}")
-            _release_campaign_send(organization, account, now.date())
+            _release_campaign_send(organization, account, quota_now.date())
             clead.next_execution_time = timezone.now() + timedelta(minutes=15)
             clead.save(update_fields=['next_execution_time'])
             return
