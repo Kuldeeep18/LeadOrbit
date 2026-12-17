@@ -1005,3 +1005,53 @@ class LeadScrapeTests(APITestCase):
         self.assertEqual(job.status, 'COMPLETED')
         self.assertEqual(job.leads_found, 1)
         self.assertTrue(Lead.objects.filter(organization=self.org, email='jane@acme.com').exists())
+
+    def test_scrape_leads_task_validates_fields_and_skips_blocked_domains(self):
+        from unittest.mock import patch
+        from leads.models import BlockedDomain, Lead, LeadScrapeJob
+        from leads.tasks import scrape_leads_task
+
+        BlockedDomain.objects.create(organization=self.org, domain='blocked.com')
+        job = LeadScrapeJob.objects.create(
+            organization=self.org,
+            query='Tech leads',
+            limit=10,
+            sources=['yellowpages'],
+        )
+
+        long_linkedin = 'https://linkedin.com/in/' + ('a' * 300)
+        extracted_payload = [
+            {'first_name': 'bad', 'last_name': 'email', 'email': 'not-an-email', 'company': 'X'},
+            {'first_name': 'sub', 'last_name': 'blocked', 'email': 'user@mail.blocked.com', 'company': 'Blocked'},
+            {
+                'first_name': '  alice ',
+                'last_name': "o'neil",
+                'email': 'alice@valid.com',
+                'company': '  Valid Co ',
+                'phone': ' 555-1234 ',
+                'linkedin_url': long_linkedin,
+            },
+            {
+                'first_name': 'bob',
+                'last_name': 'smith',
+                'email': 'bob@valid.com',
+                'linkedin_url': 'javascript:alert(1)',
+            },
+        ]
+
+        with patch('leads.tasks.require_scrape_gemini_key', return_value='test-key'), \
+             patch('leads.tasks._is_allowed_by_robots', return_value=True), \
+             patch('leads.tasks._fetch_page_html', return_value='<html><body>Tech</body></html>'), \
+             patch('leads.tasks._extract_leads_with_gemini', return_value=extracted_payload):
+            count = scrape_leads_task(str(job.id))
+
+        self.assertEqual(count, 2)
+        alice = Lead.objects.get(organization=self.org, email='alice@valid.com')
+        self.assertEqual(alice.first_name, 'Alice')
+        self.assertEqual(alice.last_name, "O'Neil")
+        self.assertEqual(alice.company, 'Valid Co')
+        self.assertEqual(len(alice.linkedin_url), 255)
+
+        bob = Lead.objects.get(organization=self.org, email='bob@valid.com')
+        self.assertIsNone(bob.linkedin_url)
+        self.assertFalse(Lead.objects.filter(organization=self.org, email='user@mail.blocked.com').exists())

@@ -352,8 +352,10 @@ def scrape_leads_task(self, job_id):
     import logging
     import random
     import time
+    from django.core.exceptions import ValidationError
+    from django.core.validators import validate_email
     from django.utils import timezone
-    from .models import Lead, LeadScrapeJob
+    from .models import BlockedDomain, Lead, LeadScrapeJob, capitalize_name, normalize_domain
 
     task_logger = logging.getLogger(__name__)
     job = LeadScrapeJob.objects.select_related('organization').get(id=job_id)
@@ -371,6 +373,10 @@ def scrape_leads_task(self, job_id):
             .values_list('email', flat=True)
         )
         existing_emails = {e.lower() for e in existing_emails if e}
+        blocked_domains = set(
+            BlockedDomain.objects.filter(organization=job.organization)
+            .values_list('domain', flat=True)
+        )
 
         new_leads = []
         seen_in_job = set()
@@ -405,22 +411,38 @@ def scrape_leads_task(self, job_id):
             for item in extracted:
                 if len(new_leads) >= job.limit:
                     break
-                email = str(item.get('email') or '').strip().lower()
-                if not email or '@' not in email:
+                email = str(item.get('email') or '').strip().lower()[:254]
+                if not email:
+                    continue
+                try:
+                    validate_email(email)
+                except ValidationError:
                     continue
                 if email in existing_emails or email in seen_in_job:
                     continue
+
+                if blocked_domains:
+                    domain_parts = normalize_domain(email.rsplit('@', 1)[1]).split('.')
+                    candidates = ['.'.join(domain_parts[i:]) for i in range(len(domain_parts) - 1)] if len(domain_parts) >= 2 else []
+                    if any(c in blocked_domains for c in candidates):
+                        continue
+
+                raw_linkedin = str(item.get('linkedin_url') or '').strip()
+                if raw_linkedin.lower().startswith(('http://', 'https://')):
+                    linkedin_url = raw_linkedin[:255]
+                else:
+                    linkedin_url = None
 
                 seen_in_job.add(email)
                 new_leads.append(
                     Lead(
                         organization=job.organization,
-                        first_name=str(item.get('first_name') or '')[:100],
-                        last_name=str(item.get('last_name') or '')[:100],
-                        email=email[:254],
-                        company=str(item.get('company') or '')[:150],
-                        phone=str(item.get('phone') or '')[:30],
-                        linkedin_url=str(item.get('linkedin_url') or '')[:500] or None,
+                        first_name=capitalize_name(str(item.get('first_name') or '').strip())[:100],
+                        last_name=capitalize_name(str(item.get('last_name') or '').strip())[:100],
+                        email=email,
+                        company=str(item.get('company') or '').strip()[:255],
+                        phone=str(item.get('phone') or '').strip()[:50],
+                        linkedin_url=linkedin_url,
                     )
                 )
 
