@@ -79,3 +79,37 @@ class RegisterSerializer(serializers.Serializer):
             is_email_verified=False,
         )
         return user
+
+
+TEAM_ROLES = (User.ROLE_ADMIN, User.ROLE_MANAGER, User.ROLE_MEMBER)
+
+
+class TeamMemberSerializer(serializers.ModelSerializer):
+    role = serializers.SerializerMethodField()
+
+    class Meta:
+        model = User
+        fields = ('id', 'email', 'role', 'is_active', 'is_email_verified', 'created_at')
+        read_only_fields = fields
+
+    def get_role(self, obj):
+        from .permissions import get_effective_role
+
+        return get_effective_role(obj)
+
+
+class TeamInviteSerializer(serializers.Serializer):
+    email = serializers.EmailField(max_length=254)
+    role = serializers.ChoiceField(choices=TEAM_ROLES, default=User.ROLE_MEMBER)
+
+    def validate_email(self, value):
+        return value.lower()
+
+
+class TeamRoleSerializer(serializers.Serializer):
+    role = serializers.ChoiceField(choices=TEAM_ROLES)
+
+
+class AcceptTeamInviteSerializer(serializers.Serializer):
+    token = serializers.CharField(max_length=2048, write_only=True)
+    password = serializers.CharField(write_only=True, trim_whitespace=False, max_length=128)
