@@ -561,12 +561,38 @@
             justify-content: center;
         }
 
-        .step-picker.hidden {
+        dialog.step-picker:not([open]),
+        dialog.template-library-modal:not([open]) {
             display: none;
         }
 
-        .template-library-modal.hidden {
-            display: none;
+        dialog.step-picker, dialog.template-library-modal {
+            width: 100%;
+            height: 100%;
+            max-width: none;
+            max-height: none;
+            margin: 0;
+            padding: 16px;
+            border: 0;
+            color: inherit;
+        }
+
+        .step-picker-card { max-width: 100%; }
+
+        .template-confirm-dialog {
+            width: min(500px, calc(100% - 32px));
+            max-width: none;
+            padding: 0;
+            border: 0;
+            background: transparent;
+            color: inherit;
+        }
+
+        .template-confirm-dialog::backdrop { background: rgba(0, 0, 0, .6); }
+        .template-confirm-dialog .modal-dialog { margin: 0; }
+        .step-type:focus-visible, .picker-tabs .ptab:focus-visible {
+            outline: 2px solid var(--focus-ring, #60a5fa);
+            outline-offset: 2px;
         }
 
         .step-picker-card {
@@ -591,10 +617,6 @@
             align-items: center;
             justify-content: center;
             padding: 20px;
-        }
-
-        .template-library-modal.hidden {
-            display: none;
         }
 
         .template-library-card {
@@ -1071,7 +1093,7 @@
 </div>
 
 <button class="status-toggle off" id="status-toggle" data-bs-toggle="tooltip" data-bs-placement="top" title="Campaign is being prepared and has not started." aria-label="Toggle campaign status"></button>
-            <i class="bi bi-gear" style="color:#94a3b8; cursor:pointer;" id="settings-icon" aria-hidden="true"></i>
+            <button type="button" class="btn btn-sm p-0" style="color:#94a3b8;" id="settings-icon" aria-label="Campaign settings"><i class="bi bi-gear" aria-hidden="true"></i></button>
         </div>
         <div class="d-flex align-items-center gap-3">
             <div class="tab-pills">
@@ -1092,6 +1114,7 @@
      aria-live="polite">
 </div>
     <!-- ─── Main Layout ─────────────────────── -->
+    <div id="campaign-save-status" role="status" aria-live="polite" aria-atomic="true" class="visually-hidden"></div>
     <div class="main-layout">
         <!-- Canvas -->
         <div class="canvas-area" id="canvas">
@@ -1110,19 +1133,19 @@
     </div>
 
     <!-- ─── Add Step Modal ──────────────────── -->
-    <div class="step-picker hidden" id="step-picker">
+    <dialog class="step-picker" id="step-picker" aria-labelledby="step-picker-title">
         <div class="step-picker-card">
             <div class="d-flex justify-content-between align-items-center mb-3">
-                <h5 class="mb-0">Add a step</h5>
-                <button class="btn btn-sm" id="close-picker" style="font-size:1.2rem;color:#94a3b8;"><i
+                <h5 class="mb-0" id="step-picker-title">Add a step</h5>
+                <button class="btn btn-sm" id="close-picker" type="button" aria-label="Close step picker" autofocus style="font-size:1.2rem;color:#94a3b8;"><i
                         class="bi bi-x-lg"></i></button>
             </div>
             <div class="picker-tabs">
-                <div class="ptab active" data-picker="actions">Actions</div>
-                <div class="ptab" data-picker="conditions">Conditions</div>
+                <div class="ptab active" data-picker="actions" role="button" tabindex="0" aria-pressed="true">Actions</div>
+                <div class="ptab" data-picker="conditions" role="button" tabindex="0" aria-pressed="false">Conditions</div>
             </div>
             <div id="picker-actions">
-                <div class="step-type" data-type="EMAIL">
+                <div class="step-type" role="button" tabindex="0" data-type="EMAIL">
                     <div class="st-icon" style="background:#dbeafe;color:#2563eb;"><i class="bi bi-envelope-fill"></i>
                     </div>
                     <div>
@@ -1130,7 +1153,7 @@
                         <div class="st-desc">Send an automated email via Gmail</div>
                     </div>
                 </div>
-                <div class="step-type" data-type="WAIT">
+                <div class="step-type" role="button" tabindex="0" data-type="WAIT">
                     <div class="st-icon" style="background:#fef3c7;color:#d97706;"><i class="bi bi-clock-fill"></i>
                     </div>
                     <div>
@@ -1138,14 +1161,14 @@
                         <div class="st-desc">Wait a specific amount of time</div>
                     </div>
                 </div>
-                <div class="step-type" data-type="LINKEDIN">
+                <div class="step-type" role="button" tabindex="0" data-type="LINKEDIN">
                     <div class="st-icon" style="background:#e0e7ff;color:#4f46e5;"><i class="bi bi-linkedin"></i></div>
                     <div>
                         <div class="st-name">LinkedIn</div>
                         <div class="st-desc">Send connection request or message</div>
                     </div>
                 </div>
-                <div class="step-type" data-type="MANUAL">
+                <div class="step-type" role="button" tabindex="0" data-type="MANUAL">
                     <div class="st-icon" style="background:#d1fae5;color:#059669;"><i class="bi bi-hand-index-fill"></i>
                     </div>
                     <div>
@@ -1153,7 +1176,7 @@
                         <div class="st-desc">Add a manual action item to your workflow</div>
                     </div>
                 </div>
-                <div class="step-type" data-type="SMS">
+                <div class="step-type" role="button" tabindex="0" data-type="SMS">
                     <div class="st-icon" style="background:#dcfce7;color:#16a34a;"><i class="bi bi-chat-dots-fill"></i>
                     </div>
                     <div>
@@ -1161,7 +1184,7 @@
                         <div class="st-desc">Send a text message to the lead's phone</div>
                     </div>
                 </div>
-                <div class="step-type" data-type="CALL">
+                <div class="step-type" role="button" tabindex="0" data-type="CALL">
                     <div class="st-icon" style="background:#ffedd5;color:#ea580c;"><i class="bi bi-telephone-fill"></i>
                     </div>
                     <div>
@@ -1171,7 +1194,7 @@
                 </div>
             </div>
             <div id="picker-conditions" style="display:none;">
-                <div class="step-type" data-type="CONDITION_OPEN">
+                <div class="step-type" role="button" tabindex="0" data-type="CONDITION_OPEN">
                     <div class="st-icon" style="background:#fce7f3;color:#db2777;"><i
                             class="bi bi-envelope-open-fill"></i></div>
                     <div>
@@ -1179,7 +1202,7 @@
                         <div class="st-desc">Branch based on whether the lead opened an email</div>
                     </div>
                 </div>
-                <div class="step-type" data-type="CONDITION_REPLY">
+                <div class="step-type" role="button" tabindex="0" data-type="CONDITION_REPLY">
                     <div class="st-icon" style="background:#fce7f3;color:#db2777;"><i class="bi bi-reply-fill"></i>
                     </div>
                     <div>
@@ -1187,7 +1210,7 @@
                         <div class="st-desc">Branch based on whether the lead replied</div>
                     </div>
                 </div>
-                <div class="step-type" data-type="CONDITION_CLICK">
+                <div class="step-type" role="button" tabindex="0" data-type="CONDITION_CLICK">
                     <div class="st-icon" style="background:#fce7f3;color:#db2777;"><i class="bi bi-cursor-fill"></i>
                     </div>
                     <div>
@@ -1197,24 +1220,24 @@
                 </div>
             </div>
         </div>
-    </div>
+    </dialog>
 
-    <div class="template-library-modal hidden" id="template-library-modal">
+    <dialog class="template-library-modal" id="template-library-modal" aria-labelledby="template-library-title">
         <div class="template-library-card">
             <div class="d-flex align-items-start justify-content-between gap-3 mb-3">
                 <div>
-                    <h5>Saved email templates</h5>
+                    <h5 id="template-library-title">Saved email templates</h5>
                     <p class="text-muted small mb-0">Insert a saved template into the current email step, or save the current draft as a new template.</p>
                 </div>
-                <button class="btn btn-sm btn-outline-secondary" id="close-template-library" title="Close templates"><i class="bi bi-x-lg"></i></button>
+                <button class="btn btn-sm btn-outline-secondary" id="close-template-library" type="button" aria-label="Close templates" autofocus title="Close templates"><i class="bi bi-x-lg"></i></button>
             </div>
             <div id="template-library-content"></div>
         </div>
-    </div>
+    </dialog>
 
     <!-- Confirm Delete Email Template Modal -->
-    <div class="modal fade" id="deleteTemplateModal" tabindex="-1"
-         aria-labelledby="deleteTemplateModalLabel" aria-hidden="true">
+    <dialog class="template-confirm-dialog" id="deleteTemplateModal"
+         aria-labelledby="deleteTemplateModalLabel">
         <div class="modal-dialog modal-dialog-centered">
             <div class="modal-content">
                 <div class="modal-header">
@@ -1223,7 +1246,7 @@
                         Delete Email Template
                     </h5>
                     <button type="button" class="btn-close"
-                            data-bs-dismiss="modal" aria-label="Close"></button>
+                            data-close-template-confirm aria-label="Close"></button>
                 </div>
                 <div class="modal-body">
                     <p class="mb-2">Are you sure you want to delete this template?</p>
@@ -1234,7 +1257,7 @@
                 </div>
                 <div class="modal-footer">
                     <button type="button" class="btn btn-outline-secondary"
-                            data-bs-dismiss="modal">Cancel</button>
+                            data-close-template-confirm autofocus>Cancel</button>
                     <button type="button" class="btn btn-danger"
                             id="confirm-delete-template">
                         <i class="bi bi-trash me-1"></i> Delete Template
@@ -1242,19 +1265,19 @@
                 </div>
             </div>
         </div>
-    </div>
+    </dialog>
 
     <script type="module" src="./main.js"></script>
     <!-- Campaign Settings Modal -->
-<div class="modal fade" id="campaignSettingsModal" tabindex="-1">
+<div class="modal fade" id="campaignSettingsModal" tabindex="-1" aria-labelledby="campaignSettingsModalLabel" aria-hidden="true">
   <div class="modal-dialog">
     <div class="modal-content">
 
       <div class="modal-header">
-        <h5 class="modal-title">Campaign Settings</h5>
+        <h5 class="modal-title" id="campaignSettingsModalLabel">Campaign Settings</h5>
         <button type="button"
                 class="btn-close"
-                data-bs-dismiss="modal"></button>
+                data-bs-dismiss="modal" aria-label="Close"></button>
       </div>
 
       <div class="modal-body">
@@ -1264,7 +1287,7 @@
                  type="checkbox"
                  id="setting-stop-reply"
                  checked>
-          <label class="form-check-label">
+          <label class="form-check-label" for="setting-stop-reply">
             Stop on Reply
           </label>
         </div>
@@ -1274,7 +1297,7 @@
                  type="checkbox"
                  id="setting-track-opens"
                  checked>
-          <label class="form-check-label">
+          <label class="form-check-label" for="setting-track-opens">
             Track Email Opens
           </label>
         </div>
@@ -1284,13 +1307,13 @@
                  type="checkbox"
                  id="setting-track-clicks"
                  checked>
-          <label class="form-check-label">
+          <label class="form-check-label" for="setting-track-clicks">
             Track Link Clicks
           </label>
         </div>
 
         <div class="mb-3">
-          <label class="form-label">
+          <label class="form-label" for="setting-daily-limit">
             Daily Sending Limit
           </label>
 
@@ -1383,9 +1406,9 @@
         </div>
     </dialog>
 
-    <script type="module" src="/main.js"></script>
     <script type="module">
         import { fetchWithAuth } from './api.js';
+        import { escapeHtml, showAccessibleModal, restoreFocus } from './main.js';
         import { openStepPreview } from './step-preview.js';
 
         // ─── STATE ──────────────────────────
@@ -1403,9 +1426,9 @@
         let activeTab = 'sequence';
         let availableLeads = [];
         let selectedLeadIds = new Set();
-        let canvasOrientation = localStorage.getItem('leadorbit_canvas_orientation') || 'horizontal';
+        let canvasOrientation = localStorage.getItem('leadorbit_canvas_orientation') === 'vertical' ? 'vertical' : 'horizontal';
         let savedZoom = parseFloat(localStorage.getItem('leadorbit_canvas_zoom'));
-        let canvasZoom = (savedZoom && savedZoom >= 0.75) ? savedZoom : 1.0;
+        let canvasZoom = Number.isFinite(savedZoom) && savedZoom >= 0.4 && savedZoom <= 2 ? savedZoom : 1.0;
 
         function applyZoom(newZoom) {
             canvasZoom = Math.min(2.0, Math.max(0.4, Math.round(newZoom * 100) / 100));
@@ -1426,6 +1449,10 @@
             // { type: 'WAIT', delay_value: 1, delay_unit: 'days' }
             // { type: 'CONDITION_OPEN', condition_time: '1 day', yes: [], no: [] }
         ];
+
+        const stepPicker = document.getElementById('step-picker');
+        const templateDialog = document.getElementById('template-library-modal');
+        const deleteTemplateDialog = document.getElementById('deleteTemplateModal');
 
         const params = new URLSearchParams(window.location.search);
         const editId = params.get('id');
@@ -1580,14 +1607,14 @@ async function copyCampaignId() {
                             <div class="template-item-name">${escapeHtml(template.name)}</div>
                             <div class="template-item-meta">
                                 ${template.category ? `<span class="badge rounded-pill bg-secondary me-1">${escapeHtml(template.category)}</span>` : ''}
-                                Used ${template.usage_count || 0} times
+                                Used ${escapeHtml(template.usage_count || 0)} times
                             </div>
                             <div class="template-item-body">${escapeHtml(template.subject)}\n\n${escapeHtml(template.body)}</div>
                             <div class="d-flex gap-2 mt-2">
-                                <button class="btn btn-sm btn-primary" data-insert-template="${template.id}">
+                                <button class="btn btn-sm btn-primary" data-insert-template="${escapeHtml(template.id)}">
                                     Insert into step
                                 </button>
-                                <button class="btn btn-sm btn-outline-danger" data-delete-template="${template.id}">
+                                <button class="btn btn-sm btn-outline-danger" data-delete-template="${escapeHtml(template.id)}">
                                     <i class="bi bi-trash me-1"></i> Delete
                                 </button>
                             </div>
@@ -1601,9 +1628,10 @@ async function copyCampaignId() {
                     const templateId = btn.dataset.insertTemplate;
                     const template = emailTemplates.find(item => String(item.id) === templateId);
                     if (!template) return;
-                    applyTemplateToCurrentEmail(template);
-                    await incrementTemplateUsage(templateId);
                     closeTemplateLibrary();
+                    applyTemplateToCurrentEmail(template);
+                    document.getElementById('open-template-library-btn')?.focus();
+                    await incrementTemplateUsage(templateId);
                 });
             });
 
@@ -1623,7 +1651,7 @@ async function copyCampaignId() {
                         confirmButton.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span> Deleting...';
 
                         try {
-                            const res = await fetchWithAuth(`/email-templates/${templateId}/`, {
+                            const res = await fetchWithAuth(`/email-templates/${encodeURIComponent(templateId)}/`, {
                                 method: 'DELETE',
                                 timeoutMs: 15000,
                             });
@@ -1638,7 +1666,8 @@ async function copyCampaignId() {
                             );
 
                             renderTemplateLibrary();
-                            bootstrap.Modal.getOrCreateInstance(modalElement).hide();
+                            if (modalElement.open) modalElement.close();
+                            if (templateDialog.open) document.getElementById('close-template-library').focus();
                         } catch (error) {
                             console.error('Template deletion failed:', error);
                             alert(error.message || 'Could not delete the template. Please try again.');
@@ -1648,21 +1677,22 @@ async function copyCampaignId() {
                         }
                     };
 
-                    bootstrap.Modal.getOrCreateInstance(modalElement).show();
+                    modalElement.showModal();
                 });
             });
         }
 
         async function openTemplateLibrary() {
+            renderTemplateLibrary();
+            templateDialog.showModal();
             if (!emailTemplatesLoaded) {
                 await loadEmailTemplates();
+                if (templateDialog.open) renderTemplateLibrary();
             }
-            renderTemplateLibrary();
-            document.getElementById('template-library-modal').classList.remove('hidden');
         }
 
         function closeTemplateLibrary() {
-            document.getElementById('template-library-modal').classList.add('hidden');
+            templateDialog.close();
         }
 
         function applyTemplateToCurrentEmail(template) {
@@ -1693,6 +1723,7 @@ async function copyCampaignId() {
                 category: 'general',
             };
 
+            announceSave('Saving email template…');
             try {
                 const res = await fetchWithAuth('/email-templates/', {
                     method: 'POST',
@@ -1706,9 +1737,11 @@ async function copyCampaignId() {
                 const template = await res.json();
                 emailTemplates.push(template);
                 emailTemplatesLoaded = true;
+                announceSave('Template saved.');
                 alert('Template saved successfully.');
             } catch (error) {
                 console.error(error);
+                announceSave('Template could not be saved: ' + (error.message || 'Please retry.'));
                 alert(error.message || 'Failed to save template.');
             }
         }
@@ -1718,7 +1751,7 @@ async function copyCampaignId() {
                 // dataset ids are strings, template ids are numbers
                 const template = emailTemplates.find(item => String(item.id) === String(templateId));
                 if (!template) return;
-                const res = await fetchWithAuth(`/email-templates/${templateId}/use/`, {
+                const res = await fetchWithAuth(`/email-templates/${encodeURIComponent(templateId)}/use/`, {
                     method: 'POST',
                     timeoutMs: 15000,
                 });
@@ -1851,11 +1884,11 @@ async function copyCampaignId() {
                 const checked = selectedLeadIds.has(lead.id) ? 'checked' : '';
                 return `
                     <tr>
-                        <td><input class="form-check-input lead-select" type="checkbox" value="${lead.id}" ${checked}></td>
-                        <td>${lead.first_name || ''} ${lead.last_name || ''}</td>
-                        <td>${lead.email}</td>
-                        <td>${lead.phone || '-'}</td>
-                        <td>${lead.company || '-'}</td>
+                        <td><input class="form-check-input lead-select" type="checkbox" value="${escapeHtml(lead.id)}" ${checked}></td>
+                        <td>${escapeHtml(lead.first_name || '')} ${escapeHtml(lead.last_name || '')}</td>
+                        <td>${escapeHtml(lead.email)}</td>
+                        <td>${escapeHtml(lead.phone || '-')}</td>
+                        <td>${escapeHtml(lead.company || '-')}</td>
                     </tr>
                 `;
             }).join('');
@@ -1864,7 +1897,7 @@ async function copyCampaignId() {
                 <div class="flow-node w-100" style="max-width: 960px;">
                     <div class="d-flex justify-content-between align-items-center mb-3">
                         <h5 class="mb-0">Select leads for this campaign</h5>
-                        <span id="selected-leads-count" class="text-muted small">${selectedLeadIds.size} selected</span>
+                        <span id="selected-leads-count" class="text-muted small" role="status" aria-live="polite">${selectedLeadIds.size} selected</span>
                     </div>
                     <div class="table-responsive">
                         <table class="table table-sm align-middle mb-0">
@@ -1939,7 +1972,7 @@ ${rows || `
                         <div class="col-md-4">
                             <div class="p-3 rounded-3 panel-muted-box">
                                 <div class="text-muted small">Campaign name</div>
-                                <div class="fw-semibold">${document.getElementById('campaign-name').value || 'Untitled campaign'}</div>
+                                <div class="fw-semibold">${escapeHtml(document.getElementById('campaign-name').value || 'Untitled campaign')}</div>
                             </div>
                         </div>
                         <div class="col-md-4">
@@ -1982,7 +2015,21 @@ ${rows || `
             });
         }
 
+        function announceSave(message) {
+            document.getElementById('campaign-save-status').textContent = message;
+        }
+
         async function saveCampaign() {
+            announceSave('Saving campaign…');
+            try {
+                return await persistCampaign();
+            } catch (error) {
+                announceSave('Campaign could not be saved: ' + (error.message || 'Please retry.'));
+                throw error;
+            }
+        }
+
+        async function persistCampaign() {
             const name = document.getElementById('campaign-name').value;
             // const settings = { steps: steps.map((s, i) => ({ ...s, step_order: i + 1 })) };
             const settings = {
@@ -2011,7 +2058,7 @@ ${rows || `
 
             let res;
             if (campaignId) {
-                res = await fetchWithAuth(`/campaigns/${campaignId}/`, {
+                res = await fetchWithAuth(`/campaigns/${encodeURIComponent(campaignId)}/`, {
                     method: 'PATCH',
                     body: JSON.stringify(payload),
                     timeoutMs: 30000,
@@ -2034,13 +2081,14 @@ campaignId = data.id;
             rememberSavedSequence(data);
 
 updateCampaignIdDisplay();
+            announceSave('Campaign saved.');
 
 return data;
         }
 
         async function enrollLeads() {
             if (!campaignId) throw new Error('Save campaign before enrolling leads.');
-            const res = await fetchWithAuth(`/campaigns/${campaignId}/enroll/`, {
+            const res = await fetchWithAuth(`/campaigns/${encodeURIComponent(campaignId)}/enroll/`, {
                 method: 'POST',
                 body: JSON.stringify({ lead_ids: Array.from(selectedLeadIds) }),
                 timeoutMs: 60000,
@@ -2054,7 +2102,7 @@ return data;
 
         async function launchCampaign() {
             if (!campaignId) throw new Error('Save campaign before launching.');
-            const res = await fetchWithAuth(`/campaigns/${campaignId}/launch/`, {
+            const res = await fetchWithAuth(`/campaigns/${encodeURIComponent(campaignId)}/launch/`, {
                 method: 'POST',
                 body: JSON.stringify({}),
                 timeoutMs: 120000,
@@ -2189,7 +2237,7 @@ return data;
 
                 if (step.type.startsWith('CONDITION_')) {
                     // Condition node with branching
-                    const info = ICONS[step.type];
+                    const info = Object.hasOwn(ICONS, step.type) ? ICONS[step.type] : ICONS.EMAIL;
                     const condLabel = step.type === 'CONDITION_OPEN' ? 'Opened email' :
                         step.type === 'CONDITION_REPLY' ? 'Replied to email' : 'Clicked link';
                     const timeLabel = step.condition_time || '1 day';
@@ -2200,7 +2248,7 @@ return data;
                         <div class="d-flex align-items-center gap-3">
                             <div class="node-icon ${info.cls}"><i class="bi ${info.icon}"></i></div>
                             <div class="flex-grow-1">
-                                <div class="node-label">${condLabel} within ${timeLabel}</div>
+                                <div class="node-label">${condLabel} within ${escapeHtml(timeLabel)}</div>
                                 ${conditionTrackingWarningHtml(step.type)}
                             </div>
                             <button class="btn btn-sm text-secondary p-0 ms-1" data-delete="${i}" title="Delete step"><i class="bi bi-x-lg"></i></button>
@@ -2221,17 +2269,17 @@ return data;
                     </div>`;
                 } else {
                     // Regular node
-                    const info = ICONS[step.type] || ICONS.EMAIL;
+                    const info = Object.hasOwn(ICONS, step.type) ? ICONS[step.type] : ICONS.EMAIL;
                     let delayText = '';
                     if (step.type === 'WAIT') {
                         delayText = `Wait ${step.delay_value || 1} ${step.delay_unit || 'day(s)'}`;
                     }
                     let meta = step.type === 'EMAIL'
-                        ? (step.subject ? escapeHtml(step.subject.substring(0, 40)) : '<span class="node-error">Content required</span>')
+                        ? String(step.subject || '').substring(0, 40)
                         : (step.type === 'WAIT' ? delayText : info.meta);
 
                     if (step.type === 'LINKEDIN') {
-                        const action = step.action || 'CONNECT';
+                        const action = String(step.action || 'CONNECT');
                         const detail = summarizeText(step.description || '', 36);
                         meta = detail ? `${action}: ${detail}` : `LinkedIn ${action.toLowerCase()} action`;
                     }
@@ -2261,7 +2309,7 @@ return data;
                             <div class="node-icon ${info.cls}"><i class="bi ${info.icon}"></i></div>
                             <div class="flex-grow-1">
                                 <div class="node-label">${info.label}</div>
-                                <div class="node-meta">${branchMeta}${meta}</div>
+                                <div class="node-meta">${branchMeta}${step.type === 'EMAIL' && !meta ? '<span class="node-error">Content required</span>' : escapeHtml(meta)}</div>
                             </div>
                             <button class="btn btn-sm text-secondary p-0 ms-1" data-delete="${i}" title="Delete step"><i class="bi bi-x-lg"></i></button>
                         </div>
@@ -2344,11 +2392,15 @@ return data;
                 btn.addEventListener('click', () => {
                     addInsertIndex = parseInt(btn.dataset.insert);
                     addBranchTarget = null;
-                    document.querySelectorAll('.picker-tabs .ptab').forEach(t => t.classList.remove('active'));
+                    document.querySelectorAll('.picker-tabs .ptab').forEach(t => {
+                        t.classList.remove('active');
+                        t.setAttribute('aria-pressed', 'false');
+                    });
                     document.querySelector('.picker-tabs .ptab[data-picker="actions"]').classList.add('active');
+                    document.querySelector('.picker-tabs .ptab[data-picker="actions"]').setAttribute('aria-pressed', 'true');
                     document.getElementById('picker-actions').style.display = '';
                     document.getElementById('picker-conditions').style.display = 'none';
-                    document.getElementById('step-picker').classList.remove('hidden');
+                    stepPicker.showModal();
                 });
             });
 
@@ -2358,11 +2410,15 @@ return data;
                     const branch = btn.dataset.branch;
                     addInsertIndex = parentIndex + 1;
                     addBranchTarget = { parentIndex, branch };
-                    document.querySelectorAll('.picker-tabs .ptab').forEach(t => t.classList.remove('active'));
+                    document.querySelectorAll('.picker-tabs .ptab').forEach(t => {
+                        t.classList.remove('active');
+                        t.setAttribute('aria-pressed', 'false');
+                    });
                     document.querySelector('.picker-tabs .ptab[data-picker="actions"]').classList.add('active');
+                    document.querySelector('.picker-tabs .ptab[data-picker="actions"]').setAttribute('aria-pressed', 'true');
                     document.getElementById('picker-actions').style.display = '';
                     document.getElementById('picker-conditions').style.display = 'none';
-                    document.getElementById('step-picker').classList.remove('hidden');
+                    stepPicker.showModal();
                 });
             });
 
@@ -2428,8 +2484,8 @@ return data;
                     selectedConnectedAccountId = connectedAccounts[0].id;
                 }
                 const options = connectedAccounts.map(account => `
-                    <option value="${account.id}" ${selectedConnectedAccountId === account.id ? 'selected' : ''}>
-                        ${account.email} (${account.provider})
+                    <option value="${escapeHtml(account.id)}" ${selectedConnectedAccountId === account.id ? 'selected' : ''}>
+                        ${escapeHtml(account.email)} (${escapeHtml(account.provider)})
                     </option>
                 `).join('');
                 senderHtml = `
@@ -2599,7 +2655,7 @@ return data;
                 <div class="mb-3">
                     <div class="ep-label">Wait duration</div>
                     <div class="d-flex gap-2">
-                        <input type="number" class="ep-input" id="ep-delay-val" value="${step.delay_value || 1}" min="1" style="width:100px;">
+                        <input type="number" class="ep-input" id="ep-delay-val" value="${escapeHtml(step.delay_value || 1)}" min="1" style="width:100px;">
                         <select class="ep-input" id="ep-delay-unit" style="width:150px;">
                             <option value="minutes" ${step.delay_unit === 'minutes' ? 'selected' : ''}>Minutes</option>
                             <option value="hours" ${step.delay_unit === 'hours' ? 'selected' : ''}>Hours</option>
@@ -2658,7 +2714,7 @@ return data;
                 </div>
                 <div class="mb-3">
                     <div class="ep-label">Action notes</div>
-                    <textarea class="ep-textarea" id="ep-linkedin-desc" placeholder="e.g. Mention your previous email and ask if they are the right contact..." style="min-height:120px;">${step.description || ''}</textarea>
+                    <textarea class="ep-textarea" id="ep-linkedin-desc" placeholder="e.g. Mention your previous email and ask if they are the right contact..." style="min-height:120px;">${escapeHtml(step.description || '')}</textarea>
                 </div>
                 <div class="alert alert-light border small mb-0">
                     This step currently logs workflow progression. Use notes to guide your action style.
@@ -2685,7 +2741,7 @@ return data;
                 </div>
                 <div class="mb-3">
                     <div class="ep-label">Task description</div>
-                    <textarea class="ep-textarea" id="ep-manual-desc" placeholder="e.g. Research the lead's company on LinkedIn..." style="min-height:100px;">${step.description || ''}</textarea>
+                    <textarea class="ep-textarea" id="ep-manual-desc" placeholder="e.g. Research the lead's company on LinkedIn..." style="min-height:100px;">${escapeHtml(step.description || '')}</textarea>
                 </div>
             `;
             document.getElementById('ep-manual-desc').addEventListener('input', e => {
@@ -2708,7 +2764,7 @@ return data;
                 </div>
                 <div class="mb-3">
                     <div class="ep-label">Message body</div>
-                    <textarea class="ep-textarea" id="ep-sms-body" placeholder="Hi {{firstName}}, just wanted to follow up on..." style="min-height:120px;">${step.body || ''}</textarea>
+                    <textarea class="ep-textarea" id="ep-sms-body" placeholder="Hi {{firstName}}, just wanted to follow up on..." style="min-height:120px;">${escapeHtml(step.body || '')}</textarea>
                     <div class="d-flex justify-content-between mt-1">
                         <small class="text-muted" id="sms-char-count">${charCount} chars &middot; ${segments} segment${segments !== 1 ? 's' : ''}</small>
                         <small class="text-muted">160 chars = 1 SMS segment</small>
@@ -2761,7 +2817,7 @@ return data;
                 </div>
                 <div class="mb-3">
                     <div class="ep-label">Call script / notes</div>
-                    <textarea class="ep-textarea" id="ep-call-desc" placeholder="e.g. Introduce yourself, mention the email you sent, and ask about their needs..." style="min-height:140px;">${step.description || ''}</textarea>
+                    <textarea class="ep-textarea" id="ep-call-desc" placeholder="e.g. Introduce yourself, mention the email you sent, and ask about their needs..." style="min-height:140px;">${escapeHtml(step.description || '')}</textarea>
                 </div>
                 <div class="alert alert-light border small mb-0">
                     <i class="bi bi-telephone-outbound me-1"></i> LeadOrbit does not place calls. This step is a reminder to call the lead yourself; the sequence moves on automatically.
@@ -2771,14 +2827,6 @@ return data;
                 step.description = e.target.value;
                 renderCanvas();
             });
-        }
-        function escapeHtml(value) {
-            return (value || '')
-                .replaceAll('&', '&amp;')
-                .replaceAll('<', '&lt;')
-                .replaceAll('>', '&gt;')
-                .replaceAll('"', '&quot;')
-                .replaceAll("'", '&#39;');
         }
 
         // ─── STEP PICKER ────────────────────
@@ -2804,15 +2852,55 @@ return data;
                 steps.splice(addInsertIndex, 0, newStep);
                 selectedNodeIndex = addInsertIndex;
                 addBranchTarget = null;
-                document.getElementById('step-picker').classList.add('hidden');
+                stepPicker.close();
                 renderCanvas();
                 renderEditor();
+                const input = document.querySelector('#editor-content input, #editor-content select, #editor-content textarea');
+                restoreFocus(input, () => document.querySelector(`[data-insert="${selectedNodeIndex + 1}"]`));
             });
         });
 
         document.getElementById('close-picker').addEventListener('click', () => {
             addBranchTarget = null;
-            document.getElementById('step-picker').classList.add('hidden');
+            stepPicker.close();
+        });
+        stepPicker.addEventListener('cancel', () => { addBranchTarget = null; });
+        stepPicker.addEventListener('click', event => {
+            if (event.target === stepPicker) stepPicker.close();
+        });
+
+        deleteTemplateDialog.querySelectorAll('[data-close-template-confirm]').forEach(button => {
+            button.addEventListener('click', () => deleteTemplateDialog.close());
+        });
+
+        // Native dialogs make the page inert. Wrap Tab at the visible controls
+        // as well, so keyboard navigation stays in the dialog instead of the browser chrome.
+        [stepPicker, templateDialog, deleteTemplateDialog].forEach(dialog => {
+            dialog.addEventListener('keydown', event => {
+                if (event.key !== 'Tab') return;
+                const controls = Array.from(dialog.querySelectorAll(
+                    'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex="0"]'
+                )).filter(control => control.getClientRects().length && control.tabIndex >= 0);
+                const first = controls[0];
+                const last = controls[controls.length - 1];
+                if (event.shiftKey && document.activeElement === first) {
+                    event.preventDefault();
+                    last?.focus();
+                } else if (!event.shiftKey && document.activeElement === last) {
+                    event.preventDefault();
+                    first?.focus();
+                }
+            });
+        });
+
+        // Styled controls support Enter and Space, like native buttons.
+        document.querySelectorAll('.step-type, .picker-tabs .ptab').forEach(control => {
+            control.addEventListener('keydown', event => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault();
+                    control.click();
+                }
+            });
         });
 
         document.getElementById('close-template-library').addEventListener('click', closeTemplateLibrary);
@@ -2825,8 +2913,12 @@ return data;
         // Picker tabs
         document.querySelectorAll('.picker-tabs .ptab').forEach(tab => {
             tab.addEventListener('click', () => {
-                document.querySelectorAll('.picker-tabs .ptab').forEach(t => t.classList.remove('active'));
+                document.querySelectorAll('.picker-tabs .ptab').forEach(t => {
+                        t.classList.remove('active');
+                        t.setAttribute('aria-pressed', 'false');
+                    });
                 tab.classList.add('active');
+                tab.setAttribute('aria-pressed', 'true');
                 document.getElementById('picker-actions').style.display = tab.dataset.picker === 'actions' ? '' : 'none';
                 document.getElementById('picker-conditions').style.display = tab.dataset.picker === 'conditions' ? '' : 'none';
             });
@@ -2871,9 +2963,9 @@ return data;
         statusToggle.addEventListener('click', function () {
             if (this.classList.contains('off')) {
                 if (steps.length === 0) {
-                    bootstrap.Modal.getOrCreateInstance(
-                        document.getElementById('activationErrorModal')
-                    ).show();
+                    showAccessibleModal(document.getElementById('activationErrorModal'), {
+                        trigger: statusToggle, initialFocus: '.btn-outline-secondary',
+                    });
                     return;
                 }
 
@@ -2891,7 +2983,9 @@ return data;
                         if (activeTab === 'launch') renderLaunchTab();
                     };
 
-                    warningModal.show();
+                    showAccessibleModal(document.getElementById('activationWarningModal'), {
+                        trigger: statusToggle, initialFocus: '.btn-outline-secondary',
+                    });
                     return;
                 }
             }
@@ -2918,15 +3012,18 @@ return data;
                 } else if (activeTab === 'leads') {
                     await saveCampaign();
                     await enrollLeads();
+                    announceSave('Campaign and selected leads saved.');
                     switchTab('launch');
                 } else {
                     await saveCampaign();
                     await enrollLeads();
                     await launchCampaign();
+                    announceSave('Campaign launched.');
                     alert('Campaign launched and processing triggered.');
                     window.location.href = '/campaigns.html';
                 }
             } catch (e) {
+                announceSave('Campaign operation failed: ' + e.message);
                 alert('Error: ' + e.message);
             } finally {
                 btn.disabled = false;
@@ -2942,7 +3039,7 @@ return data;
                 !event.shiftKey &&
                 (event.key || '').toLowerCase() === 's';
 
-            if (!isSaveShortcut || activeTab !== 'sequence') return;
+            if (!isSaveShortcut || activeTab !== 'sequence' || document.querySelector('.modal.show, dialog[open]')) return;
 
             event.preventDefault();
 
@@ -2966,9 +3063,10 @@ return data;
     .addEventListener('click', copyCampaignId);
 
 updateCampaignIdDisplay();
-            document.getElementById('settings-icon').addEventListener('click', () => {
-                const modal = new bootstrap.Modal(document.getElementById('campaignSettingsModal'));
-                modal.show();
+            document.getElementById('settings-icon').addEventListener('click', event => {
+                showAccessibleModal(document.getElementById('campaignSettingsModal'), {
+                    trigger: event.currentTarget, initialFocus: '#setting-stop-reply',
+                });
             });
 
             ['setting-track-opens', 'setting-track-clicks'].forEach(settingId => {
@@ -3002,7 +3100,7 @@ updateCampaignIdDisplay();
             // Load existing campaign
             if (editId) {
                 try {
-                    const res = await fetchWithAuth(`/campaigns/${editId}/`);
+                    const res = await fetchWithAuth(`/campaigns/${encodeURIComponent(editId)}/`);
                     if (res.ok) {
                         const data = await res.json();
                        campaignId = data.id;

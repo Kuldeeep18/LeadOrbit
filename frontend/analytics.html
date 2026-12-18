@@ -216,16 +216,8 @@
     <script type="module" src="./main.js"></script>
     <script type="module">
         import { fetchWithAuth } from './api.js';
+        import { escapeHtml } from './main.js';
 
-        function escapeHtml(value) {
-            return String(value ?? '').replace(/[&<>"']/g, (c) => ({
-                '&': '&amp;',
-                '<': '&lt;',
-                '>': '&gt;',
-                '"': '&quot;',
-                "'": '&#39;',
-            }[c]));
-        }
 
         document.addEventListener('DOMContentLoaded', async () => {
             const timeRangeSelect = document.getElementById('time-range');
@@ -475,7 +467,7 @@
                     <div class="small text-muted">Sender account: <span class="fw-semibold">${escapeHtml(connected)}</span></div>
                     <div class="small text-muted">Created: <span class="fw-semibold">${escapeHtml(created)}</span></div>
                     <div class="mt-2">
-                        <a class="btn btn-sm btn-logout" href="/campaign-builder.html?id=${escapeHtml(campaignId)}">
+                        <a class="btn btn-sm btn-logout" href="/campaign-builder.html?id=${encodeURIComponent(campaignId)}">
                             Open in Builder
                         </a>
                     </div>
@@ -528,7 +520,7 @@
                 }
                 summaryEl.textContent = 'Analyzing campaign...';
                 try {
-                    const res = await fetchWithAuth(`/campaigns/${selectedId}/`);
+                    const res = await fetchWithAuth(`/campaigns/${encodeURIComponent(selectedId)}/`);
                     if (!res.ok) {
                         summaryEl.textContent = 'Unable to load campaign details.';
                         return;

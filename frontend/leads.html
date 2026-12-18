@@ -196,7 +196,7 @@
                             </div>
                         </div>
                         <!-- Filter toggle button -->
-                        <button id="filter-toggle-btn" class="btn btn-sm btn-outline-secondary btn-filter-toggle" aria-label="Toggle filters" title="Filters">
+                        <button id="filter-toggle-btn" aria-controls="filter-panel" aria-expanded="false" class="btn btn-sm btn-outline-secondary btn-filter-toggle" aria-label="Toggle filters" title="Filters">
                             <i class="bi bi-funnel me-1" aria-hidden="true"></i>Filters
                             <span class="filter-dot" id="filter-active-dot" aria-hidden="true"></span>
                         </button>
@@ -322,6 +322,7 @@
                 </div>
                 <!-- ─────────────────────────────────────────────────────────── -->
 
+                <p id="leads-results-status" class="small text-muted mb-2" role="status" aria-live="polite" aria-atomic="true">Loading leads…</p>
                 <div class="table-shell mb-4">
                     <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 px-3 py-3 border-bottom">
                         <div>
@@ -332,6 +333,7 @@
                             <i class="bi bi-arrow-clockwise me-1" aria-hidden="true"></i> Refresh
                         </button>
                     </div>
+                    <p class="small px-3 mt-2 mb-2" id="import-job-status" role="status" aria-live="polite" aria-atomic="true"></p>
                     <div class="table-responsive">
                         <table class="table table-hover mb-0 align-middle">
                             <thead class="table-light">
@@ -371,7 +373,7 @@
                                     <th class="text-end">Actions</th>
                                 </tr>
                             </thead>
-                            <tbody id="leads-table-body">
+                            <tbody id="leads-table-body" aria-busy="true">
                                 <tr>
                                     <td colspan="8" class="text-center py-4 text-muted">
                                         <div class="spinner-border spinner-border-sm text-primary me-2" role="status" aria-label="Loading leads"></div>
@@ -414,7 +416,7 @@
                             </table>
                         </div>
                         <button type="submit" class="btn btn-primary w-100" id="upload-btn">Preview columns</button>
-                        <div id="upload-status" class="mt-2 text-center small" role="status" aria-live="polite"></div>
+                        <div id="upload-status" class="mt-2 text-center small" role="status" aria-live="polite" aria-atomic="true"></div>
                     </form>
                 </div>
             </div>
@@ -466,6 +468,7 @@
                         <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
                     </div>
                     <div class="modal-body">
+                        <p id="lead-save-status" class="small" role="status" aria-live="polite" aria-atomic="true"></p>
                         <div id="lead-form-error" class="alert alert-danger d-none" role="alert" aria-live="assertive"></div>
                         <div class="row g-3">
                             <div class="col-12">
@@ -554,6 +557,7 @@
     <script type="module" src="./main.js"></script>
     <script type="module">
         import { fetchWithAuth } from './api.js';
+        import { escapeHtml, showAccessibleModal, restoreFocus } from './main.js';
 
         // ─── State ──────────────────────────────────────────────────────────
         let allLeads = [];           // full unfiltered list (client-side search backup)
@@ -568,6 +572,9 @@
         let tagsLoadFailureMessage = 'Unable to load tag options.';
         let leadTagSelectionSafe = false;
         let leadModalSelectedTagIds = [];
+        let filterRequest = 0;
+        let leadsLoaded = false;
+        let importPollGeneration = 0;
 
         // ─── Utilities ──────────────────────────────────────────────────────
 
@@ -589,11 +596,15 @@
             }
         }
 
+        function safeTagColor(value) {
+            return /^#[0-9a-f]{6}$/i.test(String(value ?? '')) ? value : '#6366f1';
+        }
+
         /** Render colored tag badges for the table cell. */
         function renderTagBadges(tags) {
             if (!tags || tags.length === 0) return '<span class="text-muted">—</span>';
             return tags.map(t => {
-                const bg = t.color || '#6366f1';
+                const bg = safeTagColor(t.color);
                 const fg = contrastColor(bg);
                 return `<span class="tag-badge" style="background:${bg};color:${fg};" title="${escapeHtml(t.name)}">
                     <span class="tag-badge-dot" style="background:${fg};"></span>${escapeHtml(t.name)}
@@ -601,11 +612,6 @@
             }).join('');
         }
 
-        function escapeHtml(str) {
-            return String(str || '').replace(/[&<>"']/g, c => ({
-                '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-            }[c]));
-        }
 
         function formatTimestamp(value) {
             if (!value) return '-';
@@ -639,25 +645,30 @@
 
             tbody.innerHTML = errors.map(entry => `
                 <tr>
-                    <td class="fw-semibold">${entry.row ?? '-'}</td>
-                    <td>${entry.email || '<span class="text-muted">-</span>'}</td>
-                    <td>${entry.error || '<span class="text-muted">-</span>'}</td>
+                    <td class="fw-semibold">${escapeHtml(entry.row ?? '-')}</td>
+                    <td>${escapeHtml(entry.email) || '<span class="text-muted">-</span>'}</td>
+                    <td>${escapeHtml(entry.error) || '<span class="text-muted">-</span>'}</td>
                 </tr>
             `).join('');
         }
 
-        function openImportErrors(jobId) {
-            const job = allImportJobs.find(item => item.id === jobId);
+        function openImportErrors(jobId, trigger) {
+            const job = allImportJobs.find(item => String(item.id) === String(jobId));
             if (!job) return;
 
             document.getElementById('import-errors-meta').textContent =
                 `${job.filename} · ${job.failed_count} error${job.failed_count === 1 ? '' : 's'}`;
             renderImportErrorRows(job);
-            bootstrap.Modal.getOrCreateInstance(document.getElementById('importErrorsModal')).show();
+            showAccessibleModal(document.getElementById('importErrorsModal'), {
+                trigger, initialFocus: '.btn-close',
+                fallback: () => document.getElementById('refresh-history-btn'),
+            });
         }
 
         function renderLeadRows(leads) {
             const tbody = document.getElementById('leads-table-body');
+            document.getElementById('leads-results-status').textContent =
+                `Showing ${leads.length} of ${allLeads.length} leads.`;
 
             if (leads.length === 0) {
                 const searchQuery = (document.getElementById('lead-search')?.value || '').trim();
@@ -714,7 +725,7 @@
                     <td>${escapeHtml(lead.phone) || '<span class="text-muted">-</span>'}</td>
                     <td>${escapeHtml(lead.company) || '<span class="text-muted">-</span>'}</td>
                     <td>${renderTagBadges(lead.tags)}</td>
-                    <td><span class="chip" style="background:#e0f2fe;color:#0369a1;">${lead.score}</span></td>
+                    <td><span class="chip" style="background:#e0f2fe;color:#0369a1;">${escapeHtml(lead.score)}</span></td>
                     <td>${lead.global_unsubscribe
                         ? '<span class="chip" style="background:#fee2e2;color:#b91c1c;">Unsubscribed</span>'
                         : '<span class="chip" style="background:#dcfce7;color:#166534;">Active</span>'}</td>
@@ -751,15 +762,15 @@
 
             tbody.innerHTML = jobs.map(job => `
                 <tr>
-                    <td class="fw-semibold">${job.filename}</td>
-                    <td>${job.total_rows ?? 0}</td>
-                    <td><span class="chip" style="background:#dcfce7;color:#166534;">${job.imported_count ?? 0}</span></td>
-                    <td><span class="chip" style="background:#fee2e2;color:#b91c1c;">${job.failed_count ?? 0}</span></td>
-                    <td>${formatTimestamp(job.created_at)}</td>
+                    <td class="fw-semibold">${escapeHtml(job.filename)}</td>
+                    <td>${escapeHtml(job.total_rows ?? 0)}</td>
+                    <td><span class="chip" style="background:#dcfce7;color:#166534;">${escapeHtml(job.imported_count ?? 0)}</span></td>
+                    <td><span class="chip" style="background:#fee2e2;color:#b91c1c;">${escapeHtml(job.failed_count ?? 0)}</span></td>
+                    <td>${escapeHtml(formatTimestamp(job.created_at))}</td>
                     <td>
                         ${
                             (job.failed_count || 0) > 0
-                                ? `<button class="btn btn-sm btn-outline-danger view-import-errors-btn" data-job-id="${job.id}"><i class="bi bi-exclamation-triangle me-1" aria-hidden="true"></i>View</button>`
+                                ? `<button class="btn btn-sm btn-outline-danger view-import-errors-btn" data-job-id="${escapeHtml(job.id)}"><i class="bi bi-exclamation-triangle me-1" aria-hidden="true"></i>View</button>`
                                 : '<span class="text-muted small">None</span>'
                         }
                     </td>
@@ -767,7 +778,7 @@
             `).join('');
 
             document.querySelectorAll('.view-import-errors-btn').forEach(btn => {
-                btn.addEventListener('click', () => openImportErrors(btn.dataset.jobId));
+                btn.addEventListener('click', () => openImportErrors(btn.dataset.jobId, btn));
             });
         }
 
@@ -901,10 +912,11 @@
             `).join('');
         }
 
-        function openLeadModal(lead = null) {
+        function openLeadModal(lead = null, trigger = document.activeElement) {
             const form = document.getElementById('lead-form');
             form.reset();
             clearLeadFormErrors();
+            document.getElementById('lead-save-status').textContent = '';
             editingLeadId = lead ? lead.id : null;
 
             document.getElementById('leadModalTitle').textContent = lead ? 'Edit Lead' : 'Add Lead';
@@ -921,15 +933,28 @@
             leadModalSelectedTagIds = (lead?.tags || []).map(tag => String(tag.id));
             renderLeadTagOptions(leadModalSelectedTagIds);
 
-            bootstrap.Modal.getOrCreateInstance(document.getElementById('leadModal')).show();
-            document.getElementById('lead-email').focus();
+            showAccessibleModal(document.getElementById('leadModal'), {
+                trigger, initialFocus: '#lead-email',
+                fallback: () => document.getElementById('add-lead-btn'),
+            });
         }
 
         async function refreshLeadsAfterMutation() {
             const leads = await fetchLeadsWithFilters(activeFilters);
+            const focused = document.activeElement;
+            const table = document.getElementById('leads-table-body');
+            const hadRowFocus = table.contains(focused);
+            const selector = focused?.hasAttribute('data-edit-lead') ? '[data-edit-lead]' :
+                focused?.hasAttribute('data-delete-lead') ? '[data-delete-lead]' : null;
+            const targetId = selector ? focused.getAttribute(selector.slice(1, -1)) : null;
             allLeads = leads;
             renderStats(leads);
             applySearch();
+            if (hadRowFocus && !focused.isConnected) {
+                const replacement = selector && Array.from(table.querySelectorAll(selector))
+                    .find(element => element.getAttribute(selector.slice(1, -1)) === targetId);
+                restoreFocus(replacement, () => document.getElementById('add-lead-btn'));
+            }
             document.getElementById('lead-mutation-refresh-error').classList.add('d-none');
             document.getElementById('lead-mutation-refresh-error').classList.remove('d-flex');
         }
@@ -982,6 +1007,8 @@
 
             const saveButton = document.getElementById('save-lead-btn');
             const originalButtonHtml = saveButton.innerHTML;
+            const saveStatus = document.getElementById('lead-save-status');
+            saveStatus.textContent = 'Saving lead…';
             saveButton.disabled = true;
             saveButton.innerHTML = '<span class="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true"></span> Saving...';
 
@@ -997,16 +1024,19 @@
 
                 if (!response.ok) {
                     showLeadFormErrors(await readApiError(response));
+                    saveStatus.textContent = 'Lead was not saved.';
                     return;
                 }
 
                 bootstrap.Modal.getOrCreateInstance(document.getElementById('leadModal')).hide();
                 try {
                     await refreshLeadsAfterMutation();
+                    document.getElementById('leads-results-status').textContent = 'Lead saved. Results refreshed.';
                 } catch (refreshError) {
                     showLeadMutationRefreshError('Lead saved', refreshError);
                 }
             } catch (error) {
+                saveStatus.textContent = 'Lead was not saved.';
                 showLeadFormErrors({ detail: error.message || 'Unable to save this lead. Please try again.' });
             } finally {
                 saveButton.disabled = false;
@@ -1014,14 +1044,17 @@
             }
         }
 
-        function openDeleteLeadModal(lead) {
+        function openDeleteLeadModal(lead, trigger) {
             deleteModalSession += 1;
             deletingLeadId = lead.id;
             document.getElementById('delete-lead-label').textContent =
                 [lead.first_name, lead.last_name].filter(Boolean).join(' ') || lead.email;
             document.getElementById('delete-lead-error').textContent = '';
             document.getElementById('delete-lead-error').classList.add('d-none');
-            bootstrap.Modal.getOrCreateInstance(document.getElementById('deleteLeadModal')).show();
+            showAccessibleModal(document.getElementById('deleteLeadModal'), {
+                trigger, initialFocus: '.btn-outline-secondary[data-bs-dismiss="modal"]',
+                fallback: () => document.getElementById('add-lead-btn'),
+            });
         }
 
         async function confirmDeleteLead() {
@@ -1119,13 +1152,13 @@
                 return;
             }
             container.innerHTML = allTags.map(tag => {
-                const bg = tag.color || '#6366f1';
+                const bg = safeTagColor(tag.color);
                 const fg = contrastColor(bg);
-                const isSelected = selectedTagIds.has(tag.id);
+                const isSelected = selectedTagIds.has(String(tag.id));
                 return `
                 <button
                     class="tag-filter-chip${isSelected ? ' selected' : ''}"
-                    data-tag-id="${tag.id}"
+                    data-tag-id="${escapeHtml(tag.id)}"
                     style="background:${bg};color:${fg};border-color:${isSelected ? 'var(--focus-ring)' : bg};"
                     type="button"
                     aria-pressed="${isSelected}"
@@ -1192,13 +1225,13 @@
                 chips.push(`<span class="filter-active-badge"><i class="bi bi-tags me-1"></i>${tagCount} tag${tagCount > 1 ? 's' : ''}</span>`);
             }
             if (params.created_after) {
-                chips.push(`<span class="filter-active-badge"><i class="bi bi-calendar-check me-1"></i>After ${params.created_after}</span>`);
+                chips.push(`<span class="filter-active-badge"><i class="bi bi-calendar-check me-1"></i>After ${escapeHtml(params.created_after)}</span>`);
             }
             if (params.created_before) {
-                chips.push(`<span class="filter-active-badge"><i class="bi bi-calendar-x me-1"></i>Before ${params.created_before}</span>`);
+                chips.push(`<span class="filter-active-badge"><i class="bi bi-calendar-x me-1"></i>Before ${escapeHtml(params.created_before)}</span>`);
             }
             if (params.status) {
-                chips.push(`<span class="filter-active-badge"><i class="bi bi-person-check me-1"></i>${params.status.charAt(0).toUpperCase() + params.status.slice(1)}</span>`);
+                chips.push(`<span class="filter-active-badge"><i class="bi bi-person-check me-1"></i>${escapeHtml(params.status.charAt(0).toUpperCase() + params.status.slice(1))}</span>`);
             }
 
             if (chips.length) {
@@ -1217,19 +1250,37 @@
             return res.json();
         }
 
-        async function applyFilters() {
-            const params = getFilterParams();
-            activeFilters = params;
-            updateFilterIndicator(params);
-
+        async function refreshFilteredLeads(params, loadingMessage = 'Applying filters…') {
+            const request = ++filterRequest;
+            const status = document.getElementById('leads-results-status');
+            const table = document.getElementById('leads-table-body');
+            table.setAttribute('aria-busy', 'true');
+            status.textContent = loadingMessage;
             try {
                 const leads = await fetchLeadsWithFilters(params);
+                if (request !== filterRequest) return;
+                activeFilters = params;
+                leadsLoaded = true;
+                updateFilterIndicator(params);
                 allLeads = leads;
                 renderStats(leads);
-                renderLeadRows(leads);
-            } catch (e) {
-                console.error('Error applying filters:', e);
+                applySearch();
+            } catch (error) {
+                if (request !== filterRequest) return;
+                status.textContent = leadsLoaded
+                    ? 'Could not refresh leads. Previous results are still shown. Please retry.'
+                    : 'Could not load leads. Please retry.';
+                if (!leadsLoaded) {
+                    table.innerHTML = '<tr><td colspan="8" class="text-center text-muted py-4">Leads are unavailable.</td></tr>';
+                }
+                console.error('Error refreshing leads:', error);
+            } finally {
+                if (request === filterRequest) table.setAttribute('aria-busy', 'false');
             }
+        }
+
+        function applyFilters() {
+            return refreshFilteredLeads(getFilterParams());
         }
 
         function clearFilters() {
@@ -1237,9 +1288,7 @@
             document.getElementById('filter-date-after').value = '';
             document.getElementById('filter-date-before').value = '';
             document.querySelector('input[name="filter-status"][value=""]').checked = true;
-            activeFilters = {};
             renderTagFilterChips();
-            updateFilterIndicator({});
         }
 
         // ─── Data loading ────────────────────────────────────────────────────
@@ -1247,23 +1296,11 @@
         async function clearSearchAndFilters() {
             document.getElementById('lead-search').value = '';
             clearFilters();
-
-            try {
-                const leads = await fetchLeadsWithFilters({});
-                allLeads = leads;
-                renderStats(leads);
-                renderLeadRows(leads);
-            } catch (e) {
-                console.error('Error clearing search and filters:', e);
-            }
+            await refreshFilteredLeads({}, 'Clearing filters…');
         }
 
         async function loadLeads() {
-            const res = await fetchWithAuth('/leads/');
-            if (!res.ok) return;
-            allLeads = await res.json();
-            renderStats(allLeads);
-            renderLeadRows(allLeads);
+            await refreshFilteredLeads(activeFilters, 'Loading leads…');
         }
 
         async function loadImportHistory() {
@@ -1272,6 +1309,47 @@
             const payload = await res.json();
             allImportJobs = Array.isArray(payload) ? payload : (payload.results || []);
             renderImportHistory(allImportJobs);
+        }
+
+        // A successful upload is only queued (202). Poll the detail endpoint
+        // rather than claiming that it completed or relying on a paginated list.
+        async function pollImportJob(jobId) {
+            const generation = ++importPollGeneration;
+            const status = document.getElementById('import-job-status');
+            status.textContent = 'CSV import queued. Waiting for processing…';
+            if (!jobId) {
+                status.textContent = 'CSV import accepted. Refresh import history to check progress.';
+                return;
+            }
+
+            for (let attempt = 0; attempt < 20; attempt++) {
+                if (generation !== importPollGeneration) return;
+                try {
+                    const response = await fetchWithAuth(`/lead-import-jobs/${encodeURIComponent(jobId)}/`, { timeoutMs: 5000 });
+                    if (!response.ok) throw new Error('Import status unavailable');
+                    const job = await response.json();
+                    if (generation !== importPollGeneration) return;
+                    const total = Number(job.total_rows) || 0;
+                    const imported = Number(job.imported_count) || 0;
+                    const failed = Number(job.failed_count) || 0;
+                    if (total > 0 && imported + failed >= total) {
+                        const message = `CSV import complete: ${imported} imported, ${failed} failed (of ${total} rows).`;
+                        status.textContent = message;
+                        await Promise.allSettled([loadLeads(), loadImportHistory()]);
+                        return;
+                    }
+                    const message = `CSV import processing: ${imported} imported, ${failed} failed.`;
+                    if (status.textContent !== message) status.textContent = message;
+                } catch (error) {
+                    if (generation !== importPollGeneration) return;
+                    status.textContent = 'Could not check CSV import status. Retrying…';
+                }
+                await new Promise(resolve => setTimeout(resolve, 3000));
+            }
+            if (generation === importPollGeneration) {
+                status.textContent = 'CSV import completion could not be confirmed. Refresh import history to check the result.';
+                await loadImportHistory().catch(console.error);
+            }
         }
 
         // ─── Text search (client-side, applied on top of server results) ────
@@ -1309,22 +1387,16 @@
             document.getElementById('filter-toggle-btn').addEventListener('click', () => {
                 const isHidden = filterPanel.style.display === 'none';
                 filterPanel.style.display = isHidden ? 'block' : 'none';
+                document.getElementById('filter-toggle-btn').setAttribute('aria-expanded', String(isHidden));
             });
 
             document.getElementById('apply-filters-btn').addEventListener('click', applyFilters);
             document.getElementById('clear-filters-btn').addEventListener('click', async () => {
                 clearFilters();
-                try {
-                    const leads = await fetchLeadsWithFilters({});
-                    allLeads = leads;
-                    renderStats(leads);
-                    renderLeadRows(leads);
-                } catch (e) {
-                    console.error('Error clearing filters:', e);
-                }
+                await refreshFilteredLeads({}, 'Clearing filters…');
             });
 
-            document.getElementById('add-lead-btn').addEventListener('click', () => openLeadModal());
+            document.getElementById('add-lead-btn').addEventListener('click', event => openLeadModal(null, event.currentTarget));
             document.getElementById('lead-form').addEventListener('submit', submitLeadForm);
             document.getElementById('confirm-delete-lead-btn').addEventListener('click', confirmDeleteLead);
             document.getElementById('retry-lead-mutation-refresh-btn').addEventListener('click', retryLeadMutationRefresh);
@@ -1344,19 +1416,19 @@
                 const editButton = event.target.closest('[data-edit-lead]');
                 if (editButton) {
                     const lead = allLeads.find(item => String(item.id) === editButton.dataset.editLead);
-                    if (lead) openLeadModal(lead);
+                    if (lead) openLeadModal(lead, editButton);
                     return;
                 }
 
                 const deleteButton = event.target.closest('[data-delete-lead]');
                 if (deleteButton) {
                     const lead = allLeads.find(item => String(item.id) === deleteButton.dataset.deleteLead);
-                    if (lead) openDeleteLeadModal(lead);
+                    if (lead) openDeleteLeadModal(lead, deleteButton);
                     return;
                 }
 
                 if (event.target.closest('[data-open-add-lead]')) {
-                    openLeadModal();
+                    openLeadModal(null, event.target.closest('[data-open-add-lead]'));
                 }
             });
 
@@ -1450,7 +1522,8 @@
                     csvInput.value = '';
                     resetMapping();
                     bootstrap.Modal.getOrCreateInstance(document.getElementById('uploadModal')).hide();
-                    await Promise.allSettled([loadLeads(), loadImportHistory()]);
+                    void pollImportJob(data.job_id);
+                    await loadImportHistory().catch(console.error);
                 } catch {
                     showUploadStatus('Could not process the CSV. Please try again.', true);
                 } finally {
@@ -1671,7 +1744,7 @@
                                 <div class="progress mb-2" style="height: 10px;">
                                     <div id="scrape-progress-bar" class="progress-bar progress-bar-striped progress-bar-animated" role="progressbar" style="width: 10%"></div>
                                 </div>
-                                <div id="scrape-status-text" class="small text-muted">Starting...</div>
+                                <div id="scrape-status-text" class="small text-muted" role="status" aria-live="polite" aria-atomic="true">Starting...</div>
                                 <button type="button" class="btn btn-sm btn-outline-danger mt-2 d-none" id="retry-scrape-btn">Retry</button>
                             </div>
                         </div>

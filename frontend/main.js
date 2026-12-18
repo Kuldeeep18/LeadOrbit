@@ -5,6 +5,37 @@ const THEME_STORAGE_KEY = 'theme';
 const LEADORBIT_VERSION = 'v1.0.0-beta';
 const LEADORBIT_REPO_URL = 'https://github.com/Kuldeeep18/LeadOrbit';
 
+/** Escape untrusted values for HTML text and quoted attribute contexts.
+ * Not a URL, CSS or JavaScript sanitizer; validate those contexts separately.
+ */
+export function escapeHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, char => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[char]));
+}
+
+/** Restore focus to a visible control, or a fallback if a render removed it. */
+export function restoreFocus(trigger, fallback) {
+    const target = [trigger, fallback?.()].find(element =>
+        element?.isConnected && !element.disabled && element.getClientRects().length);
+    target?.focus();
+}
+
+/** Bootstrap already traps focus and handles Escape. Programmatic opens must
+ * also choose initial focus after the transition and restore the opener.
+ */
+export function showAccessibleModal(modal, { trigger = document.activeElement, initialFocus, fallback } = {}) {
+    const instance = bootstrap.Modal.getOrCreateInstance(modal);
+    if (modal.classList.contains('show')) return instance;
+    modal.addEventListener('shown.bs.modal', () => {
+        if (initialFocus) modal.querySelector(initialFocus)?.focus();
+    }, { once: true });
+    modal.addEventListener('hidden.bs.modal', () => restoreFocus(trigger, fallback), { once: true });
+    instance.show(trigger);
+    return instance;
+}
+
+
 // ==========================================
 // THEME MANAGEMENT
 // ==========================================
@@ -90,7 +121,7 @@ function showSessionTimeoutModal() {
         });
     }
 
-    modal.show();
+    showAccessibleModal(modalEl, { initialFocus: '#sessionStayLoggedInBtn' });
 }
 
 
@@ -583,7 +614,7 @@ function injectShortcutsModal() {
                 e.preventDefault();
                 const modalEl = document.getElementById('shortcutsHelpModal');
                 if (modalEl && window.bootstrap) {
-                    bootstrap.Modal.getOrCreateInstance(modalEl).show();
+                    showAccessibleModal(modalEl, { initialFocus: '.btn-close' });
                 }
             });
         }
@@ -601,10 +632,12 @@ function initKeyboardShortcuts() {
     setTimeout(injectShortcutsModal, 200);
 
     document.addEventListener('keydown', (event) => {
+        if (document.querySelector('.modal.show, dialog[open]')) return;
         const activeEl = document.activeElement;
         if (activeEl && (
             activeEl.tagName === 'INPUT' || 
-            activeEl.tagName === 'TEXTAREA' || 
+            activeEl.tagName === 'TEXTAREA' ||
+            activeEl.tagName === 'SELECT' ||
             activeEl.isContentEditable
         )) {
             return;
@@ -615,7 +648,7 @@ function initKeyboardShortcuts() {
             event.preventDefault();
             const modalEl = document.getElementById('shortcutsHelpModal');
             if (modalEl && window.bootstrap) {
-                bootstrap.Modal.getOrCreateInstance(modalEl).show();
+                showAccessibleModal(modalEl, { initialFocus: '.btn-close' });
             }
             return;
         }
