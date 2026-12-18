@@ -45,7 +45,7 @@ def send_notification(organization_id, event_type, payload):
     
     try:
         from firebase_admin import firestore
-        from datetime import datetime
+        from datetime import datetime, timezone
         
         db = firestore.client()
         doc_ref = db.collection('organizations').document(str(organization_id))
@@ -55,7 +55,7 @@ def send_notification(organization_id, event_type, payload):
             'type': event_type,
             'payload': payload,
             'read': False,
-            'created_at': datetime.utcnow().isoformat(),
+            'created_at': datetime.now(timezone.utc).isoformat(),
         })
         
         logger.info(f"Firebase notification sent: {event_type} for org {organization_id}")
