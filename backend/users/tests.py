@@ -2,7 +2,7 @@ import socket
 from unittest.mock import patch
 
 from django.core import mail
-from django.test import override_settings
+from django.test import TransactionTestCase, override_settings, skipUnlessDBFeature
 from rest_framework import status
 from rest_framework.test import APITestCase
 
@@ -581,3 +581,340 @@ class ResendVerificationTests(APITestCase):
         self.assertTrue(
             any('Sensitive SMTP server error' in message for message in captured_logs.output)
         )
+
+
+@override_settings(
+    EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
+    FRONTEND_BASE_URL='https://frontend.example.test',
+    AUTH_RATE_LIMIT_PER_MINUTE=0,
+)
+class OrganizationTeamTests(APITestCase):
+    TEAM_URL = '/api/v1/auth/team-members/'
+    ACCEPT_URL = '/api/v1/auth/accept-invite/'
+    PASSWORD = 'UnusualPass!721'
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.org = Organization.objects.create(name='Team One')
+        cls.other_org = Organization.objects.create(name='Team Two')
+        cls.admin = User.objects.create_user(
+            email='owner@team-one.test', password=cls.PASSWORD,
+            organization=cls.org, role=User.ROLE_ADMIN,
+        )
+        cls.manager = User.objects.create_user(
+            email='manager@team-one.test', password=cls.PASSWORD,
+            organization=cls.org, role=User.ROLE_MANAGER,
+        )
+        cls.member = User.objects.create_user(
+            email='member@team-one.test', password=cls.PASSWORD,
+            organization=cls.org, role=User.ROLE_MEMBER,
+        )
+        cls.foreign_admin = User.objects.create_user(
+            email='owner@team-two.test', password=cls.PASSWORD,
+            organization=cls.other_org, role=User.ROLE_ADMIN,
+        )
+
+    def setUp(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        self.addCleanup(cache.clear)
+        self.client.force_authenticate(self.admin)
+
+    def member_url(self, member):
+        return f'{self.TEAM_URL}{member.pk}/'
+
+    def invite(self, email='new@team-one.test', role=User.ROLE_MEMBER, **extra):
+        return self.client.post(
+            self.TEAM_URL + 'invite/',
+            {'email': email, 'role': role, **extra}, format='json',
+        )
+
+    def invite_token(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        link = next(line for line in mail.outbox[-1].body.splitlines() if line.startswith('https://'))
+        parsed = urlsplit(link)
+        self.assertEqual(parsed.netloc, 'frontend.example.test')
+        self.assertEqual(parsed.path, '/accept-invite.html')
+        self.assertEqual(parsed.query, '')
+        return parse_qs(parsed.fragment)['token'][0]
+
+    def accept(self, token, password=None, **extra):
+        self.client.force_authenticate(user=None)
+        return self.client.post(
+            self.ACCEPT_URL,
+            {'token': token, 'password': self.PASSWORD if password is None else password, **extra},
+            format='json',
+        )
+
+    def test_list_only_returns_own_members_and_safe_fields(self):
+        self.member.role = User.ROLE_LEGACY_USER
+        self.member.is_active = False
+        self.member.save(update_fields=['role', 'is_active'])
+        response = self.client.get(self.TEAM_URL, {'organization_id': str(self.other_org.pk)})
+        self.assertEqual(response.status_code, 200)
+        members = {row['email']: row for row in response.data}
+        self.assertEqual(set(members), {self.admin.email, self.manager.email, self.member.email})
+        self.assertEqual(members[self.member.email]['role'], User.ROLE_MEMBER)
+        self.assertFalse(members[self.member.email]['is_active'])
+        self.assertEqual(
+            set(members[self.admin.email]),
+            {'id', 'email', 'role', 'is_active', 'is_email_verified', 'created_at'},
+        )
+
+    def test_all_management_endpoints_reject_unauthenticated_and_non_admin_users(self):
+        unverified = User.objects.create_user(
+            email='unverified@team-one.test', organization=self.org,
+            role=User.ROLE_ADMIN, is_email_verified=False,
+        )
+        inactive = User.objects.create_user(
+            email='inactive@team-one.test', organization=self.org,
+            role=User.ROLE_ADMIN, is_active=False,
+        )
+        for user, expected in (
+            (None, 401), (self.manager, 403), (self.member, 403),
+            (unverified, 403), (inactive, 403),
+        ):
+            with self.subTest(user=user):
+                self.client.force_authenticate(user)
+                for response in (
+                    self.client.get(self.TEAM_URL),
+                    self.invite(),
+                    self.client.patch(self.member_url(self.member), {'role': 'ADMIN'}, format='json'),
+                    self.client.post(self.member_url(self.member) + 'deactivate/'),
+                ):
+                    self.assertEqual(response.status_code, expected)
+
+    def test_cross_tenant_changes_return_not_found(self):
+        role_response = self.client.patch(
+            self.member_url(self.foreign_admin), {'role': 'MEMBER'}, format='json',
+        )
+        deactivate_response = self.client.post(self.member_url(self.foreign_admin) + 'deactivate/')
+        self.assertEqual(role_response.status_code, 404)
+        self.assertEqual(deactivate_response.status_code, 404)
+        self.foreign_admin.refresh_from_db()
+        self.assertEqual(self.foreign_admin.role, User.ROLE_ADMIN)
+        self.assertTrue(self.foreign_admin.is_active)
+
+    def test_valid_role_change_and_deactivation(self):
+        response = self.client.patch(
+            self.member_url(self.member),
+            {'role': 'MANAGER', 'organization': str(self.other_org.pk), 'is_staff': True},
+            format='json',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.member.refresh_from_db()
+        self.assertEqual(self.member.role, User.ROLE_MANAGER)
+        self.assertEqual(self.member.organization_id, self.org.pk)
+        self.assertFalse(self.member.is_staff)
+        response = self.client.post(self.member_url(self.member) + 'deactivate/')
+        self.assertEqual(response.status_code, 200)
+        self.member.refresh_from_db()
+        self.assertFalse(self.member.is_active)
+        self.assertEqual(self.member.role, User.ROLE_MANAGER)
+
+    def test_invalid_role_and_inactive_role_changes_rejected(self):
+        for role in ('OWNER', 'USER', ''):
+            with self.subTest(role=role):
+                response = self.client.patch(self.member_url(self.member), {'role': role}, format='json')
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(self.invite(role=role).status_code, 400)
+        self.client.post(self.member_url(self.member) + 'deactivate/')
+        response = self.client.patch(self.member_url(self.member), {'role': 'ADMIN'}, format='json')
+        self.assertEqual(response.status_code, 400)
+
+    def test_cannot_demote_or_deactivate_last_usable_admin(self):
+        User.objects.create_user(
+            email='inactive-admin@team-one.test', organization=self.org,
+            role=User.ROLE_ADMIN, is_active=False,
+        )
+        User.objects.create_user(
+            email='unverified-admin@team-one.test', organization=self.org,
+            role=User.ROLE_ADMIN, is_email_verified=False,
+        )
+        response = self.client.patch(self.member_url(self.admin), {'role': 'MANAGER'}, format='json')
+        self.assertEqual(response.status_code, 400)
+        response = self.client.post(self.member_url(self.admin) + 'deactivate/')
+        self.assertEqual(response.status_code, 400)
+        self.admin.refresh_from_db()
+        self.assertTrue(self.admin.is_active)
+        self.assertEqual(self.admin.role, User.ROLE_ADMIN)
+
+    def test_self_demotion_allowed_only_when_another_usable_admin_remains(self):
+        self.assertEqual(
+            self.client.patch(self.member_url(self.manager), {'role': 'ADMIN'}, format='json').status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.patch(self.member_url(self.admin), {'role': 'MEMBER'}, format='json').status_code,
+            200,
+        )
+        # Even a stale authenticated user object cannot mutate team access.
+        self.assertEqual(self.invite().status_code, 403)
+        self.manager.refresh_from_db()
+        self.client.force_authenticate(self.manager)
+        self.assertEqual(
+            self.client.post(self.member_url(self.manager) + 'deactivate/').status_code,
+            400,
+        )
+
+    def test_deactivation_rejects_login_access_and_refresh_tokens(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+        from rest_framework.test import APIClient
+
+        refresh = RefreshToken.for_user(self.member)
+        self.assertEqual(self.client.post(self.member_url(self.member) + 'deactivate/').status_code, 200)
+        client = APIClient()
+        client.credentials(HTTP_AUTHORIZATION=f'Bearer {refresh.access_token}')
+        self.assertEqual(client.get('/api/v1/auth/me/').status_code, 401)
+        client.credentials()
+        self.assertEqual(client.post('/api/v1/token/refresh/', {'refresh': str(refresh)}, format='json').status_code, 401)
+        self.assertEqual(client.post(
+            '/api/v1/token/', {'email': self.member.email, 'password': self.PASSWORD}, format='json',
+        ).status_code, 401)
+
+    def test_invitation_acceptance_binds_email_org_and_role_and_cannot_replay(self):
+        from users.models import OrganizationInvite
+
+        response = self.invite('New@Team-One.test', User.ROLE_MANAGER, organization_id=str(self.other_org.pk))
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(set(response.data), {'detail'})
+        self.assertEqual(mail.outbox[-1].to, ['new@team-one.test'])
+        token = self.invite_token()
+        self.assertNotIn(token, str(response.data))
+        self.assertEqual(self.accept(
+            token, role='ADMIN', email='hijack@example.test', organization_id=str(self.other_org.pk),
+        ).status_code, 201)
+        invited = User.objects.get(email='new@team-one.test')
+        self.assertEqual(invited.organization_id, self.org.pk)
+        self.assertEqual(invited.role, User.ROLE_MANAGER)
+        self.assertTrue(invited.is_email_verified)
+        self.assertTrue(invited.check_password(self.PASSWORD))
+        self.assertFalse(invited.is_staff)
+        self.assertIsNotNone(OrganizationInvite.objects.get(email=invited.email).accepted_at)
+        self.assertEqual(self.accept(token).status_code, 400)
+
+    def test_existing_cross_tenant_and_own_emails_get_generic_response(self):
+        from users.models import OrganizationInvite
+
+        expected = self.invite('new@team-one.test').data
+        for email in (self.foreign_admin.email.upper(), self.member.email):
+            response = self.invite(email)
+            self.assertEqual(response.status_code, 202)
+            self.assertEqual(response.data, expected)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(OrganizationInvite.objects.count(), 1)
+
+    def test_bad_expired_and_mismatched_tokens_rejected(self):
+        from datetime import timedelta
+        from django.core import signing
+        from django.utils import timezone
+        from users.models import OrganizationInvite
+        from users.team import INVITE_SALT
+
+        self.invite()
+        token = self.invite_token()
+        invite = OrganizationInvite.objects.get()
+        wrong_org = signing.dumps(
+            {'invite_id': str(invite.pk), 'organization_id': str(self.other_org.pk)}, salt=INVITE_SALT,
+        )
+        for invalid in (token + 'x', wrong_org, signing.dumps({'invite_id': 'invalid'}, salt=INVITE_SALT)):
+            self.assertEqual(self.accept(invalid).status_code, 400)
+        invite.expires_at = timezone.now() - timedelta(seconds=1)
+        invite.save(update_fields=['expires_at'])
+        self.assertEqual(self.accept(token).status_code, 400)
+        self.assertFalse(User.objects.filter(email=invite.email).exists())
+
+    def test_signed_timestamp_expiry_rejected(self):
+        import time
+        from django.core import signing
+        from users.models import OrganizationInvite
+        from users.team import INVITE_MAX_AGE, INVITE_SALT
+
+        self.invite()
+        invite = OrganizationInvite.objects.get()
+        with patch('django.core.signing.time.time', return_value=time.time() - INVITE_MAX_AGE - 5):
+            token = signing.dumps(
+                {'invite_id': str(invite.pk), 'organization_id': str(invite.organization_id)},
+                salt=INVITE_SALT,
+            )
+        self.assertEqual(self.accept(token).status_code, 400)
+
+    def test_password_validation_does_not_consume_invite(self):
+        self.invite()
+        token = self.invite_token()
+        response = self.accept(token, password='123')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('password', response.data)
+        self.assertEqual(self.accept(token).status_code, 201)
+
+    def test_resending_revokes_old_invitation(self):
+        self.invite(role='MEMBER')
+        old_token = self.invite_token()
+        self.invite(role='ADMIN')
+        new_token = self.invite_token()
+        self.assertEqual(self.accept(old_token).status_code, 400)
+        self.assertEqual(self.accept(new_token).status_code, 201)
+        self.assertEqual(User.objects.get(email='new@team-one.test').role, 'ADMIN')
+
+    def test_existing_account_created_after_invite_is_not_modified(self):
+        self.invite()
+        token = self.invite_token()
+        existing = User.objects.create_user(
+            email='NEW@team-one.test', password='ExistingPassword!823', organization=self.other_org,
+        )
+        self.assertEqual(self.accept(token).status_code, 400)
+        existing.refresh_from_db()
+        self.assertEqual(existing.organization_id, self.other_org.pk)
+        self.assertTrue(existing.check_password('ExistingPassword!823'))
+
+    @patch('users.team.send_mail', side_effect=RuntimeError('SMTP failed'))
+    def test_delivery_failure_invalidates_invite(self, _send_mail):
+        from users.models import OrganizationInvite
+
+        response = self.invite()
+        self.assertEqual(response.status_code, 503)
+        self.assertFalse(OrganizationInvite.objects.exists())
+
+
+
+class ConcurrentTeamManagementTests(TransactionTestCase):
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_concurrent_self_demotions_preserve_one_admin(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        from django.db import connections
+        from rest_framework.exceptions import ValidationError
+        from users.team import change_member
+
+        organization = Organization.objects.create(name='Concurrent Team')
+        admins = [
+            User.objects.create_user(
+                email=f'admin-{idx}@concurrent.test',
+                organization=organization,
+                role=User.ROLE_ADMIN,
+            )
+            for idx in range(2)
+        ]
+        barrier = Barrier(2)
+
+        def demote(admin_id):
+            try:
+                actor = User.objects.get(pk=admin_id)
+                barrier.wait(timeout=10)
+                change_member(actor, admin_id, role=User.ROLE_MEMBER)
+                return 'updated'
+            except ValidationError:
+                return 'blocked'
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(demote, [admin.pk for admin in admins]))
+        self.assertCountEqual(results, ['updated', 'blocked'])
+        self.assertEqual(User.objects.filter(
+            organization=organization, role=User.ROLE_ADMIN,
+            is_active=True, is_email_verified=True,
+        ).count(), 1)

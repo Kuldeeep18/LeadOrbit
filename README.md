@@ -288,6 +288,11 @@ Core endpoints exposed by the current backend:
 
 - `POST /api/v1/auth/register/`
 - `GET/PATCH /api/v1/auth/me/`
+- `GET /api/v1/auth/team-members/` (organization admin; lists only current organization members)
+- `POST /api/v1/auth/team-members/invite/` (admin; accepts `email` and optional `role`)
+- `PATCH /api/v1/auth/team-members/{id}/` (admin; accepts `role`)
+- `POST /api/v1/auth/team-members/{id}/deactivate/` (admin)
+- `POST /api/v1/auth/accept-invite/` (public; accepts signed `token` and `password`)
 - `POST /api/v1/token/`
 - `POST /api/v1/token/refresh/`
 - `GET/POST /api/v1/leads/`
@@ -301,6 +306,21 @@ Core endpoints exposed by the current backend:
 - `GET /api/v1/connected-accounts/`
 - `GET /api/v1/auth/google/login`
 - `GET /api/v1/auth/google/callback`
+
+### Organization team management
+
+Verified organization admins can manage teammates in Settings → Team Members.
+Set `FRONTEND_BASE_URL` to your frontend origin and configure the Django email
+backend (SMTP in production, console email in local development) to deliver invitations.
+Each invitation is single-use, expires after 24 hours, and binds the email, role
+(`ADMIN`, `MANAGER`, or `MEMBER`) and organization on the server. Resending an
+invitation replaces any pending link for that email in the same organization.
+For privacy, the invitation endpoint gives the same response for existing
+accounts; an existing account is never transferred to a different organization.
+
+Admins can update active members' roles or deactivate accounts (which blocks sign-in
+and JWT access). Deactivation retains member records; it does not delete account
+data. The last active, verified organization admin cannot be demoted or deactivated.
 
 ## Testing
 

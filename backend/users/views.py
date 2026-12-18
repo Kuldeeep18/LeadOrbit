@@ -13,9 +13,13 @@ from django.utils import timezone
 from campaigns.tasks import _is_safe_outgoing_webhook_url
 from tenants.custom_domain import CustomDomainValidationError, normalize_tracking_domain, verify_cname_record
 from tenants.models import Organization
-from .models import User
+from .models import OrganizationInvite, User
 from .permissions import IsEmailVerified, IsOrgAdmin
-from .serializers import OrganizationSerializer, UserSerializer, RegisterSerializer
+from .serializers import (
+    AcceptTeamInviteSerializer, OrganizationSerializer, RegisterSerializer,
+    TeamInviteSerializer, TeamMemberSerializer, TeamRoleSerializer, UserSerializer,
+)
+from . import team
 from rest_framework_simplejwt.tokens import RefreshToken
 
 logger = logging.getLogger(__name__)
@@ -46,6 +50,74 @@ def send_verification_email(user):
 
 
 class AuthViewSet(viewsets.GenericViewSet):
+    @action(
+        detail=False, methods=['get'], url_path='team-members',
+        permission_classes=[IsAuthenticated, IsEmailVerified, IsOrgAdmin],
+    )
+    def team_members(self, request):
+        members = team.members_for_admin(request.user).order_by('email', 'id')
+        return Response(TeamMemberSerializer(members, many=True).data)
+
+    @action(
+        detail=False, methods=['post'], url_path='team-members/invite',
+        permission_classes=[IsAuthenticated, IsEmailVerified, IsOrgAdmin],
+    )
+    def invite_team_member(self, request):
+        serializer = TeamInviteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        invite = team.create_invite(request.user, **serializer.validated_data)
+        if invite is not None:
+            try:
+                team.send_invitation(invite)
+            except Exception:
+                # Do not log the exception or token: email transport errors may
+                # include message contents. Invalidate an undelivered invitation.
+                OrganizationInvite.objects.filter(
+                    pk=invite.pk, organization_id=request.user.organization_id,
+                    accepted_at__isnull=True,
+                ).delete()
+                logger.warning('Unable to deliver organization invitation.')
+                return Response(
+                    {'detail': 'Invitation could not be sent. Please try again later.'},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+        return Response(
+            {'detail': 'If the email is eligible, an invitation has been sent.'},
+            status=status.HTTP_202_ACCEPTED,
+        )
+
+    @action(
+        detail=False, methods=['patch'], url_path=f'team-members/{team.MEMBER_ID_PATTERN}',
+        permission_classes=[IsAuthenticated, IsEmailVerified, IsOrgAdmin],
+    )
+    def update_team_member(self, request, member_id):
+        serializer = TeamRoleSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        member = team.change_member(request.user, member_id, **serializer.validated_data)
+        return Response(TeamMemberSerializer(member).data)
+
+    @action(
+        detail=False, methods=['post'],
+        url_path=f'team-members/{team.MEMBER_ID_PATTERN}/deactivate',
+        permission_classes=[IsAuthenticated, IsEmailVerified, IsOrgAdmin],
+    )
+    def deactivate_team_member(self, request, member_id):
+        member = team.change_member(request.user, member_id, deactivate=True)
+        return Response(TeamMemberSerializer(member).data)
+
+    @action(
+        detail=False, methods=['post'], url_path='accept-invite',
+        permission_classes=[AllowAny], authentication_classes=[],
+    )
+    def accept_team_invite(self, request):
+        serializer = AcceptTeamInviteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        team.accept_invite(**serializer.validated_data)
+        return Response(
+            {'detail': 'Invitation accepted. You can now sign in.'},
+            status=status.HTTP_201_CREATED,
+        )
+
     @action(detail=False, methods=['post'], permission_classes=[AllowAny])
     def register(self, request):
         serializer = RegisterSerializer(data=request.data)

@@ -173,6 +173,40 @@
                         </div>
                     </div>
 
+                    <div class="col-12 d-none" id="team-members-section" hidden>
+                        <section class="glass-card p-4" aria-labelledby="team-members-heading">
+                            <div class="section-title" id="team-members-heading"><i class="bi bi-people me-2 text-primary" aria-hidden="true"></i>Team Members</div>
+                            <p class="text-muted small">Manage access to this organization. Invitations expire after 24 hours.</p>
+                            <p id="team-status" class="small" role="status" aria-live="polite"></p>
+                            <fieldset id="team-controls" disabled>
+                                <form id="team-invite-form" class="row g-2 align-items-end mb-4">
+                                    <div class="col-md">
+                                        <label class="form-label small fw-semibold" for="team-invite-email">Teammate email</label>
+                                        <input class="form-control" id="team-invite-email" type="email" maxlength="254" required autocomplete="off">
+                                    </div>
+                                    <div class="col-md-3">
+                                        <label class="form-label small fw-semibold" for="team-invite-role">Role</label>
+                                        <select class="form-select" id="team-invite-role">
+                                            <option value="MEMBER">Member</option>
+                                            <option value="MANAGER">Manager</option>
+                                            <option value="ADMIN">Admin</option>
+                                        </select>
+                                    </div>
+                                    <div class="col-md-auto">
+                                        <button class="btn btn-primary" type="submit">Send invitation</button>
+                                    </div>
+                                </form>
+                                <div class="table-responsive">
+                                    <table class="table align-middle">
+                                        <thead><tr><th scope="col">Email</th><th scope="col">Role</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
+                                        <tbody id="team-members-list"></tbody>
+                                    </table>
+                                </div>
+                                <button type="button" class="btn btn-sm btn-outline-secondary" id="team-refresh">Refresh team</button>
+                            </fieldset>
+                        </section>
+                    </div>
+
                     <div class="col-lg-6">
                         <div class="glass-card p-4">
                             <div class="section-title"><i class="bi bi-envelope-check me-2 text-primary" aria-hidden="true"></i>Email Accounts</div>
@@ -300,6 +334,7 @@
     <script type="module" src="./main.js"></script>
     <script type="module">
         import { fetchWithAuth, clearTokens, API_BASE } from './api.js';
+        import { initTeamMembers } from './team-members.js';
 
         function escapeHtml(value) {
             return String(value ?? '').replace(/[&<>"']/g, (c) => ({
@@ -312,6 +347,10 @@
         }
 
         function showConfirmModal(title, message, confirmLabel, onConfirm) {
+            if (!window.bootstrap?.Modal) {
+                if (window.confirm(message)) onConfirm?.();
+                return;
+            }
             const modalHtml = `
                 <div class="modal fade" id="dynamicConfirmModal" tabindex="-1">
                     <div class="modal-dialog">
@@ -521,6 +560,7 @@
                     const user = await res.json();
                     document.getElementById('profile-email').value = user.email;
                     document.getElementById('profile-role').value = user.role || 'ADMIN';
+                    initTeamMembers(user, showConfirmModal);
                     if (user.organization) {
                         document.getElementById('org-name').value = user.organization.name;
                         document.getElementById('org-id').value = user.organization.id;

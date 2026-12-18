@@ -43,3 +43,18 @@ class User(AbstractBaseUser, PermissionsMixin, TenantModel):
 
     def __str__(self):
         return self.email
+
+
+class OrganizationInvite(TenantModel):
+    """A single-use invitation; the signed link itself is never stored."""
+
+    email = models.EmailField()
+    role = models.CharField(max_length=20, choices=User.ROLE_CHOICES[:3])
+    created_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, related_name='sent_team_invites',
+    )
+    expires_at = models.DateTimeField()
+    accepted_at = models.DateTimeField(null=True, blank=True)
+
+    # Acceptance is unauthenticated and always resolves both signed IDs explicitly.
+    objects = models.Manager()

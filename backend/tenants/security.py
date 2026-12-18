@@ -57,6 +57,7 @@ class RateLimitMiddleware(MiddlewareMixin):
     AUTH_PATH_PREFIXES = (
         '/api/v1/token/',
         '/api/v1/auth/register/',
+        '/api/v1/auth/accept-invite/',
         '/api/v1/auth/login/',
     )
     # Fallback in-memory store used only when cache/Redis is unavailable

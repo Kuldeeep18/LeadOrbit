@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="referrer" content="no-referrer">
+    <title>Accept Team Invitation - LeadOrbit</title>
+    <link rel="stylesheet" href="./theme.css">
+    <style>
+        body { min-height: 100vh; display: grid; place-items: center; margin: 0; padding: 24px; box-sizing: border-box; overflow: auto; }
+        main { width: 100%; max-width: 460px; padding: 28px; box-sizing: border-box; }
+        label, input { display: block; width: 100%; box-sizing: border-box; }
+        label { margin: 16px 0 6px; }
+        input { padding: 12px; border: 1px solid #888; border-radius: 6px; }
+        button { margin: 20px 0; padding: 12px 16px; border-radius: 6px; cursor: pointer; }
+        [hidden] { display: none !important; }
+    </style>
+</head>
+<body>
+    <main class="glass-card">
+        <h1>Join your LeadOrbit team</h1>
+        <p>Create a password to accept your organization's invitation.</p>
+        <p id="invite-status" role="status" aria-live="polite"></p>
+        <form id="accept-invite-form" hidden>
+            <label for="invite-password">Password</label>
+            <input id="invite-password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required>
+            <label for="invite-password-confirm">Confirm password</label>
+            <input id="invite-password-confirm" type="password" autocomplete="new-password" minlength="8" maxlength="128" required>
+            <button type="submit" id="accept-button">Accept invitation</button>
+        </form>
+        <a href="login.html">Go to sign in</a>
+    </main>
+    <script type="module" src="./accept-invite.js"></script>
+</body>
+</html>
