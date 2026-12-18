@@ -17,7 +17,10 @@ from django.conf import settings
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
-from .email_rendering import build_email_bodies
+from .email_rendering import (
+    TEST_HEADER, TEST_MESSAGE_ID_MARKER, build_email_bodies,
+    is_test_message_id, is_test_subject,
+)
 
 logger = logging.getLogger(__name__)
 BOUNCE_SENDER_NAMES = {'mailer-daemon', 'postmaster'}
@@ -126,6 +129,25 @@ def _extract_text_from_message(message):
     return '\n'.join(parts)
 
 
+def is_test_bounce(message):
+    if message is None:
+        return False
+    for part in message.walk():
+        if (
+            part.get(TEST_HEADER) == '1'
+            or is_test_subject(part.get('Subject'))
+            or is_test_message_id(part.get('Message-ID'))
+            or is_test_message_id(part.get('Original-Message-ID'))
+        ):
+            return True
+    text = _extract_text_from_message(message)
+    return bool(
+        re.search(r'(?im)^\s*(?:Original-)?Message-ID:.*\.leadorbit-test@', text)
+        or re.search(r'(?im)^\s*Subject:\s*\[TEST\]', text)
+        or re.search(r'(?im)^\s*X-LeadOrbit-Test:\s*1\s*$', text)
+    )
+
+
 def _normalize_email_list(values, account_email=None):
     """Normalize parsed addresses and drop duplicates plus sender/bounce aliases."""
     ignored = {(account_email or '').strip().lower(), 'mailer-daemon', 'postmaster'}
@@ -185,7 +207,7 @@ def add_reply_headers(message, references):
 
 
 def send_gmail(account, to_email, subject, body_html, unsubscribe_url=None, thread_id=None,
-               *, references=None, return_metadata=False):
+               *, references=None, return_metadata=False, is_test=False):
     """
     Compose and send an email via the Gmail API.
 
@@ -198,7 +220,12 @@ def send_gmail(account, to_email, subject, body_html, unsubscribe_url=None, thre
     message['to'] = to_email
     message['from'] = account.email_address
     message['subject'] = subject
-    message['Message-ID'] = make_msgid(domain=account.email_address.rsplit('@', 1)[-1])
+    message['Message-ID'] = make_msgid(
+        domain=account.email_address.rsplit('@', 1)[-1],
+        idstring=TEST_MESSAGE_ID_MARKER if is_test else None,
+    )
+    if is_test:
+        message[TEST_HEADER] = '1'
     add_reply_headers(message, references)
     if unsubscribe_url:
         message['List-Unsubscribe'] = f"<{unsubscribe_url}>"
@@ -308,6 +335,7 @@ def find_gmail_bounce_candidates(account, max_results=25):
                 {
                     'message_id': message_id,
                     'subject': parsed.get('Subject', '') if parsed else '',
+                    'is_test': is_test_bounce(parsed),
                     'failed_recipients': _extract_failed_recipients(
                         parsed,
                         account_email=account.email_address,

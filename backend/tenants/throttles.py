@@ -21,3 +21,16 @@ class TenantRateThrottle(SimpleRateThrottle):
 
 class TenantAIThrottle(TenantRateThrottle):
     scope = 'tenant_ai'
+
+
+class CampaignTestSendThrottle(SimpleRateThrottle):
+    """Separate from campaign delivery quotas; limit test emails per caller."""
+
+    scope = 'campaign_test_send'
+    rate = '5/minute'
+
+    def get_cache_key(self, request, view):
+        user = request.user
+        if not user or not user.is_authenticated:
+            return None
+        return self.cache_format % {'scope': self.scope, 'ident': user.pk}

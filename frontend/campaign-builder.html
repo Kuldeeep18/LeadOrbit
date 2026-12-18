@@ -1013,6 +1013,37 @@
         .subject-counter.good { color: #16a34a; }
         .subject-counter.warn { color: #d97706; }
         .subject-counter.bad  { color: #dc2626; }
+            #step-preview-dialog {
+            width: min(720px, calc(100% - 24px));
+            max-height: 90vh;
+            overflow: auto;
+            padding: 24px;
+            border: 1px solid var(--line);
+            border-radius: 12px;
+            background: var(--panel);
+            color: var(--ink-900);
+        }
+        #step-preview-dialog::backdrop { background: rgba(0, 0, 0, 0.65); }
+        .step-preview-header, .step-preview-actions {
+            display: flex; align-items: center; justify-content: space-between; gap: 12px;
+        }
+        .step-preview-header h2 { font-size: 1.25rem; margin: 0; }
+        .step-preview-actions { justify-content: flex-end; margin-top: 16px; }
+        .step-preview-grid {
+            display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px;
+        }
+        #step-preview-dialog fieldset { border: 0; padding: 0; margin: 0 0 16px; min-width: 0; }
+        #step-preview-dialog label { display: block; }
+        .step-preview-summary {
+            display: grid; grid-template-columns: auto 1fr; gap: 6px 16px;
+            overflow-wrap: anywhere; margin-top: 16px;
+        }
+        .step-preview-summary dd { margin: 0; }
+        #step-preview-frame {
+            width: 100%; height: 240px; border: 1px solid var(--line); border-radius: 8px;
+            background: #fff; pointer-events: none;
+        }
+        #step-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
     </style>
 </head>
 <body class="builder-page">
@@ -1316,12 +1347,52 @@
   </div>
 </div>
 
+    <dialog id="step-preview-dialog" aria-labelledby="step-preview-heading">
+        <div class="step-preview-header">
+            <h2 id="step-preview-heading">Preview / Send Test</h2>
+            <button type="button" class="btn btn-sm btn-outline-secondary" id="step-preview-close">Close</button>
+        </div>
+        <p class="small text-muted">Preview a saved email step with fictional sample data. Test messages go only to your verified email and do not enroll leads or update campaign statistics.</p>
+        <p id="step-preview-status" role="status" aria-live="polite"></p>
+        <form id="step-preview-form" hidden>
+            <fieldset id="step-preview-inputs">
+                <legend class="ep-label">Sample lead (leave fields empty to test fallbacks)</legend>
+                <div class="step-preview-grid">
+                    <label class="ep-label">First name<input class="ep-input" id="preview-first-name" value="Alex" maxlength="100"></label>
+                    <label class="ep-label">Last name<input class="ep-input" id="preview-last-name" value="Morgan" maxlength="100"></label>
+                    <label class="ep-label">Company<input class="ep-input" id="preview-company" value="Example Company" maxlength="255"></label>
+                    <label class="ep-label">Sample email<input class="ep-input" id="preview-email" type="email" value="alex@example.test" maxlength="254"></label>
+                </div>
+                <label class="ep-label" for="preview-custom-variables">Custom merge tags (optional JSON object)</label>
+                <textarea class="ep-input" id="preview-custom-variables" rows="2" placeholder='{"icebreaker":"Loved your product"}' maxlength="13000"></textarea>
+                <button type="submit" class="btn btn-outline-primary mt-2" id="step-preview-render">Render preview</button>
+            </fieldset>
+        </form>
+        <section id="step-preview-result" hidden aria-label="Rendered email preview">
+            <dl class="step-preview-summary">
+                <dt>To (test only)</dt><dd id="step-preview-recipient"></dd>
+                <dt>From</dt><dd id="step-preview-sender"></dd>
+                <dt>Subject</dt><dd id="step-preview-subject"></dd>
+            </dl>
+            <iframe id="step-preview-frame" title="Rendered email — external content disabled" sandbox="" referrerpolicy="no-referrer" tabindex="-1"></iframe>
+            <details class="mt-2"><summary>Plain text version</summary><pre id="step-preview-text"></pre></details>
+            <p class="small text-muted">Remote images, scripts and links are disabled in the preview. AI personalization is not run.</p>
+        </section>
+        <div class="step-preview-actions">
+            <button type="button" class="btn btn-primary" id="step-preview-send" disabled>Send test email</button>
+        </div>
+    </dialog>
+
     <script type="module" src="/main.js"></script>
     <script type="module">
         import { fetchWithAuth } from './api.js';
+        import { openStepPreview } from './step-preview.js';
 
         // ─── STATE ──────────────────────────
         let campaignId = null;
+        let savedSequenceSteps = [];
+        let savedSenderId = null;
+        let canPreviewSteps = false;
         let selectedNodeIndex = null;
         let addInsertIndex = null; // where the "+" was clicked
         let addBranchTarget = null; // optional { parentIndex, branch }
@@ -1891,6 +1962,26 @@ ${rows || `
             `;
         }
 
+        function rememberSavedSequence(campaign) {
+            savedSequenceSteps = Array.isArray(campaign.steps) ? campaign.steps : [];
+            savedSenderId = campaign.connected_account?.id || null;
+        }
+
+        function previewSelectedEmail(step) {
+            const saved = savedSequenceSteps.find(item =>
+                item.step_order === selectedNodeIndex + 1 && item.channel_type === 'EMAIL'
+            );
+            // A save can recreate SequenceStep IDs. Do not assume a local index
+            // or unsaved draft has the same identity as the stored email.
+            const matches = saved?.id && (saved.template_subject || '') === (step.subject || '') &&
+                (saved.template_body || '') === (step.body || '');
+            openStepPreview({
+                campaignId,
+                stepId: matches ? saved.id : null,
+                senderChanged: (selectedConnectedAccountId || null) !== savedSenderId,
+            });
+        }
+
         async function saveCampaign() {
             const name = document.getElementById('campaign-name').value;
             // const settings = { steps: steps.map((s, i) => ({ ...s, step_order: i + 1 })) };
@@ -1940,6 +2031,7 @@ ${rows || `
 
             const data = await res.json();
 campaignId = data.id;
+            rememberSavedSequence(data);
 
 updateCampaignIdDisplay();
 
@@ -2135,7 +2227,7 @@ return data;
                         delayText = `Wait ${step.delay_value || 1} ${step.delay_unit || 'day(s)'}`;
                     }
                     let meta = step.type === 'EMAIL'
-                        ? (step.subject ? step.subject.substring(0, 40) : '<span class="node-error">Content required</span>')
+                        ? (step.subject ? escapeHtml(step.subject.substring(0, 40)) : '<span class="node-error">Content required</span>')
                         : (step.type === 'WAIT' ? delayText : info.meta);
 
                     if (step.type === 'LINKEDIN') {
@@ -2389,13 +2481,14 @@ return data;
                 </div>
                 <div class="mb-3">
                     <div class="ep-label">Subject <span class="text-muted fw-normal">&middot; Add Cc</span></div>
-                    <input type="text" class="ep-input" id="ep-subject" placeholder="Subject" value="${step.subject || ''}">
+                    <input type="text" class="ep-input" id="ep-subject" placeholder="Subject" value="${escapeHtml(step.subject || '')}">
                     <div class="subject-counter" id="ep-subject-counter" aria-live="polite"></div>
                 </div>
                 <div class="mb-3">
                     <div class="ep-label">Body</div>
-                    <textarea class="ep-textarea" id="ep-body" placeholder="Write your email content...">${step.body || ''}</textarea>
+                    <textarea class="ep-textarea" id="ep-body" placeholder="Write your email content...">${escapeHtml(step.body || '')}</textarea>
                 </div>
+                ${canPreviewSteps ? '<button type="button" class="btn btn-outline-primary w-100 mb-3" id="open-step-preview">Preview / Send Test</button>' : ''}
                 <div class="mb-3">
                     <div class="ep-label">Merge Tags</div>
                     <div class="d-flex flex-wrap gap-2">
@@ -2489,6 +2582,7 @@ return data;
 
             document.getElementById('open-template-library-btn').addEventListener('click', openTemplateLibrary);
             document.getElementById('save-template-btn').addEventListener('click', () => saveCurrentStepAsTemplate(step));
+            document.getElementById('open-step-preview')?.addEventListener('click', () => previewSelectedEmail(step));
 
             // AI Generate button
         }
@@ -2884,6 +2978,16 @@ updateCampaignIdDisplay();
                 });
             });
 
+            // Only managers and admins have access to preview/test-send.
+            try {
+                const me = await fetchWithAuth('/auth/me/');
+                if (me.ok) {
+                    const user = await me.json();
+                    canPreviewSteps = user.is_active === true && user.is_email_verified === true &&
+                        ['ADMIN', 'MANAGER'].includes(user.role);
+                }
+            } catch (e) { console.warn('Unable to check preview permissions'); }
+
             // Load connected accounts
             try {
                 const res = await fetchWithAuth('/connected-accounts/');
@@ -2902,6 +3006,7 @@ updateCampaignIdDisplay();
                     if (res.ok) {
                         const data = await res.json();
                        campaignId = data.id;
+            rememberSavedSequence(data);
 
 updateCampaignIdDisplay();
 
@@ -2918,8 +3023,15 @@ document.getElementById('campaign-name').value = data.name;
                             selectedLeadIds = new Set(data.enrolled_lead_ids);
                         }
                         // Restore steps from settings
-                        if (data.settings && data.settings.steps) {
+                        if (Array.isArray(data.settings?.steps)) {
                             steps = data.settings.steps;
+                        } else if (Array.isArray(data.steps)) {
+                            steps = data.steps.map(saved => ({
+                                type: saved.channel_type,
+                                subject: saved.template_subject || '',
+                                body: saved.template_body || '',
+                                delay_minutes: saved.delay_minutes || 0,
+                            }));
                         }
 
                         const settings = data.settings || {};

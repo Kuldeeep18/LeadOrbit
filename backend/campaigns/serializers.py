@@ -243,3 +243,31 @@ class CampaignLeadSerializer(serializers.ModelSerializer):
     class Meta:
         model = CampaignLead
         fields = '__all__'
+
+class SampleLeadSerializer(serializers.Serializer):
+    first_name = serializers.CharField(max_length=100, required=False, allow_blank=True)
+    last_name = serializers.CharField(max_length=100, required=False, allow_blank=True)
+    company = serializers.CharField(max_length=255, required=False, allow_blank=True)
+    email = serializers.EmailField(max_length=254, required=False, allow_blank=True)
+    custom_variables = serializers.DictField(
+        child=serializers.CharField(max_length=500, allow_blank=True, allow_null=True),
+        required=False,
+    )
+
+    def validate_custom_variables(self, variables):
+        if len(variables) > 25 or any(not key or len(key) > 64 for key in variables):
+            raise serializers.ValidationError('Use at most 25 custom variables with names of 1–64 characters.')
+        return variables
+
+
+class StepPreviewSerializer(serializers.Serializer):
+    step_id = serializers.UUIDField()
+    sample_lead = SampleLeadSerializer(required=False)
+    preview_digest = serializers.RegexField(r'^[0-9a-f]{64}$', required=False)
+
+    def validate(self, attrs):
+        unknown = set(self.initial_data) - set(self.fields)
+        if unknown:
+            # In particular, no caller-supplied recipient, From, CC or BCC.
+            raise serializers.ValidationError({'detail': 'Only step_id, sample_lead and preview_digest are accepted.'})
+        return attrs

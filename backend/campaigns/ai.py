@@ -204,13 +204,17 @@ def _apply_merge_tags(text, lead):
     return MERGE_TAG_PATTERN.sub(replace_match, base)
 
 
+def render_merge_tags(template_subject, template_body, lead):
+    """Render the same deterministic merge tags used by real campaign sends."""
+    return _apply_merge_tags(template_subject, lead), _apply_merge_tags(template_body, lead)
+
+
 def personalize_email(template_subject, template_body, lead):
     """
     Personalize an email template for one lead with the configured AI provider.
     Falls back to plain merge-tag substitution whenever AI is off or fails.
     """
-    merged_subject = _apply_merge_tags(template_subject, lead)
-    merged_body = _apply_merge_tags(template_body, lead)
+    merged_subject, merged_body = render_merge_tags(template_subject, template_body, lead)
 
     try:
         organization = lead.organization

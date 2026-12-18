@@ -19,11 +19,13 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
 from leads.models import Lead
-from tenants.throttles import TenantAIThrottle, TenantRateThrottle
+from tenants.throttles import CampaignTestSendThrottle, TenantAIThrottle, TenantRateThrottle
 from users.permissions import IsOrgManager
 
 from .models import Campaign, CampaignLead, SequenceStep, EmailTemplate
-from .serializers import CampaignSerializer, SequenceStepSerializer, EmailTemplateSerializer
+from .serializers import CampaignSerializer, SequenceStepSerializer, EmailTemplateSerializer, StepPreviewSerializer
+from .email_rendering import is_test_message_id, is_test_subject
+from .step_preview import dispatch_test_email, prepare_step_preview
 
 logger = logging.getLogger(__name__)
 STALE_AFTER_DAYS = 14
@@ -50,6 +52,8 @@ class CampaignViewSet(viewsets.ModelViewSet):
         'pause',
         'resume',
         'process_now',
+        'preview_step',
+        'test_send',
     })
     resource_intensive_actions = frozenset({'enroll', 'launch', 'process_now'})
 
@@ -63,9 +67,14 @@ class CampaignViewSet(viewsets.ModelViewSet):
         throttles = super().get_throttles()
         if self.action in self.resource_intensive_actions:
             throttles.append(TenantAIThrottle())
+        if self.action == 'test_send':
+            throttles.append(CampaignTestSendThrottle())
         return throttles
 
     def get_queryset(self):
+        if self.action in {'preview_step', 'test_send'}:
+            # These actions do not need to load CampaignLead rows or counters.
+            return Campaign.objects.filter(organization_id=self.request.user.organization_id)
         cutoff = timezone.now() - timedelta(days=STALE_AFTER_DAYS)
         return (
             Campaign.objects.filter(organization=self.request.user.organization)
@@ -86,6 +95,48 @@ class CampaignViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         serializer.save(organization=self.request.user.organization)
 
+
+    @action(detail=True, methods=['post'], url_path='preview-step')
+    def preview_step(self, request, pk=None):
+        campaign = self.get_object()
+        serializer = StepPreviewSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        preview, _ = prepare_step_preview(
+            campaign, request.user, data['step_id'], data.get('sample_lead'),
+        )
+        return Response(preview)
+
+    @action(detail=True, methods=['post'], url_path='test-send')
+    def test_send(self, request, pk=None):
+        campaign = self.get_object()
+        serializer = StepPreviewSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        preview, account = prepare_step_preview(
+            campaign, request.user, data['step_id'], data.get('sample_lead'),
+        )
+        if account is None:
+            return Response({'detail': preview['send_unavailable_reason']}, status=status.HTTP_400_BAD_REQUEST)
+        if data.get('preview_digest') and data['preview_digest'] != preview['preview_digest']:
+            return Response(
+                {'detail': 'The saved email or sender has changed. Preview it again before sending.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        try:
+            dispatch_test_email(account, preview)
+        except Exception:
+            # Do not expose provider exceptions, credentials or message contents.
+            logger.warning('Campaign test email dispatch failed.')
+            return Response(
+                {'detail': 'The test email could not be confirmed by the sender. Check your connected mailbox.'},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        return Response({
+            'detail': 'Test email sent to your verified email address.',
+            'recipient': preview['recipient'],
+            'subject': preview['subject'],
+        })
 
     @action(detail=True, methods=['post'])
     def enroll(self, request, pk=None):
@@ -502,6 +553,8 @@ class WebhookView(APIView):
         event_type = (request.data.get('event') or '').strip().lower()
         lead_email = str(request.data.get('email') or '').strip()
         message_id = request.data.get('message_id') or request.data.get('messageId')
+        if is_test_message_id(message_id) or is_test_subject(request.data.get('subject')):
+            return Response({'status': 'received'}, status=status.HTTP_200_OK)
         bounce_details = self._extract_bounce_details(request.data)
         
         # Simple MVP tracking

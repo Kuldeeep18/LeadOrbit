@@ -7,8 +7,8 @@ from email.mime.text import MIMEText
 from email.parser import BytesParser
 from email.utils import formataddr, make_msgid
 
-from .email_rendering import build_email_bodies
-from .gmail_service import _extract_failed_recipients, add_reply_headers
+from .email_rendering import TEST_HEADER, TEST_MESSAGE_ID_MARKER, build_email_bodies
+from .gmail_service import _extract_failed_recipients, add_reply_headers, is_test_bounce
 
 logger = logging.getLogger(__name__)
 IMAP_TIMEOUT_SECONDS = 20
@@ -57,7 +57,7 @@ def _connect_smtp(account):
     return client
 
 
-def send_smtp_email(account, to_email, subject, body_html, unsubscribe_url=None, *, references=None):
+def send_smtp_email(account, to_email, subject, body_html, unsubscribe_url=None, *, references=None, is_test=False):
     """
     Send an HTML email via a custom SMTP account and return the RFC Message-ID.
     """
@@ -66,8 +66,13 @@ def send_smtp_email(account, to_email, subject, body_html, unsubscribe_url=None,
     message['From'] = formataddr(('LeadOrbit', account.email_address))
     message['Subject'] = subject
 
-    message_id = make_msgid(domain=(account.email_address.split('@', 1)[-1] if '@' in account.email_address else None))
+    message_id = make_msgid(
+        domain=(account.email_address.split('@', 1)[-1] if '@' in account.email_address else None),
+        idstring=TEST_MESSAGE_ID_MARKER if is_test else None,
+    )
     message['Message-ID'] = message_id
+    if is_test:
+        message[TEST_HEADER] = '1'
     add_reply_headers(message, references)
 
     if unsubscribe_url:
@@ -157,6 +162,7 @@ def find_imap_bounce_candidates(account, max_results=25):
                     {
                         'message_id': message_id,
                         'subject': str(parsed.get('Subject', '') or ''),
+                        'is_test': is_test_bounce(parsed),
                         'failed_recipients': _extract_failed_recipients(
                             parsed,
                             account_email=account.email_address,
