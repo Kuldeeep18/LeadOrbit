@@ -1308,7 +1308,10 @@ def check_imap_bounces():
 
             processed = False
             try:
-                if not failed_recipients:
+                if candidate.get('is_test'):
+                    # Test messages are never associated with enrolled leads.
+                    pass
+                elif not failed_recipients:
                     logger.warning(
                         f"Bounce email {message_id} for {account.email_address} did not expose a failed recipient."
                     )

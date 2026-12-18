@@ -8,6 +8,7 @@ first. Bodies that already contain markup (pasted HTML templates) are kept.
 """
 import html
 import re
+from types import SimpleNamespace
 
 from bs4 import BeautifulSoup, Comment
 
@@ -95,3 +96,60 @@ def build_email_bodies(body_html, unsubscribe_url=None):
         body_html = f'{body_html}{unsubscribe_footer_html(unsubscribe_url)}'
         text = f'{text}\n\n--\nTo stop receiving these emails, unsubscribe here: {unsubscribe_url}'
     return body_html, text
+
+TEST_SUBJECT_PREFIX = '[TEST]'
+TEST_MESSAGE_ID_MARKER = 'leadorbit-test'
+TEST_HEADER = 'X-LeadOrbit-Test'
+
+SAMPLE_LEAD_DEFAULTS = {
+    'first_name': 'Alex',
+    'last_name': 'Morgan',
+    'company': 'Example Company',
+    'email': 'alex@example.test',
+    'custom_variables': {},
+}
+
+
+def render_step_preview(step, sample_lead=None):
+    """Render an email step without AI, database lead creation or campaign tracking."""
+    from .ai import render_merge_tags
+
+    sample = SimpleNamespace(**{**SAMPLE_LEAD_DEFAULTS, **(sample_lead or {})})
+    subject, body = render_merge_tags(step.template_subject, step.template_body, sample)
+    # Neither a stored subject nor substituted sample data may inject MIME headers.
+    subject = re.sub(r'[\x00-\x1f\x7f]+', ' ', subject).strip()
+    if not subject.startswith(TEST_SUBJECT_PREFIX):
+        subject = f'{TEST_SUBJECT_PREFIX} {subject}'.rstrip()
+    html_body, text_body = build_email_bodies(plain_text_to_html(body))
+    return {
+        'subject': subject, 'html': html_body, 'text': text_body,
+        'preview_html': safe_preview_html(html_body),
+    }
+
+
+def safe_preview_html(body_html):
+    """Keep layout and text, but remove active markup and external resources."""
+    soup = BeautifulSoup(body_html, 'html.parser')
+    allowed_tags = set(BLOCK_TAGS) | {
+        'br', 'span', 'strong', 'b', 'em', 'i', 'u', 'a', 'img', 'hr',
+        'thead', 'tbody', 'tfoot', 'td', 'th', 'pre', 'code',
+    }
+    allowed_attrs = {'style', 'width', 'height', 'align', 'valign', 'colspan', 'rowspan', 'alt'}
+    for tag in list(soup.find_all(True)):
+        if not tag.name:
+            continue  # Already removed with its parent.
+        if tag.name in {'script', 'style', 'head', 'meta', 'link', 'base', 'iframe', 'object', 'embed', 'svg', 'math'}:
+            tag.decompose()
+        elif tag.name not in allowed_tags:
+            tag.unwrap()
+        else:
+            tag.attrs = {key: value for key, value in tag.attrs.items() if key in allowed_attrs}
+    return str(soup)
+
+
+def is_test_message_id(message_id):
+    return f'.{TEST_MESSAGE_ID_MARKER}@' in str(message_id or '').lower()
+
+
+def is_test_subject(subject):
+    return str(subject or '').strip().upper().startswith(TEST_SUBJECT_PREFIX)

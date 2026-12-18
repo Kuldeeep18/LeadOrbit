@@ -299,6 +299,8 @@ Core endpoints exposed by the current backend:
 - `POST /api/v1/leads/import_csv/`
 - `GET/POST/PATCH/DELETE /api/v1/campaigns/`
 - `POST /api/v1/campaigns/{id}/enroll/`
+- `POST /api/v1/campaigns/{id}/preview-step/` (manager/admin; saved email step with optional sample lead)
+- `POST /api/v1/campaigns/{id}/test-send/` (manager/admin; sends only to the caller's verified email)
 - `POST /api/v1/campaigns/{id}/launch/`
 - `POST /api/v1/cron/tick/` (scheduler trigger for hosts without a Celery worker; needs `X-Cron-Secret`)
 - `GET /api/v1/analytics/dashboard/`
@@ -306,6 +308,38 @@ Core endpoints exposed by the current backend:
 - `GET /api/v1/connected-accounts/`
 - `GET /api/v1/auth/google/login`
 - `GET /api/v1/auth/google/callback`
+
+### Preview and test email sequence steps
+
+Save a sequence in Campaign Builder (Ctrl+S / Cmd+S or Next), select an email
+step, then choose **Preview / Send Test**. The modal renders deterministic merge
+tags with editable fictional values; blank values demonstrate configured fallbacks.
+It does not use AI or load real lead data. Remote images, active HTML and links
+are disabled in the visual preview.
+
+Both actions accept an email step UUID and optional sample data, for example:
+
+```json
+{
+  "step_id": "00000000-0000-0000-0000-000000000001",
+  "sample_lead": {
+    "first_name": "Alex",
+    "company": "",
+    "custom_variables": {"icebreaker": "Nice to meet you"}
+  }
+}
+```
+
+Use the `preview_html` response field for the isolated visual preview and
+`text` for its plain-text counterpart. The optional `preview_digest` from
+preview can be sent to test-send to reject a changed saved template or sender.
+Test sends require a supported, saved Gmail or custom SMTP sender owned by the
+caller. The destination is always the caller's verified account email; the
+sample email is only a merge-tag value. Tests are labeled `[TEST]` and use a
+separate five-per-minute user throttle. They do not create enrollments, update
+campaign send counters, reserve daily quotas, inject tracking links/pixels, or
+join existing email threads. Recognizable test-message feedback is ignored by
+analytics handling.
 
 ### Organization team management
 
