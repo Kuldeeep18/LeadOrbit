@@ -248,6 +248,68 @@ class LeadCsvMappingTests(APITestCase):
         self.assertFalse(LeadImportJob.objects.exists())
 
 
+class BlockedDomainPermissionTests(APITestCase):
+    list_url = '/api/v1/blocked-domains/'
+
+    def setUp(self):
+        self.organization = Organization.objects.create(name='Blocked Domain Org')
+        self.admin = _make_user(self.organization, email='admin@example.com')
+        self.manager = User.objects.create_user(
+            email='manager@example.com', password='testpass123',
+            organization=self.organization, role=User.ROLE_MANAGER,
+        )
+        self.member = User.objects.create_user(
+            email='member@example.com', password='testpass123',
+            organization=self.organization, role=User.ROLE_MEMBER,
+        )
+        self.blocked = BlockedDomain.objects.create(
+            organization=self.organization, domain='spam.example.com',
+        )
+        self.detail_url = f'{self.list_url}{self.blocked.id}/'
+
+    def test_member_can_list_and_retrieve_blocked_domains(self):
+        self.client.force_authenticate(self.member)
+        self.assertEqual(self.client.get(self.list_url).status_code, status.HTTP_200_OK)
+        self.assertEqual(self.client.get(self.detail_url).status_code, status.HTTP_200_OK)
+
+    def test_member_cannot_write_blocked_domains(self):
+        self.client.force_authenticate(self.member)
+        created = self.client.post(
+            self.list_url, {'domain': 'evil.example.com'}, format='json',
+        )
+        self.assertEqual(created.status_code, status.HTTP_403_FORBIDDEN)
+        patched = self.client.patch(
+            self.detail_url, {'domain': 'changed.example.com'}, format='json',
+        )
+        self.assertEqual(patched.status_code, status.HTTP_403_FORBIDDEN)
+        deleted = self.client.delete(self.detail_url)
+        self.assertEqual(deleted.status_code, status.HTTP_403_FORBIDDEN)
+        self.blocked.refresh_from_db()
+        self.assertEqual(self.blocked.domain, 'spam.example.com')
+        self.assertFalse(
+            BlockedDomain.objects.filter(domain='evil.example.com').exists()
+        )
+
+    def test_manager_and_admin_can_write_blocked_domains(self):
+        for user, domain in ((self.manager, 'manager.example.com'),
+                             (self.admin, 'admin.example.com')):
+            with self.subTest(role=user.role):
+                self.client.force_authenticate(user)
+                created = self.client.post(
+                    self.list_url, {'domain': domain}, format='json',
+                )
+                self.assertEqual(created.status_code, status.HTTP_201_CREATED)
+                detail = f"{self.list_url}{created.data['id']}/"
+                patched = self.client.patch(
+                    detail, {'domain': 'renamed-' + domain}, format='json',
+                )
+                self.assertEqual(patched.status_code, status.HTTP_200_OK)
+                self.assertEqual(
+                    self.client.delete(detail).status_code,
+                    status.HTTP_204_NO_CONTENT,
+                )
+
+
 class LeadIsolationAPITests(APITestCase):
     def setUp(self):
         self.org_a = Organization.objects.create(name='Org A')

@@ -264,6 +264,13 @@ class TagViewSet(viewsets.ModelViewSet):
 class BlockedDomainViewSet(viewsets.ModelViewSet):
     serializer_class = BlockedDomainSerializer
     queryset = BlockedDomain.objects.all()
+    manager_actions = frozenset({'create', 'update', 'partial_update', 'destroy'})
+
+    def get_permissions(self):
+        permissions = super().get_permissions()
+        if self.action in self.manager_actions:
+            permissions.append(IsOrgManager())
+        return permissions
 
     def get_queryset(self):
         return BlockedDomain.objects.filter(organization=self.request.user.organization)
