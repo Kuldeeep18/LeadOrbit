@@ -382,7 +382,12 @@ class CampaignViewSet(viewsets.ModelViewSet):
     def leads(self, request, pk=None):
         """Get paginated list of enrolled leads with metrics."""
         campaign = self.get_object()
-        status_filter = request.query_params.get('status')
+        status_filter = (request.query_params.get('status') or '').strip().upper()
+        if status_filter and status_filter not in dict(CampaignLead.STATUS_CHOICES):
+            return Response(
+                {'error': 'status must be one of: ' + ', '.join(dict(CampaignLead.STATUS_CHOICES)) + '.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         try:
             limit = min(max(int(request.query_params.get('limit', 50)), 1), 200)
             offset = max(int(request.query_params.get('offset', 0)), 0)
@@ -550,7 +555,19 @@ class WebhookView(APIView):
         if not _secret_matches(getattr(django_settings, 'WEBHOOK_SECRET', ''), provided):
             return Response({'detail': 'Forbidden'}, status=status.HTTP_403_FORBIDDEN)
 
-        event_type = (request.data.get('event') or '').strip().lower()
+        if not isinstance(request.data, dict):
+            return Response(
+                {'detail': 'Webhook payload must be a JSON object.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        raw_event = request.data.get('event') or ''
+        if not isinstance(raw_event, str):
+            return Response(
+                {'detail': 'Webhook event must be a string.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        event_type = raw_event.strip().lower()
         lead_email = str(request.data.get('email') or '').strip()
         message_id = request.data.get('message_id') or request.data.get('messageId')
         if is_test_message_id(message_id) or is_test_subject(request.data.get('subject')):

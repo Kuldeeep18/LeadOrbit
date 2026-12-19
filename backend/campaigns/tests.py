@@ -178,6 +178,33 @@ class CampaignWorkflowTests(APITestCase):
     def test_organization_daily_send_limit_defaults_to_1000(self):
         self.assertEqual(Organization.objects.create(name='Fresh org').global_daily_send_limit, 1000)
 
+    def test_webhook_rejects_non_object_json_bodies(self):
+        for payload in ([], 'ping', 42, True):
+            with self.subTest(payload=payload):
+                response = self._post_webhook(payload)
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_webhook_rejects_non_string_event(self):
+        response = self._post_webhook({'event': ['open'], 'email': 'lead@acme.test'})
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_campaign_leads_rejects_unknown_status_filter(self):
+        campaign, _, _ = self._create_tracking_campaign_lead(
+            'Status filter', 'status-filter@recipient.test', {},
+        )
+        url = f'/api/v1/campaigns/{campaign.id}/leads/'
+        for value in ('NOPE', 'active-ish', "ACTIVE' OR '1'='1"):
+            with self.subTest(status=value):
+                response = self.client.get(url, {'status': value})
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        # Valid values still work, including lower-case from the frontend.
+        for value in ('ACTIVE', 'active', 'ENROLLED'):
+            with self.subTest(status=value):
+                response = self.client.get(url, {'status': value})
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+        response = self.client.get(url, {'status': 'ACTIVE'})
+        self.assertEqual(response.data['total_leads'], 1)
+
     def test_reserve_daily_send_stops_at_the_limit(self):
         self.organization.global_daily_send_limit = 2
         self.organization.save(update_fields=['global_daily_send_limit'])
