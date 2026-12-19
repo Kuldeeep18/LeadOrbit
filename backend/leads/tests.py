@@ -191,6 +191,48 @@ class LeadCsvMappingTests(APITestCase):
             enqueue.assert_not_called()
         self.assertFalse(LeadImportJob.objects.exists())
 
+    def test_non_dict_mapping_is_rejected_without_enqueueing(self):
+        with patch('leads.tasks.import_leads_from_csv.delay') as enqueue:
+            for mapping in ([], 'ping', 42, None):
+                with self.subTest(mapping=mapping):
+                    result = self.client.post(self.import_url, {
+                        'file': self.upload(b'Email,Name\nfirst@example.com,Sam\n'),
+                        'mapping': json.dumps(mapping),
+                    }, format='multipart')
+                    self.assertEqual(result.status_code, status.HTTP_400_BAD_REQUEST)
+                    self.assertIn('mapping', result.data['error'].lower())
+            enqueue.assert_not_called()
+        self.assertFalse(LeadImportJob.objects.exists())
+
+    def test_header_only_and_empty_csv_are_rejected_without_enqueueing(self):
+        cases = [
+            b'Email,Name\n',
+            b'Email,Name',
+            b'Email,Name\n\n, \n',
+            b'',
+            b'\n\n',
+        ]
+        with patch('leads.tasks.import_leads_from_csv.delay') as enqueue:
+            for contents in cases:
+                with self.subTest(contents=contents):
+                    result = self.client.post(
+                        self.import_url, {'file': self.upload(contents)}, format='multipart',
+                    )
+                    self.assertEqual(result.status_code, status.HTTP_400_BAD_REQUEST)
+            enqueue.assert_not_called()
+        self.assertFalse(LeadImportJob.objects.exists())
+
+    def test_header_only_csv_with_mapping_is_rejected(self):
+        mapping = {'headers': ['Email', 'Name'], 'fields': ['email', 'first_name']}
+        with patch('leads.tasks.import_leads_from_csv.delay') as enqueue:
+            result = self.client.post(self.import_url, {
+                'file': self.upload(b'Email,Name\n'),
+                'mapping': json.dumps(mapping),
+            }, format='multipart')
+            self.assertEqual(result.status_code, status.HTTP_400_BAD_REQUEST)
+            enqueue.assert_not_called()
+        self.assertFalse(LeadImportJob.objects.exists())
+
     def test_preview_requires_same_role_as_import(self):
         self.user.role = User.ROLE_MEMBER
         self.user.save(update_fields=['role'])

@@ -12,7 +12,7 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from tenants.throttles import TenantAIThrottle, TenantRateThrottle
 from users.permissions import IsOrgManager
-from .csv_mapping import STANDARD_FIELD_ALIASES, read_headers, suggest_fields, validate_fields
+from .csv_mapping import STANDARD_FIELD_ALIASES, has_data_rows, read_headers, suggest_fields, validate_fields
 from .models import BlockedDomain, Lead, LeadImportJob, Tag, LeadTag
 from .serializers import BlockedDomainSerializer, LeadImportJobSerializer, LeadSerializer, TagSerializer
 
@@ -164,12 +164,17 @@ class LeadViewSet(viewsets.ModelViewSet):
         task_kwargs = {}
         try:
             file_obj, file_contents = self._csv_upload(request)
+            headers = read_headers(file_contents)
+            if not has_data_rows(file_contents):
+                raise ValueError('The CSV has no data rows to import.')
             if 'mapping' in request.data:
                 raw_mapping = request.data['mapping']
                 if not isinstance(raw_mapping, str):
                     raise ValueError('Provide a JSON column mapping.')
                 mapping = json.loads(raw_mapping)
-                task_kwargs['column_mapping'] = validate_fields(read_headers(file_contents), mapping)
+                if not isinstance(mapping, dict):
+                    raise ValueError('Provide a JSON object column mapping.')
+                task_kwargs['column_mapping'] = validate_fields(headers, mapping)
         except (csv.Error, json.JSONDecodeError):
             return Response({'error': 'Could not read the CSV header or mapping.'}, status=status.HTTP_400_BAD_REQUEST)
         except ValueError as exc:

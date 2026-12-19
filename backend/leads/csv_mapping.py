@@ -59,6 +59,13 @@ def read_headers(contents):
     return headers
 
 
+def has_data_rows(contents):
+    """True when the CSV has at least one non-blank row after the header."""
+    rows = read_csv(contents, strict=True)
+    next(rows, None)  # header row
+    return any(any(cell.strip() for cell in row) for row in rows)
+
+
 def _clear_winner(best, second):
     return (best == 1 and second < 1) or best - second >= 0.08
 
