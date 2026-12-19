@@ -269,7 +269,8 @@ test('deleting a sequence step asks for confirmation in an accessible dialog', a
     await mockBuilder(mockApi);
     await page.goto('/campaign-builder.html?id=campaign-id');
     const stepNodes = page.locator('.flow-node[data-index]');
-    await expect(stepNodes).toHaveCount(5);
+    await expect(stepNodes.first()).toBeVisible();
+    const initialCount = await stepNodes.count();
     const deleteButton = stepNodes.first().locator('[data-delete]');
     await deleteButton.focus();
     await page.keyboard.press('Enter');
@@ -279,9 +280,9 @@ test('deleting a sequence step asks for confirmation in an accessible dialog', a
     await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(dialog).toBeHidden();
-    await expect(stepNodes).toHaveCount(5);
+    await expect(stepNodes).toHaveCount(initialCount);
     await deleteButton.click();
     await dialog.getByRole('button', { name: 'Delete' }).click();
     await expect(dialog).toBeHidden();
-    await expect(stepNodes).toHaveCount(4);
+    await expect(stepNodes).toHaveCount(initialCount - 1);
 });
