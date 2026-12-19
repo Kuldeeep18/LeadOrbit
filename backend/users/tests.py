@@ -33,6 +33,43 @@ class RegisterViewTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn('email', response.data)
 
+    def test_register_normalizes_email_and_organization_name(self):
+        response = self.client.post(
+            '/api/v1/auth/register/',
+            {
+                'email': '  NewUser@Example.COM ',
+                'password': 'StrongPass123!',
+                'organization_name': '  Acme Corp  ',
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        user = User.objects.get(email='newuser@example.com')
+        self.assertEqual(user.organization.name, 'Acme Corp')
+
+    def test_register_rejects_whitespace_only_organization_name(self):
+        response = self.client.post(
+            '/api/v1/auth/register/',
+            {'email': 'blank@example.com', 'password': 'StrongPass123!', 'organization_name': '   '},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('organization_name', response.data)
+        self.assertFalse(User.objects.filter(email='blank@example.com').exists())
+
+    def test_register_rejects_organization_name_over_model_limit(self):
+        response = self.client.post(
+            '/api/v1/auth/register/',
+            {'email': 'toolong@example.com', 'password': 'StrongPass123!', 'organization_name': 'x' * 256},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('organization_name', response.data)
+        self.assertFalse(Organization.objects.filter(name='x' * 256).exists())
+
 
 class AuthMeViewTests(APITestCase):
     def setUp(self):
