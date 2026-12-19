@@ -129,13 +129,33 @@ export const fetchWithAuth = async (endpoint, options = {}) => {
     return response;
 };
 
+// DRF returns either a `detail` string (auth/throttle errors) or a mapping of
+// field name to a list of messages (validation errors). Flatten both into one
+// readable string instead of hiding them behind a generic failure message.
+const readApiError = async (res, fallback) => {
+    try {
+        const payload = await res.json();
+        if (payload && typeof payload === 'object') {
+            const detail = payload.detail || payload.error;
+            if (typeof detail === 'string' && detail) return detail;
+            const fieldErrors = Object.entries(payload)
+                .map(([field, messages]) => `${field}: ${[].concat(messages).join(' ')}`)
+                .join(' ');
+            if (fieldErrors) return fieldErrors;
+        }
+    } catch {
+        // Non-JSON error body (for example an HTML proxy page): use the fallback.
+    }
+    return `${fallback} (HTTP ${res.status})`;
+};
+
 export const login = async (email, password) => {
     const res = await fetch(`${API_BASE}/token/`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password })
     });
-    if (!res.ok) throw new Error("Login failed");
+    if (!res.ok) throw new Error(await readApiError(res, 'Login failed'));
     const data = await res.json();
     setTokens(data.access, data.refresh);
     return data;
@@ -147,7 +167,7 @@ export const register = async (userData) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(userData)
     });
-    if (!res.ok) throw new Error("Registration failed");
+    if (!res.ok) throw new Error(await readApiError(res, 'Registration failed'));
     const data = await res.json();
     setTokens(data.access, data.refresh);
     return data;

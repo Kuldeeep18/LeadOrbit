@@ -66,18 +66,10 @@ test.describe('1. Login', () => {
     await mockApi('**/api/v1/token/', { detail: 'Invalid credentials' }, { method: 'POST', status: 401 });
     await page.goto('/login.html');
 
-    // Accept the native alert immediately so it cannot block the page/test
-    // while Playwright is waiting for the dialog event.
-    let dialogMessage = '';
-    page.on('dialog', dialog => {
-      dialogMessage = dialog.message();
-      void dialog.accept();
-    });
-
     await page.locator('#floatingInput').fill('wrong@example.test');
     await page.locator('#floatingPassword').fill('wrong-password');
     await page.getByRole('button', { name: /sign in/i }).click();
-    await expect.poll(() => dialogMessage).toContain('Login failed');
+    await expect(page.locator('#login-error')).toHaveText('Invalid credentials');
     await expect(page).toHaveURL(/login\.html$/);
     await expect(page.locator('#floatingInput')).toHaveValue('wrong@example.test');
   });
@@ -108,6 +100,21 @@ test.describe('2. Registration', () => {
       await expect(page.locator(id)).toBeVisible();
       await expect(page.locator(id)).toHaveAttribute('required', '');
     }
+  });
+  test('registration validation errors are shown in the banner', async ({ page, mockApi }) => {
+    await mockApi(
+      '**/api/v1/auth/register/',
+      { email: ['A user with this email already exists.'] },
+      { method: 'POST', status: 400 },
+    );
+    await page.goto('/register.html');
+    await page.locator('#firstName').fill('Taylor');
+    await page.locator('#lastName').fill('Example');
+    await page.locator('#emailAddress').fill('taylor@example.test');
+    await page.locator('#password').fill('TestPassword123!');
+    await page.getByRole('button', { name: /create account|sign up|register/i }).click();
+    await expect(page.locator('#register-error')).toContainText('A user with this email already exists.');
+    await expect(page).toHaveURL(/register\.html$/);
   });
 });
 
