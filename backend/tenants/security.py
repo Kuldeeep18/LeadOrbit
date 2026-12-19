@@ -27,6 +27,24 @@ def _parse_ip(value):
 TRUSTED_CLIENT_IP_HEADERS = ('HTTP_CF_CONNECTING_IP', 'HTTP_TRUE_CLIENT_IP')
 
 
+def _canonical_client_ip(ip):
+    """Use one rate-limit identity for every address within an IPv6 /64.
+
+    IPv4 and IPv4-mapped IPv6 retain the same IPv4 identity. A network
+    address has no IPv6 scope/zone suffix, so that cannot split buckets.
+    """
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        return f"{ipaddress.IPv6Network((ip, 64), strict=False).network_address}/64"
+    return str(ip)
+
+
+def _rate_limit_key_part(client_ip):
+    """Keep IP-internal colons and the /64 marker out of cache key syntax."""
+    return client_ip.replace(':', '_').replace('/', '_')
+
+
 def get_client_ip(request):
     """
     Best-effort client IP for rate limiting.
@@ -38,14 +56,16 @@ def get_client_ip(request):
     for header in TRUSTED_CLIENT_IP_HEADERS:
         ip = _parse_ip(request.META.get(header))
         if ip:
-            return str(ip)
+            return _canonical_client_ip(ip)
 
     forwarded = request.META.get('HTTP_X_FORWARDED_FOR', '')
     for raw in reversed(forwarded.split(',')):
         ip = _parse_ip(raw)
         if ip and ip.is_global:
-            return str(ip)
-    return request.META.get('REMOTE_ADDR', '0.0.0.0')
+            return _canonical_client_ip(ip)
+    remote = request.META.get('REMOTE_ADDR', '0.0.0.0')
+    parsed = _parse_ip(remote)
+    return _canonical_client_ip(parsed) if parsed else remote
 
 
 class RateLimitMiddleware(MiddlewareMixin):
@@ -81,7 +101,8 @@ class RateLimitMiddleware(MiddlewareMixin):
             return None
 
         ip = get_client_ip(request)
-        cache_key = f"rl:{scope}:{ip}"
+        client_key = _rate_limit_key_part(ip)
+        cache_key = f"rl:{scope}:{client_key}"
 
         try:
             cache.add(cache_key, 0, timeout=self.WINDOW_SECONDS)
@@ -93,7 +114,7 @@ class RateLimitMiddleware(MiddlewareMixin):
             limited = count > max_requests
         except Exception as exc:
             logger.warning("Redis/cache rate-limit error (%s); using in-memory fallback.", exc)
-            limited = self._fallback_is_limited(f"{scope}:{ip}", max_requests)
+            limited = self._fallback_is_limited(f"{scope}:{client_key}", max_requests)
 
         if limited:
             logger.warning("Rate limit exceeded for IP: %s (scope=%s)", ip, scope)
