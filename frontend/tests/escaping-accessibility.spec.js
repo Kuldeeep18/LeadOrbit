@@ -264,3 +264,25 @@ test('lead form announces save pending and validation failure without injecting 
     await expect(page.locator('#lead-form-error')).toContainText(markup);
     await expectNoInjectedMarkup(page);
 });
+
+test('deleting a sequence step asks for confirmation in an accessible dialog', async ({ page, mockApi }) => {
+    await mockBuilder(mockApi);
+    await page.goto('/campaign-builder.html?id=campaign-id');
+    const stepNodes = page.locator('.flow-node[data-index]');
+    await expect(stepNodes.first()).toBeVisible();
+    const initialCount = await stepNodes.count();
+    const deleteButton = stepNodes.first().locator('[data-delete]');
+    await deleteButton.focus();
+    await page.keyboard.press('Enter');
+    const dialog = page.getByRole('dialog', { name: 'Confirm action' });
+    await expect(dialog).toBeVisible();
+    await expect(dialog.locator('#confirmActionMessage')).toHaveText('Delete this step?');
+    await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    await expect(stepNodes).toHaveCount(initialCount);
+    await deleteButton.click();
+    await dialog.getByRole('button', { name: 'Delete' }).click();
+    await expect(dialog).toBeHidden();
+    await expect(stepNodes).toHaveCount(initialCount - 1);
+});

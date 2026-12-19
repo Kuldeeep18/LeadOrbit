@@ -22,9 +22,33 @@
     <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
     <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Sora:wght@500;600;700&display=swap" rel="stylesheet">
     <link href="./theme.css" rel="stylesheet">
+    <style>
+        .app-toast {
+            position: fixed;
+            right: 24px;
+            bottom: 24px;
+            z-index: 1080;
+            max-width: min(420px, calc(100% - 48px));
+            padding: 10px 16px;
+            border-radius: 8px;
+            background: #064e3b;
+            color: #ecfdf5;
+            font-size: 14px;
+            opacity: 0;
+            transform: translateY(8px);
+            pointer-events: none;
+            transition: opacity 0.2s ease, transform 0.2s ease;
+        }
+
+        .app-toast.visible {
+            opacity: 1;
+            transform: translateY(0);
+        }
+    </style>
 </head>
 
 <body>
+    <div class="app-toast" id="app-toast" role="status" aria-live="polite"></div>
     <div id="sidebar-overlay"></div>
     <div class="app-shell">
         <aside class="sidebar p-3 d-flex flex-column" role="navigation" aria-label="Main navigation">
@@ -170,6 +194,40 @@
     <script type="module">
         import { fetchWithAuth } from './api.js';
         import { escapeHtml, showAccessibleModal } from './main.js';
+
+        const toastQueue = [];
+        let toastActive = false;
+
+        function showToast(message, isError = false) {
+            toastQueue.push({ message, isError });
+            if (!toastActive) showNextToast();
+        }
+
+        function showNextToast() {
+            const toast = document.getElementById('app-toast');
+            const next = toastQueue.shift();
+            if (!toast || !next) {
+                toastActive = false;
+                return;
+            }
+            toastActive = true;
+            toast.textContent = next.message;
+            toast.style.background = next.isError ? '#7f1d1d' : '#064e3b';
+            toast.classList.add('visible');
+            setTimeout(() => {
+                toast.classList.remove('visible');
+                setTimeout(showNextToast, 200);
+            }, next.isError ? 5000 : 2500);
+        }
+
+        // Show a message handed over by the previous page (for example after a launch redirect).
+        try {
+            const flash = JSON.parse(sessionStorage.getItem('leadorbit-flash') || 'null');
+            if (flash?.message) showToast(flash.message, Boolean(flash.isError));
+        } catch (error) {
+            // Ignore a malformed one-time message.
+        }
+        sessionStorage.removeItem('leadorbit-flash');
 
         const STEP_LABELS = {
             EMAIL: 'Email',
@@ -427,7 +485,7 @@
                     } catch (error) {
                         button.disabled = false;
                         button.innerHTML = originalLabel;
-                        alert(error.message || 'Could not update campaign status.');
+                        showToast(error.message || 'Could not update campaign status.', true);
                     }
                 });
             });
@@ -455,7 +513,7 @@
                     } catch (error) {
                         button.disabled = false;
                         button.innerHTML = originalLabel;
-                        alert(error.message || 'Could not duplicate campaign.');
+                        showToast(error.message || 'Could not duplicate campaign.', true);
                     }
                 });
             });
@@ -527,7 +585,7 @@
                 deleteCampaignName = '';
                 renderApp();
             } catch (error) {
-                alert(error.message || 'Could not delete campaign.');
+                showToast(error.message || 'Could not delete campaign.', true);
             } finally {
                 if (confirmButton) {
                     confirmButton.disabled = false;
