@@ -89,6 +89,7 @@
                         </div>
 
                         <form aria-label="Login form">
+                            <div id="login-error" class="alert alert-danger d-none" role="alert"></div>
                             <div class="mb-3">
                                 <label for="floatingInput" class="form-label text-white-50 small fw-semibold">Email Address</label>
                                 <div class="input-group">
@@ -148,6 +149,7 @@
 
     const form = document.querySelector('form');
     const btn = form.querySelector('button[type="submit"]');
+    const errorBanner = document.getElementById('login-error');
 
     const originalText = btn.innerHTML;
     let isSubmitting = false;
@@ -161,6 +163,7 @@
         isSubmitting = true;
         btn.disabled = true;
         btn.setAttribute('aria-busy', 'true');
+        errorBanner.classList.add('d-none');
 
         // Show loading spinner
         btn.innerHTML = `
@@ -181,7 +184,8 @@
         } catch (err) {
             console.error('Login error:', err);
 
-            alert('Login failed. Please check your credentials.');
+            errorBanner.textContent = err.message || 'Login failed. Please check your credentials.';
+            errorBanner.classList.remove('d-none');
 
             // Restore button after failure
             isSubmitting = false;

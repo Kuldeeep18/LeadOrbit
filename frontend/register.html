@@ -91,6 +91,7 @@
                         </div>
 
                         <form aria-label="Registration form">
+                            <div id="register-error" class="alert alert-danger d-none" role="alert"></div>
                             <div class="row mb-3">
                                 <div class="col-6">
                                     <label for="firstName" class="form-label text-white-50 small fw-semibold">First Name</label>
@@ -167,6 +168,7 @@
 
     const form = document.querySelector('form');
     const btn = form.querySelector('button[type="submit"]');
+    const errorBanner = document.getElementById('register-error');
 
     const originalText = btn.innerHTML;
     let isSubmitting = false;
@@ -180,6 +182,7 @@
         isSubmitting = true;
         btn.disabled = true;
         btn.setAttribute('aria-busy', 'true');
+        errorBanner.classList.add('d-none');
 
         // Show loading spinner
         btn.innerHTML = `
@@ -210,7 +213,8 @@
         } catch (err) {
             console.error('Registration error:', err);
 
-            alert('Registration failed. Please try again.');
+            errorBanner.textContent = err.message || 'Registration failed. Please try again.';
+            errorBanner.classList.remove('d-none');
 
             // Restore button after failure
             isSubmitting = false;
