@@ -522,6 +522,94 @@ class CampaignWorkflowTests(APITestCase):
         campaign = self._make_campaign(status='PAUSED', last_sent_days_ago=40, created_days_ago=60)
         self.assertFalse(self._is_stale(campaign))
 
+
+    def test_duplicate_campaign_copies_settings_steps_but_not_leads_or_counters(self):
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization, connected_by=self.user,
+            email_address='duplicate-sender@acme.test', provider='GOOGLE',
+        )
+        source = Campaign.objects.create(
+            organization=self.organization, name='Outreach', status='ACTIVE',
+            connected_account=account,
+            settings={'timezone': 'UTC', 'steps': [{'type': 'EMAIL', 'subject': 'Hello'}]},
+            leads_count=5, sent_count=4, open_count=3, reply_count=2,
+            clicked_count=1, bounced_count=1, last_sent_at=timezone.now(),
+        )
+        originals = [
+            SequenceStep.objects.create(
+                organization=self.organization, campaign=source,
+                step_order=order, channel_type=channel,
+                delay_minutes=delay, template_subject=subject, template_body=body,
+            )
+            for order, channel, delay, subject, body in [
+                (1, 'EMAIL', 0, 'Welcome', 'Hello {{firstName}}'),
+                (2, 'WAIT', 1440, '', ''),
+            ]
+        ]
+        response = self.client.post(f'/api/v1/campaigns/{source.id}/duplicate/')
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        copied = Campaign.objects.get(pk=response.data['id'])
+        self.assertNotEqual(copied.id, source.id)
+        self.assertEqual(copied.organization_id, self.organization.id)
+        self.assertEqual(copied.name, 'Outreach (Copy)')
+        self.assertEqual(copied.status, 'DRAFT')
+        self.assertEqual(copied.settings, source.settings)
+        self.assertEqual(copied.connected_account_id, account.id)
+        self.assertIsNone(copied.last_sent_at)
+        for field in ('leads_count', 'sent_count', 'open_count', 'reply_count', 'clicked_count', 'bounced_count'):
+            self.assertEqual(getattr(copied, field), 0, field)
+        self.assertFalse(copied.enrolled_leads.exists())
+        steps = list(copied.steps.order_by('step_order'))
+        self.assertEqual(len(steps), len(originals))
+        self.assertEqual(
+            [(s.step_order, s.channel_type, s.delay_minutes, s.template_subject, s.template_body) for s in steps],
+            [(s.step_order, s.channel_type, s.delay_minutes, s.template_subject, s.template_body) for s in originals],
+        )
+        self.assertTrue(all(step.id != original.id for step, original in zip(steps, originals)))
+        self.assertEqual(len(response.data['steps']), 2)
+        source.refresh_from_db()
+        self.assertEqual(source.status, 'ACTIVE')
+        self.assertEqual(source.leads_count, 5)
+
+    def test_duplicate_campaign_with_no_steps_and_max_length_name(self):
+        name = 'A' * 255
+        original = Campaign.objects.create(organization=self.organization, name=name)
+        response = self.client.post(f'/api/v1/campaigns/{original.id}/duplicate/')
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        copied = Campaign.objects.get(pk=response.data['id'])
+        self.assertEqual(copied.name, 'A' * 248 + ' (Copy)')
+        self.assertFalse(copied.steps.exists())
+        self.assertEqual(copied.status, 'DRAFT')
+
+    def test_duplicate_requires_manager_permission_and_post(self):
+        original = Campaign.objects.create(organization=self.organization, name='Restricted')
+        url = f'/api/v1/campaigns/{original.id}/duplicate/'
+        self.assertEqual(self.client.get(url).status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+        self.user.role = 'MEMBER'
+        self.user.save(update_fields=['role'])
+        self.assertEqual(self.client.post(url).status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(Campaign.objects.filter(organization=self.organization).count(), 1)
+        self.client.force_authenticate(user=None)
+        self.assertIn(self.client.post(url).status_code, (401, 403))
+
+    def test_duplicate_cannot_access_another_organization(self):
+        other_org = Organization.objects.create(name='Other org')
+        other = Campaign.objects.create(organization=other_org, name='Private')
+        response = self.client.post(f'/api/v1/campaigns/{other.id}/duplicate/')
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(Campaign.objects.filter(organization=self.organization).count(), 0)
+
+    def test_duplicate_rolls_back_when_copying_steps_fails(self):
+        original = Campaign.objects.create(organization=self.organization, name='Atomic')
+        SequenceStep.objects.create(
+            organization=self.organization, campaign=original,
+            step_order=1, channel_type='EMAIL', template_body='Hello',
+        )
+        with patch('campaigns.views.SequenceStep.objects.bulk_create', side_effect=RuntimeError('simulated failure')):
+            with self.assertRaises(RuntimeError):
+                self.client.post(f'/api/v1/campaigns/{original.id}/duplicate/')
+        self.assertEqual(Campaign.objects.filter(organization=self.organization).count(), 1)
+
     def test_create_campaign_syncs_sequence_steps_from_builder_payload(self):
         account = ConnectedEmailAccount.objects.create(
             organization=self.organization,

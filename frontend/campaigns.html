@@ -373,11 +373,16 @@
 
                                 <div class="step-preview">${previewHtml}</div>
 
-                                <div class="d-flex gap-2">
+                                <div class="d-flex flex-wrap gap-2">
                                     <a href="/campaign-builder.html?id=${encodeURIComponent(campaign.id)}" class="btn btn-sm btn-outline-primary flex-grow-1">
                                        <i class="bi bi-pencil me-1" aria-hidden="true"></i> Edit
                                     </a>
                                     ${actionButton}
+                                    <button class="btn btn-sm btn-outline-secondary flex-grow-1"
+                                        data-duplicate-id="${escapeHtml(campaign.id)}"
+                                        aria-label="Duplicate ${escapeHtml(campaign.name || 'Untitled campaign')}">
+                                        <i class="bi bi-files me-1" aria-hidden="true"></i> Duplicate
+                                    </button>
                                     <button class="btn btn-sm btn-outline-danger flex-grow-1"
                                         data-delete-id="${escapeHtml(campaign.id)}"
                                         data-delete-name="${escapeHtml(campaign.name || 'Untitled campaign')}">
@@ -423,6 +428,34 @@
                         button.disabled = false;
                         button.innerHTML = originalLabel;
                         alert(error.message || 'Could not update campaign status.');
+                    }
+                });
+            });
+
+            grid.querySelectorAll('[data-duplicate-id]').forEach(button => {
+                button.addEventListener('click', async () => {
+                    const originalLabel = button.innerHTML;
+                    button.disabled = true;
+                    button.innerHTML = '<span class="spinner-border spinner-border-sm me-1" aria-hidden="true"></span>Duplicating';
+                    try {
+                        const response = await fetchWithAuth(`/campaigns/${encodeURIComponent(button.dataset.duplicateId)}/duplicate/`, {
+                            method: 'POST',
+                        });
+                        if (!response.ok) {
+                            const payload = await response.json().catch(() => null);
+                            throw new Error(payload?.detail || payload?.error || 'Could not duplicate campaign.');
+                        }
+                        const copy = await response.json();
+                        allCampaigns.unshift(copy);
+                        activeFilter = 'all';
+                        searchQuery = '';
+                        const searchInput = document.getElementById('campaign-search');
+                        if (searchInput) searchInput.value = '';
+                        renderApp();
+                    } catch (error) {
+                        button.disabled = false;
+                        button.innerHTML = originalLabel;
+                        alert(error.message || 'Could not duplicate campaign.');
                     }
                 });
             });

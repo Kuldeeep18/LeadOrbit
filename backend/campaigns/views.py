@@ -1,4 +1,5 @@
 import hmac
+from copy import deepcopy
 import logging
 import urllib.parse
 import uuid
@@ -6,6 +7,7 @@ from datetime import timedelta
 from html import escape
 
 from django.core.exceptions import ValidationError
+from django.db import transaction
 from django.db.models import BooleanField, ExpressionWrapper, F, Q
 from django.http import HttpResponseRedirect, HttpResponseBadRequest
 from django.utils import timezone
@@ -44,6 +46,7 @@ class CampaignViewSet(viewsets.ModelViewSet):
     throttle_classes = (TenantRateThrottle,)
     manager_actions = frozenset({
         'create',
+        'duplicate',
         'update',
         'partial_update',
         'destroy',
@@ -72,7 +75,7 @@ class CampaignViewSet(viewsets.ModelViewSet):
         return throttles
 
     def get_queryset(self):
-        if self.action in {'preview_step', 'test_send'}:
+        if self.action in {'preview_step', 'test_send', 'duplicate'}:
             # These actions do not need to load CampaignLead rows or counters.
             return Campaign.objects.filter(organization_id=self.request.user.organization_id)
         cutoff = timezone.now() - timedelta(days=STALE_AFTER_DAYS)
@@ -95,6 +98,37 @@ class CampaignViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         serializer.save(organization=self.request.user.organization)
 
+
+    @action(detail=True, methods=['post'])
+    def duplicate(self, request, pk=None):
+        """Clone configuration and ordered steps, never enrollment or activity history."""
+        source = self.get_object()  # Tenant-scoped; get_permissions requires an org manager.
+        suffix = ' (Copy)'
+        max_length = Campaign._meta.get_field('name').max_length
+        name = f'{source.name[:max_length - len(suffix)]}{suffix}'
+
+        with transaction.atomic():
+            duplicate = Campaign.objects.create(
+                organization=source.organization,
+                name=name,
+                status='DRAFT',
+                settings=deepcopy(source.settings),
+                connected_account=source.connected_account,
+            )
+            SequenceStep.objects.bulk_create([
+                SequenceStep(
+                    organization=source.organization,
+                    campaign=duplicate,
+                    step_order=step.step_order,
+                    channel_type=step.channel_type,
+                    delay_minutes=step.delay_minutes,
+                    template_subject=step.template_subject,
+                    template_body=step.template_body,
+                )
+                for step in source.steps.all().order_by('step_order', 'id')
+            ])
+
+        return Response(self.get_serializer(duplicate).data, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=['post'], url_path='preview-step')
     def preview_step(self, request, pk=None):
