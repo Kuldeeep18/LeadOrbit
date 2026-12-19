@@ -1,0 +1,404 @@
+"""Offline regression tests for campaigns.ai. No real LLM or HTTP calls."""
+import json
+import os
+import sys
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
+
+import requests
+from django.test import SimpleTestCase, override_settings
+
+from campaigns.ai import (
+    _apply_merge_tags,
+    _fallback_classify_reply,
+    _get_gemini_api_key,
+    _is_safe_personalization,
+    _normalize_placeholders,
+    _ollama_chat,
+    _parse_json_payload,
+    _strip_code_fences,
+    _strip_quoted_reply,
+    ai_is_configured,
+    analyze_reply,
+    classify_reply,
+    get_ai_provider,
+    personalize_email,
+    render_merge_tags,
+)
+
+FENCE = chr(96) * 3
+
+
+def fake_gemini(text=None, error=None):
+    """Install an in-memory google.generativeai stub, never the real client."""
+    google = ModuleType('google')
+    google.__path__ = []
+    genai = ModuleType('google.generativeai')
+    genai.configure = Mock()
+    model = Mock()
+    if error is None:
+        model.generate_content.return_value = SimpleNamespace(text=text)
+    else:
+        model.generate_content.side_effect = error
+    genai.GenerativeModel = Mock(return_value=model)
+    google.generativeai = genai
+    return {'google': google, 'google.generativeai': genai}, genai, model
+
+
+def example_lead():
+    return SimpleNamespace(
+        first_name='Ava', last_name='', company='', email='ava@example.test',
+        custom_variables={'Team Size': 0, 'Subscribed': False,
+                          'Office Location': 'Delhi', 'Region': None},
+        organization=None,
+    )
+
+
+@override_settings(AI_PROVIDER='none', GEMINI_API_KEY='')
+class MergeTagTests(SimpleTestCase):
+    def test_standard_values_and_fallback_variants(self):
+        self.assertEqual(
+            _apply_merge_tags(
+                'Hi {{firstName || "friend"}} {{last_name | default: "Lee"}} '
+                'from {{company | default: "your team"}} ({{email}})',
+                example_lead(),
+            ),
+            'Hi Ava Lee from your team (ava@example.test)',
+        )
+
+    def test_blank_values_and_unknown_tokens_with_fallback(self):
+        lead = example_lead()
+        lead.first_name = '   '
+        self.assertEqual(
+            _apply_merge_tags(
+                "{{first_name || 'there'}}/{{region || 'unknown'}}/"
+                "{{missing || 'N/A'}}", lead,
+            ),
+            'there/unknown/N/A',
+        )
+
+    def test_custom_keys_zero_false_and_normalization(self):
+        self.assertEqual(
+            _apply_merge_tags('{{team_size}}/{{subscribed}}/{{office_location}}',
+                              example_lead()),
+            '0/False/Delhi',
+        )
+
+    def test_unknown_without_fallback_and_unquoted_fallback_remain_unmodified(self):
+        template = '{{missing}} {{ invalid token }} {{firstName | default: unquoted}}'
+        self.assertEqual(_apply_merge_tags(template, example_lead()), template)
+
+    def test_escaped_quote_and_backslash_fallback(self):
+        lead = example_lead()
+        lead.first_name = ''
+        self.assertEqual(
+            _apply_merge_tags(r'{{first_name || "say \"hello\" \\ team"}}', lead),
+            'say "hello" \\ team',
+        )
+
+    def test_render_merge_tags_and_known_placeholder_aliases(self):
+        self.assertEqual(
+            render_merge_tags('Hi {{firstName}}', 'At {{office_location}}',
+                              example_lead()),
+            ('Hi Ava', 'At Delhi'),
+        )
+        self.assertEqual(
+            _normalize_placeholders('Hello [First Name] at [Company Name]'),
+            'Hello {{firstName}} at {{company}}',
+        )
+        self.assertEqual(_normalize_placeholders('[Your Signature]'),
+                         '[Your Signature]')
+
+    def test_none_template_and_missing_custom_variables(self):
+        lead = example_lead()
+        lead.custom_variables = None
+        self.assertEqual(_apply_merge_tags(None, lead), '')
+        self.assertEqual(_apply_merge_tags('{{unknown}}', lead), '{{unknown}}')
+
+    def test_disabled_ai_never_calls_llm(self):
+        with patch('campaigns.ai._ollama_chat') as chat:
+            actual = personalize_email(
+                'Hello {{firstName || "there"}}',
+                'Welcome {{firstName}}\nRegards,\nTaylor', example_lead(),
+            )
+        self.assertEqual(actual, ('Hello Ava', 'Welcome Ava\nRegards,\nTaylor'))
+        chat.assert_not_called()
+
+
+class JsonParsingTests(SimpleTestCase):
+    def test_json_code_fence_plain_and_wrapped(self):
+        obj = {'subject': 'Hello', 'body': 'Hi there'}
+        self.assertEqual(_parse_json_payload(json.dumps(obj)), obj)
+        self.assertEqual(_parse_json_payload(FENCE + 'json\n' + json.dumps(obj) +
+                                             '\n' + FENCE), obj)
+        self.assertEqual(
+            _parse_json_payload('Here:\n{"category":"OTHER"}\nEnd.'),
+            {'category': 'OTHER'},
+        )
+
+    def test_invalid_json_fails_to_none(self):
+        for raw in ('', None, 'nothing here', FENCE + 'json\n{broken}\n' + FENCE,
+                    '{"a":1,}'):
+            with self.subTest(raw=raw):
+                self.assertIsNone(_parse_json_payload(raw))
+
+    def test_json_arrays_and_strip_fence(self):
+        self.assertEqual(_parse_json_payload('[1,2]'), [1, 2])
+        self.assertEqual(_strip_code_fences(FENCE + 'json\n{}\n' + FENCE), '{}')
+        self.assertEqual(_strip_code_fences('  plain  '), 'plain')
+
+
+class SafetyGuardTests(SimpleTestCase):
+    def test_unresolved_brackets_in_subject_or_body_are_rejected(self):
+        source = 'Hi there\nRegards,\nTaylor'
+        self.assertFalse(_is_safe_personalization(
+            source, 'Hi [Your Name]', 'Hello\nRegards,\nTaylor'))
+        self.assertFalse(_is_safe_personalization(
+            source, 'Hi', 'Hello [Your Company]\nRegards,\nTaylor'))
+
+    def test_lost_signoff_is_rejected(self):
+        self.assertFalse(_is_safe_personalization(
+            'Hi\nRegards,\nTaylor', 'Hi', 'Hello\nRegards,'))
+
+    def test_preserved_signoff_single_line_and_long_closing_line(self):
+        self.assertTrue(_is_safe_personalization(
+            'Hi\nRegards,\nTaylor', 'Hi', 'Hello\nRegards,\nTaylor'))
+        self.assertTrue(_is_safe_personalization('Hi', 'Hey', 'Changed body'))
+        self.assertTrue(_is_safe_personalization(
+            'Hi\n' + 'x' * 41, 'Hey', 'Changed body'))
+
+
+class ReplyFallbackTests(SimpleTestCase):
+    def test_keyword_classifications(self):
+        cases = {
+            'Please unsubscribe': 'UNSUBSCRIBE',
+            'Remove me': 'UNSUBSCRIBE',
+            'Stop emailing me': 'UNSUBSCRIBE',
+            'Please opt-out': 'UNSUBSCRIBE',
+            'Not interested': 'NOT_INTERESTED',
+            'No thank you': 'NOT_INTERESTED',
+            'I will pass': 'NOT_INTERESTED',
+            'Booked time on Calendly': 'MEETING_BOOKED',
+            'We scheduled a meeting': 'MEETING_BOOKED',
+            'Please tell me more': 'INTERESTED',
+            '': 'INTERESTED',
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(_fallback_classify_reply(text), expected)
+
+    def test_unsubscribe_precedence_and_quoted_text_ignored(self):
+        self.assertEqual(
+            _fallback_classify_reply('Booked a meeting but unsubscribe me'),
+            'UNSUBSCRIBE',
+        )
+        self.assertEqual(
+            _fallback_classify_reply('Yes please\n> unsubscribe\n> not interested'),
+            'INTERESTED',
+        )
+        self.assertEqual(_strip_quoted_reply('Thanks\nOn Monday wrote:\nunsubscribe'),
+                         'Thanks')
+
+    def test_ooo_and_bounce_not_supported_by_fallback_classifier(self):
+        self.assertEqual(_fallback_classify_reply('Out of office'), 'INTERESTED')
+        self.assertEqual(_fallback_classify_reply('Mailbox unavailable'),
+                         'INTERESTED')
+
+
+@override_settings(AI_PROVIDER='none', GEMINI_API_KEY='')
+class ProviderTests(SimpleTestCase):
+    def test_tenant_key_precedence_and_auto_provider(self):
+        org = SimpleNamespace(gemini_api_key=' tenant-key ',
+                              enable_ai_personalization=True)
+        with override_settings(GEMINI_API_KEY=' global-key '):
+            self.assertEqual(_get_gemini_api_key(org), 'tenant-key')
+            self.assertEqual(_get_gemini_api_key(None), 'global-key')
+            self.assertEqual(get_ai_provider(org), 'gemini')
+
+    def test_explicitly_disabled_organization_cannot_use_ai(self):
+        org = SimpleNamespace(gemini_api_key='key',
+                              enable_ai_personalization=False)
+        self.assertFalse(ai_is_configured(org))
+
+    def test_unconfigured_provider(self):
+        self.assertEqual(get_ai_provider(), 'none')
+        self.assertFalse(ai_is_configured())
+
+
+class OllamaTests(SimpleTestCase):
+    @override_settings(OLLAMA_BASE_URL='http://127.0.0.1:11434',
+                       OLLAMA_TIMEOUT_SECONDS=3, OLLAMA_MODEL='test-model')
+    def test_ollama_chat_sets_format_model_and_timeout(self):
+        response = Mock()
+        response.json.return_value = {'message': {'content': '{"category":"OTHER"}'}}
+        with patch('campaigns.ai.requests.post', return_value=response) as post:
+            self.assertEqual(_ollama_chat([{'role': 'user', 'content': 'Hi'}], 0),
+                             '{"category":"OTHER"}')
+        self.assertEqual(post.call_args.kwargs['timeout'], 3)
+        self.assertEqual(post.call_args.kwargs['json']['format'], 'json')
+        self.assertEqual(post.call_args.kwargs['json']['model'], 'test-model')
+        response.raise_for_status.assert_called_once()
+
+    def test_ollama_timeout_and_http_error_are_propagated(self):
+        with patch('campaigns.ai.requests.post',
+                   side_effect=requests.Timeout('timeout')):
+            with self.assertRaises(requests.Timeout):
+                _ollama_chat([])
+        response = Mock()
+        response.raise_for_status.side_effect = requests.HTTPError('503')
+        with patch('campaigns.ai.requests.post', return_value=response):
+            with self.assertRaises(requests.HTTPError):
+                _ollama_chat([])
+
+    @override_settings(AI_PROVIDER='ollama', GEMINI_API_KEY='',
+                       OLLAMA_BASE_URL='http://127.0.0.1:11434')
+    def test_personalization_timeout_falls_back(self):
+        with patch('campaigns.ai.requests.post',
+                   side_effect=requests.Timeout('deadline')) as post:
+            actual = personalize_email(
+                'Hi {{firstName}}', 'Hello Ava\nRegards,\nTaylor', example_lead(),
+            )
+        self.assertEqual(actual, ('Hi Ava', 'Hello Ava\nRegards,\nTaylor'))
+        self.assertEqual(post.call_count, 1)
+
+    @override_settings(AI_PROVIDER='ollama', GEMINI_API_KEY='',
+                       OLLAMA_BASE_URL='http://127.0.0.1:11434')
+    def test_unsafe_result_retries_then_accepts_valid_result(self):
+        raw = [
+            json.dumps({'subject': '[Your Name]',
+                        'body': 'Hi Ava\nRegards,\nTaylor'}),
+            json.dumps({'subject': 'Hi Ava',
+                        'body': 'Great to meet you\nRegards,\nTaylor'}),
+        ]
+        with patch('campaigns.ai._ollama_chat', side_effect=raw) as chat:
+            actual = personalize_email('Original',
+                                       'Hello Ava\nRegards,\nTaylor',
+                                       example_lead())
+        self.assertEqual(actual, ('Hi Ava', 'Great to meet you\nRegards,\nTaylor'))
+        self.assertEqual(chat.call_count, 2)
+
+    @override_settings(AI_PROVIDER='ollama', GEMINI_API_KEY='',
+                       OLLAMA_BASE_URL='http://127.0.0.1:11434')
+    def test_missing_signoff_rejected_after_two_attempts(self):
+        raw = json.dumps({'subject': 'New', 'body': 'No signoff'})
+        with patch('campaigns.ai._ollama_chat', return_value=raw) as chat:
+            actual = personalize_email('Original', 'Hi\nRegards,\nTaylor',
+                                       example_lead())
+        self.assertEqual(actual, ('Original', 'Hi\nRegards,\nTaylor'))
+        self.assertEqual(chat.call_count, 2)
+
+    @override_settings(AI_PROVIDER='ollama', GEMINI_API_KEY='',
+                       OLLAMA_BASE_URL='http://127.0.0.1:11434')
+    def test_analyze_reply_ooo_unsupported_category_and_timeout(self):
+        with patch('campaigns.ai._ollama_chat',
+                   return_value=FENCE + 'json\n{"category":"OUT_OF_OFFICE"}\n' + FENCE):
+            self.assertEqual(analyze_reply('Away until Monday'),
+                             {'category': 'OUT_OF_OFFICE'})
+        with patch('campaigns.ai._ollama_chat',
+                   return_value='{"category":"BOUNCE"}'):
+            self.assertEqual(analyze_reply('Mailbox full'), {'category': 'OTHER'})
+        with patch('campaigns.ai._ollama_chat',
+                   side_effect=requests.Timeout('deadline')):
+            self.assertEqual(analyze_reply('Hello'), {'category': 'OTHER'})
+
+
+class GeminiTests(SimpleTestCase):
+    @override_settings(AI_PROVIDER='gemini', GEMINI_API_KEY='mock-key',
+                       GEMINI_MODEL='test-model')
+    def test_analyze_reply_ooo_uses_mocked_gemini(self):
+        modules, genai, model = fake_gemini('{"category":"OUT_OF_OFFICE"}')
+        with patch.dict(sys.modules, modules):
+            self.assertEqual(analyze_reply('Automatic reply: on vacation'),
+                             {'category': 'OUT_OF_OFFICE'})
+        genai.configure.assert_called_once_with(api_key='mock-key')
+        genai.GenerativeModel.assert_called_once_with('test-model')
+        model.generate_content.assert_called_once()
+
+    @override_settings(AI_PROVIDER='gemini', GEMINI_API_KEY='mock-key')
+    def test_analyze_reply_timeout_and_http_error_fall_back_to_other(self):
+        for error in (requests.Timeout('timeout'), requests.HTTPError('503')):
+            with self.subTest(error=type(error).__name__):
+                modules, _, _ = fake_gemini(error=error)
+                with patch.dict(sys.modules, modules):
+                    self.assertEqual(analyze_reply('Please advise'),
+                                     {'category': 'OTHER'})
+
+    @override_settings(AI_PROVIDER='gemini', GEMINI_API_KEY='mock-key')
+    def test_gemini_personalization_timeout_falls_back(self):
+        modules, _, _ = fake_gemini(error=requests.Timeout('timeout'))
+        with patch.dict(sys.modules, modules):
+            actual = personalize_email(
+                'Hi {{firstName}}', 'Hello Ava\nRegards,\nTaylor', example_lead())
+        self.assertEqual(actual, ('Hi Ava', 'Hello Ava\nRegards,\nTaylor'))
+
+    @override_settings(AI_PROVIDER='gemini', GEMINI_API_KEY='mock-key')
+    def test_gemini_personalization_accepts_fenced_json(self):
+        raw = FENCE + 'json\n' + json.dumps({
+            'subject': 'Hi {{firstName}}',
+            'body': 'A note for [FirstName].\nRegards,\nTaylor',
+        }) + '\n' + FENCE
+        modules, _, model = fake_gemini(raw)
+        with patch.dict(sys.modules, modules):
+            actual = personalize_email('Original', 'Hi\nRegards,\nTaylor',
+                                       example_lead())
+        self.assertEqual(actual, ('Hi Ava', 'A note for Ava.\nRegards,\nTaylor'))
+        model.generate_content.assert_called_once()
+
+    @override_settings(AI_PROVIDER='gemini', GEMINI_API_KEY='')
+    def test_classify_reply_accepts_valid_and_embedded_labels(self):
+        for raw, expected in (
+            ('UNSUBSCRIBE', 'UNSUBSCRIBE'),
+            ('Category: MEETING_BOOKED', 'MEETING_BOOKED'),
+            ('NOT_INTERESTED', 'NOT_INTERESTED'),
+        ):
+            with self.subTest(raw=raw):
+                modules, genai, _ = fake_gemini(raw)
+                with patch.dict(sys.modules, modules), patch.dict(
+                    os.environ, {'GEMINI_API_KEY': ''},
+                ):
+                    self.assertEqual(classify_reply('Please advise',
+                                                    api_key='mock-key'), expected)
+                genai.configure.assert_called_once_with(api_key='mock-key')
+
+    @override_settings(AI_PROVIDER='gemini', GEMINI_API_KEY='')
+    def test_classify_reply_timeouts_http_errors_and_invalid_reply(self):
+        scenarios = (
+            ('Please unsubscribe', requests.Timeout('timeout'), None, 'UNSUBSCRIBE'),
+            ('No thanks', requests.HTTPError('503'), None, 'NOT_INTERESTED'),
+            ('Booked a slot', None, 'UNCERTAIN', 'MEETING_BOOKED'),
+        )
+        for reply, error, raw, expected in scenarios:
+            with self.subTest(reply=reply):
+                modules, _, _ = fake_gemini(text=raw, error=error)
+                with patch.dict(sys.modules, modules), patch.dict(
+                    os.environ, {'GEMINI_API_KEY': ''},
+                ):
+                    self.assertEqual(classify_reply(reply, api_key='mock-key'),
+                                     expected)
+
+    @override_settings(AI_PROVIDER='ollama', GEMINI_API_KEY='')
+    def test_classify_reply_ollama_uses_local_fallback_without_network(self):
+        modules, _, model = fake_gemini('INTERESTED')
+        with patch.dict(sys.modules, modules), patch(
+            'campaigns.ai._ollama_chat',
+        ) as chat:
+            self.assertEqual(classify_reply('Stop emailing me', api_key='key'),
+                             'UNSUBSCRIBE')
+        chat.assert_not_called()
+        model.generate_content.assert_not_called()
+
+    @override_settings(AI_PROVIDER='gemini', GEMINI_API_KEY='')
+    def test_no_key_disables_llm_classification(self):
+        modules, _, model = fake_gemini('INTERESTED')
+        with patch.dict(sys.modules, modules), patch.dict(
+            os.environ, {'GEMINI_API_KEY': ''},
+        ):
+            self.assertEqual(classify_reply('No thanks'), 'NOT_INTERESTED')
+        model.generate_content.assert_not_called()
+
+    @override_settings(AI_PROVIDER='none', GEMINI_API_KEY='')
+    def test_analyze_reply_unconfigured_does_not_attempt_network(self):
+        with patch('campaigns.ai._ollama_chat') as chat:
+            self.assertEqual(analyze_reply('Interested'), {'category': 'OTHER'})
+            self.assertEqual(analyze_reply(''), {'category': 'OTHER'})
+        chat.assert_not_called()
