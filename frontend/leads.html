@@ -206,6 +206,9 @@
                         <button class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#uploadModal">
                             <i class="bi bi-upload me-1" aria-hidden="true"></i> Import CSV
                         </button>
+                        <button class="btn btn-sm btn-outline-secondary" type="button" id="export-csv-btn">
+                            <i class="bi bi-download me-1" aria-hidden="true"></i> Export CSV
+                        </button>
                         <button class="btn btn-sm btn-outline-success" id="open-ai-scrape-btn" data-bs-toggle="modal" data-bs-target="#aiScrapeModal">
                             🤖 Generate Leads with AI
                         </button>
@@ -1250,6 +1253,58 @@
             return res.json();
         }
 
+        async function exportLeadsCsv() {
+            const button = document.getElementById('export-csv-btn');
+            const status = document.getElementById('leads-results-status');
+            if (!button || button.disabled) return;
+
+            const originalHtml = button.innerHTML;
+            button.disabled = true;
+            button.innerHTML = '<span class="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true"></span> Exporting...';
+
+            try {
+                const params = new URLSearchParams(activeFilters || {});
+                const searchQuery = (document.getElementById('lead-search')?.value || '').trim();
+                if (searchQuery) {
+                    params.set('search', searchQuery);
+                }
+
+                const qs = params.toString();
+                const endpoint = qs ? `/leads/export-csv/?${qs}` : '/leads/export-csv/';
+                const response = await fetchWithAuth(endpoint);
+                if (!response.ok) {
+                    const errorPayload = await response.json().catch(() => null);
+                    throw new Error(errorPayload?.detail || 'Failed to export leads.');
+                }
+
+                const blob = await response.blob();
+                const downloadUrl = URL.createObjectURL(blob);
+                const link = document.createElement('a');
+                link.href = downloadUrl;
+                link.download = 'leads.csv';
+                document.body.appendChild(link);
+                link.click();
+                link.remove();
+                URL.revokeObjectURL(downloadUrl);
+
+                if (status) {
+                    status.classList.remove('text-danger');
+                    status.classList.add('text-muted');
+                    status.textContent = 'Leads exported to leads.csv.';
+                }
+            } catch (error) {
+                if (status) {
+                    status.classList.remove('text-muted');
+                    status.classList.add('text-danger');
+                    status.textContent = error?.message || 'Unable to export leads. Please try again.';
+                }
+                console.error('Error exporting leads CSV:', error);
+            } finally {
+                button.disabled = false;
+                button.innerHTML = originalHtml;
+            }
+        }
+
         async function refreshFilteredLeads(params, loadingMessage = 'Applying filters…') {
             const request = ++filterRequest;
             const status = document.getElementById('leads-results-status');
@@ -1397,6 +1452,7 @@
             });
 
             document.getElementById('add-lead-btn').addEventListener('click', event => openLeadModal(null, event.currentTarget));
+            document.getElementById('export-csv-btn').addEventListener('click', exportLeadsCsv);
             document.getElementById('lead-form').addEventListener('submit', submitLeadForm);
             document.getElementById('confirm-delete-lead-btn').addEventListener('click', confirmDeleteLead);
             document.getElementById('retry-lead-mutation-refresh-btn').addEventListener('click', retryLeadMutationRefresh);
