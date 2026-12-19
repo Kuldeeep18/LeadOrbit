@@ -19,6 +19,8 @@ from .serializers import BlockedDomainSerializer, LeadImportJobSerializer, LeadS
 
 MAX_CSV_IMPORT_BYTES = 10 * 1024 * 1024
 
+LEAD_ORDERING_FIELDS = frozenset({'created_at', 'score', 'email', 'first_name', 'company'})
+
 
 def _decode_csv_upload(raw):
     """Excel saves "CSV UTF-8" with a byte-order mark and plain "CSV" in the Windows code page."""
@@ -48,6 +50,42 @@ def _parse_date_param(params, field_name):
     if parsed is None:
         raise ValidationError({field_name: 'Invalid date format. Expected YYYY-MM-DD.'})
     return parsed
+
+
+def _parse_ordering_param(params):
+    """Return safe ``order_by`` fields from ``?ordering=``, or None when absent.
+
+    Accepts a comma-separated list of allowlisted fields with an optional ``-``
+    prefix for descending order. Unknown fields are rejected with a 400 instead
+    of reaching the ORM, so callers cannot sort by arbitrary columns or
+    traverse relations.
+    """
+    raw_value = params.get('ordering', '').strip()
+    if not raw_value:
+        return None
+
+    fields = []
+    invalid = []
+    for raw_field in raw_value.split(','):
+        field = raw_field.strip()
+        if not field:
+            continue
+        field_name = field[1:] if field.startswith('-') else field
+        if field_name in LEAD_ORDERING_FIELDS:
+            fields.append(field)
+        else:
+            invalid.append(field)
+
+    if invalid:
+        allowed = ', '.join(sorted(LEAD_ORDERING_FIELDS))
+        raise ValidationError({
+            'ordering': (
+                f"Unsupported ordering field(s): {', '.join(invalid)}. "
+                f"Allowed fields: {allowed}."
+            ),
+        })
+
+    return fields or None
 
 
 class LeadImportJobPagination(PageNumberPagination):
@@ -85,6 +123,7 @@ class LeadViewSet(viewsets.ModelViewSet):
           ?created_before=YYYY-MM-DD — leads created on or before this date
           ?status=active|unsubscribed — filter by subscription status
           ?search=<text>            — filter by name / email / company
+          ?ordering=field,-field    — sort by allowlisted fields (Issue #839)
         """
         qs = Lead.objects.filter(organization=self.request.user.organization).prefetch_related('lead_tags__tag')
         params = self.request.query_params
@@ -121,6 +160,13 @@ class LeadViewSet(viewsets.ModelViewSet):
                 | Q(email__icontains=search)
                 | Q(company__icontains=search)
             )
+
+        # ── Ordering ────────────────────────────────────────────────────────
+        ordering = _parse_ordering_param(params)
+        if ordering:
+            # Tie-break on the primary key so rows with equal values keep a
+            # stable order between requests.
+            qs = qs.order_by(*ordering, 'id')
 
         return qs.distinct()
 
