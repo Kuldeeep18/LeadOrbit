@@ -685,6 +685,41 @@ class CampaignWorkflowTests(APITestCase):
         self.assertEqual(account.warmup_day, 2)
         self.assertEqual(account.daily_send_limit, 15)
 
+    def test_create_custom_connected_account_matches_email_case_insensitively(self):
+        payload = {
+            'email_address': 'Case-Sender@acme.test',
+            'smtp_host': 'smtp.acme.test',
+            'smtp_port': 587,
+            'smtp_username': 'smtp-user',
+            'smtp_password': 'smtp-pass',
+            'smtp_use_tls': True,
+            'smtp_use_ssl': False,
+            'imap_host': 'imap.acme.test',
+            'imap_port': 993,
+            'imap_username': 'imap-user',
+            'imap_password': 'imap-pass',
+            'imap_use_ssl': True,
+        }
+
+        response = self.client.post('/api/v1/connected-accounts/', payload, format='json')
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        account = ConnectedEmailAccount.objects.get(email_address__iexact='case-sender@acme.test')
+        ConnectedEmailAccount.objects.filter(pk=account.pk).update(warmup_day=4, daily_send_limit=40)
+
+        payload['email_address'] = 'case-sender@acme.test'
+        payload['smtp_host'] = 'smtp2.acme.test'
+        response = self.client.post('/api/v1/connected-accounts/', payload, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            ConnectedEmailAccount.objects.filter(email_address__iexact='case-sender@acme.test').count(),
+            1,
+        )
+        account.refresh_from_db()
+        self.assertEqual(account.smtp_host, 'smtp2.acme.test')
+        self.assertEqual(account.warmup_day, 4)
+        self.assertEqual(account.daily_send_limit, 40)
+
     def test_create_custom_connected_account_requires_secure_smtp_transport(self):
         payload = {
             'email_address': 'insecure-sender@acme.test',

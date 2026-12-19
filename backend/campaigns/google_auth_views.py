@@ -503,14 +503,19 @@ class ConnectedAccountsListView(APIView):
                 'imap_password': payload['imap_password'],
                 'imap_use_ssl': payload.get('imap_use_ssl', True),
             }
+            # The unique constraint is on Lower(email_address), so look the
+            # existing mailbox up case-insensitively; an exact lookup would miss
+            # it and the insert would hit an IntegrityError.
+            email_address = payload['email_address']
             account, created = ConnectedEmailAccount._default_manager.update_or_create(
                 organization=org,
                 connected_by=request.user,
                 provider='CUSTOM',
-                email_address=payload['email_address'],
-                defaults=mailbox_fields,
+                email_address__iexact=email_address,
+                defaults={**mailbox_fields, 'email_address': email_address},
                 create_defaults={
                     **mailbox_fields,
+                    'email_address': email_address,
                     **ConnectedEmailAccount.initial_warmup_fields(org.global_daily_send_limit),
                 },
             )
