@@ -738,6 +738,91 @@ class LeadFilterTests(APITestCase):
         self.assertEqual(empty_resp.status_code, status.HTTP_200_OK)
         self.assertEqual(empty_resp.data, [])
 
+    def test_ordering_by_email_ascending(self):
+        resp = self._get(ordering='email')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        emails = [item['email'] for item in resp.data]
+        self.assertEqual(emails, sorted(emails))
+
+    def test_ordering_by_email_descending(self):
+        resp = self._get(ordering='-email')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        emails = [item['email'] for item in resp.data]
+        self.assertEqual(emails, sorted(emails, reverse=True))
+
+    def test_ordering_by_multiple_fields(self):
+        for lead, score in (
+            (self.lead_active, 10),
+            (self.lead_unsub, 30),
+            (self.lead_vip, 20),
+            (self.lead_cold, 20),
+        ):
+            lead.score = score
+            lead.save(update_fields=['score'])
+
+        resp = self._get(ordering='-score,email')
+
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        pairs = [(item['score'], item['email']) for item in resp.data]
+        self.assertEqual(pairs, sorted(pairs, key=lambda pair: (-pair[0], pair[1])))
+
+    def test_ordering_ties_are_broken_by_id(self):
+        leads = [self.lead_active, self.lead_unsub, self.lead_vip, self.lead_cold]
+        for lead in leads:
+            lead.score = 10
+            lead.save(update_fields=['score'])
+        expected = [str(lead.id) for lead in sorted(leads, key=lambda lead: str(lead.id))]
+
+        resp = self._get(ordering='score')
+
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual([item['id'] for item in resp.data], expected)
+
+    def test_ordering_by_unknown_field_returns_400(self):
+        resp = self._get(ordering='password')
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('ordering', resp.data)
+
+    def test_ordering_rejects_relation_traversal(self):
+        resp = self._get(ordering='organization__name')
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('ordering', resp.data)
+
+    def test_ordering_mixed_valid_and_invalid_fields_returns_400(self):
+        resp = self._get(ordering='email,-password')
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('ordering', resp.data)
+
+    def test_empty_ordering_is_ignored(self):
+        resp = self._get(ordering='')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(resp.data), 4)
+
+    def test_ordering_with_multiple_tag_filter_returns_unique_rows(self):
+        LeadTag.objects.create(lead=self.lead_vip, tag=self.tag_cold, organization=self.org)
+
+        resp = self._get(tags=f'{self.tag_vip.id},{self.tag_cold.id}', ordering='email')
+
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual([item['email'] for item in resp.data], ['vip@example.com'])
+
+    def test_ordering_does_not_add_queries_per_lead(self):
+        def add_leads(prefix, count):
+            for index in range(count):
+                _make_lead(self.org, f'{prefix}{index}@example.com')
+
+        def count_list_queries():
+            with CaptureQueriesContext(connection) as queries:
+                resp = self._get(ordering='-created_at')
+            self.assertEqual(resp.status_code, status.HTTP_200_OK)
+            return len(queries.captured_queries)
+
+        add_leads('first', 2)
+        baseline = count_list_queries()
+        add_leads('more', 5)
+
+        self.assertEqual(count_list_queries(), baseline)
+
 
 class LeadDataIntegrityTests(APITestCase):
     def setUp(self):
