@@ -1507,7 +1507,15 @@ function showToast(message, isError = false) {
     // Native dialogs render in the top layer, so move the toast into the most
     // recently opened one to keep it visible instead of dimmed behind the backdrop.
     const host = [...document.querySelectorAll('dialog[open]')].pop() || document.body;
-    if (toast.parentElement !== host) host.appendChild(toast);
+    if (toast.parentElement !== host) {
+        host.appendChild(toast);
+        if (host instanceof HTMLDialogElement) {
+            // Do not hide an active toast when its dialog closes early.
+            host.addEventListener('close', () => {
+                if (toast.parentElement === host) document.body.appendChild(toast);
+            }, { once: true });
+        }
+    }
 
     toast.textContent = message;
     toast.style.background = isError ? '#7f1d1d' : '#064e3b';
@@ -3064,7 +3072,10 @@ return data;
                     await enrollLeads();
                     await launchCampaign();
                     announceSave('Campaign launched.');
-                    showToast('Campaign launched and processing triggered.');
+                    // The redirect discards a toast, so hand the confirmation to the next page.
+                    sessionStorage.setItem('leadorbit-flash', JSON.stringify({
+                        message: 'Campaign launched and processing triggered.',
+                    }));
                     window.location.href = '/campaigns.html';
                 }
             } catch (e) {

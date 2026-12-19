@@ -195,17 +195,39 @@
         import { fetchWithAuth } from './api.js';
         import { escapeHtml, showAccessibleModal } from './main.js';
 
-        let toastTimer;
+        const toastQueue = [];
+        let toastActive = false;
 
         function showToast(message, isError = false) {
-            const toast = document.getElementById('app-toast');
-            if (!toast) return;
-            toast.textContent = message;
-            toast.style.background = isError ? '#7f1d1d' : '#064e3b';
-            toast.classList.add('visible');
-            clearTimeout(toastTimer);
-            toastTimer = setTimeout(() => toast.classList.remove('visible'), isError ? 5000 : 2500);
+            toastQueue.push({ message, isError });
+            if (!toastActive) showNextToast();
         }
+
+        function showNextToast() {
+            const toast = document.getElementById('app-toast');
+            const next = toastQueue.shift();
+            if (!toast || !next) {
+                toastActive = false;
+                return;
+            }
+            toastActive = true;
+            toast.textContent = next.message;
+            toast.style.background = next.isError ? '#7f1d1d' : '#064e3b';
+            toast.classList.add('visible');
+            setTimeout(() => {
+                toast.classList.remove('visible');
+                setTimeout(showNextToast, 200);
+            }, next.isError ? 5000 : 2500);
+        }
+
+        // Show a message handed over by the previous page (for example after a launch redirect).
+        try {
+            const flash = JSON.parse(sessionStorage.getItem('leadorbit-flash') || 'null');
+            if (flash?.message) showToast(flash.message, Boolean(flash.isError));
+        } catch (error) {
+            // Ignore a malformed one-time message.
+        }
+        sessionStorage.removeItem('leadorbit-flash');
 
         const STEP_LABELS = {
             EMAIL: 'Email',
