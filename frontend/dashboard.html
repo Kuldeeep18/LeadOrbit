@@ -84,6 +84,13 @@
             </header>
 
             <section class="content-wrap">
+                <div id="dashboard-error-banner" class="alert alert-danger d-none d-flex align-items-center justify-content-between gap-3 mb-4" role="alert">
+                    <div class="d-flex align-items-center gap-2">
+                        <i class="bi bi-exclamation-triangle-fill" aria-hidden="true"></i>
+                        <span id="dashboard-error-message">Unable to load dashboard analytics. Please try again.</span>
+                    </div>
+                    <button type="button" id="dashboard-retry-btn" class="btn btn-sm btn-outline-danger">Retry</button>
+                </div>
                 <div class="kpi-grid mb-4">
                     <div class="kpi-card">
                         <div class="kpi-label">
@@ -207,67 +214,92 @@
     <script type="module">
         import { fetchWithAuth } from './api.js';
 
-        document.addEventListener('DOMContentLoaded', async () => {
+        async function loadDashboard() {
+            const errorBanner = document.getElementById('dashboard-error-banner');
+            const errorMessage = document.getElementById('dashboard-error-message');
+            const chartSkeleton = document.getElementById('chart-skeleton');
+            const actSkeletons = document.getElementById('activity-skeletons');
+
+            if (errorBanner) errorBanner.classList.add('d-none');
+            document.querySelectorAll('.skeleton-kpi').forEach(el => el.style.display = '');
+            document.querySelectorAll('.kpi-value-text').forEach(el => el.style.display = 'none');
+            if (chartSkeleton) chartSkeleton.style.display = '';
+            const chartContentEl = document.getElementById('chart-content');
+            if (chartContentEl) chartContentEl.style.display = 'none';
+            const chartCanvasWrap = document.getElementById('chart-canvas-wrap');
+            if (chartCanvasWrap) chartCanvasWrap.style.display = 'none';
+            if (actSkeletons) actSkeletons.style.display = '';
+            const actListEl = document.getElementById('activity-list');
+            if (actListEl) actListEl.style.display = 'none';
+
             try {
                 const res = await fetchWithAuth('/analytics/dashboard/');
-                if (res.ok) {
-                    const data = await res.json();
-                    document.getElementById('total-leads-count').textContent = Number(data.total_leads || 0).toLocaleString();
-                    document.getElementById('active-campaigns-count').textContent = Number(data.active_campaigns || 0).toLocaleString();
-                    document.getElementById('emails-sent-count').textContent = Number(data.emails_sent || 0).toLocaleString();
-                    document.getElementById('reply-rate').textContent = `${data.reply_rate || 0}%`;
-
-                    document.querySelectorAll('.skeleton-kpi').forEach(el => el.style.display = 'none');
-                    document.querySelectorAll('.kpi-value-text').forEach(el => el.style.display = 'block');
-                    
-                    const chartSkeleton = document.getElementById('chart-skeleton');
-                    if (chartSkeleton) chartSkeleton.style.display = 'none';
-
-                    const hasData = Number(data.total_leads || 0) > 0
-                        || Number(data.active_campaigns || 0) > 0
-                        || Number(data.emails_sent || 0) > 0;
-                    const ts = data.time_series || {};
-
-                    if (hasData && window.Chart && Array.isArray(ts.labels)) {
-                        document.getElementById('chart-canvas-wrap').style.display = 'block';
-                        const labels = ts.labels.map(iso => new Date(iso + 'T00:00:00')
-                            .toLocaleDateString('en-US', { month: 'short', day: 'numeric' }));
-                        new Chart(document.getElementById('dashboard-chart'), {
-                            type: 'line',
-                            data: {
-                                labels,
-                                datasets: [
-                                    { label: 'Sent', data: ts.sent || [], borderColor: '#0d6efd', backgroundColor: 'rgba(13,110,253,0.1)', fill: true, tension: 0.4 },
-                                    { label: 'Opened', data: ts.opened || [], borderColor: '#198754', backgroundColor: 'rgba(25,135,84,0.1)', fill: true, tension: 0.4 },
-                                    { label: 'Replied', data: ts.replied || [], borderColor: '#f59e0b', backgroundColor: 'rgba(245,158,11,0.1)', fill: true, tension: 0.4 },
-                                ],
-                            },
-                            options: {
-                                responsive: true,
-                                maintainAspectRatio: false,
-                                plugins: { legend: { position: 'bottom' } },
-                                scales: { y: { beginAtZero: true, ticks: { precision: 0 } } },
-                            },
-                        });
-                    } else {
-                        const chartContent = document.getElementById('chart-content');
-                        if (chartContent) chartContent.style.display = 'flex';
-                    }
-
-                    if (hasData) {
-                        document.getElementById('activity-title').textContent = 'Workspace active';
-                        document.getElementById('activity-detail').textContent =
-                            `${Number(data.total_leads || 0).toLocaleString()} leads · ${Number(data.active_campaigns || 0).toLocaleString()} active campaigns · ${Number(data.emails_sent || 0).toLocaleString()} leads emailed`;
-                    }
-
-                    const actSkeletons = document.getElementById('activity-skeletons');
-                    if (actSkeletons) actSkeletons.style.display = 'none';
-                    const actList = document.getElementById('activity-list');
-                    if (actList) actList.style.display = 'block';
+                if (!res.ok) {
+                    throw new Error(`Dashboard request failed (${res.status})`);
                 }
+                const data = await res.json();
+                document.getElementById('total-leads-count').textContent = Number(data.total_leads || 0).toLocaleString();
+                document.getElementById('active-campaigns-count').textContent = Number(data.active_campaigns || 0).toLocaleString();
+                document.getElementById('emails-sent-count').textContent = Number(data.emails_sent || 0).toLocaleString();
+                document.getElementById('reply-rate').textContent = `${data.reply_rate || 0}%`;
+
+                document.querySelectorAll('.kpi-value-text').forEach(el => el.style.display = 'block');
+
+                const hasData = Number(data.total_leads || 0) > 0
+                    || Number(data.active_campaigns || 0) > 0
+                    || Number(data.emails_sent || 0) > 0;
+                const ts = data.time_series || {};
+
+                if (hasData && window.Chart && Array.isArray(ts.labels)) {
+                    document.getElementById('chart-canvas-wrap').style.display = 'block';
+                    const labels = ts.labels.map(iso => new Date(iso + 'T00:00:00')
+                        .toLocaleDateString('en-US', { month: 'short', day: 'numeric' }));
+                    new Chart(document.getElementById('dashboard-chart'), {
+                        type: 'line',
+                        data: {
+                            labels,
+                            datasets: [
+                                { label: 'Sent', data: ts.sent || [], borderColor: '#0d6efd', backgroundColor: 'rgba(13,110,253,0.1)', fill: true, tension: 0.4 },
+                                { label: 'Opened', data: ts.opened || [], borderColor: '#198754', backgroundColor: 'rgba(25,135,84,0.1)', fill: true, tension: 0.4 },
+                                { label: 'Replied', data: ts.replied || [], borderColor: '#f59e0b', backgroundColor: 'rgba(245,158,11,0.1)', fill: true, tension: 0.4 },
+                            ],
+                        },
+                        options: {
+                            responsive: true,
+                            maintainAspectRatio: false,
+                            plugins: { legend: { position: 'bottom' } },
+                            scales: { y: { beginAtZero: true, ticks: { precision: 0 } } },
+                        },
+                    });
+                } else {
+                    const chartContent = document.getElementById('chart-content');
+                    if (chartContent) chartContent.style.display = 'flex';
+                }
+
+                if (hasData) {
+                    document.getElementById('activity-title').textContent = 'Workspace active';
+                    document.getElementById('activity-detail').textContent =
+                        `${Number(data.total_leads || 0).toLocaleString()} leads · ${Number(data.active_campaigns || 0).toLocaleString()} active campaigns · ${Number(data.emails_sent || 0).toLocaleString()} leads emailed`;
+                }
+
+                const actList = document.getElementById('activity-list');
+                if (actList) actList.style.display = 'block';
             } catch (e) {
                 console.error('Dashboard fetch error', e);
+                if (errorMessage) {
+                    errorMessage.textContent = 'Unable to load dashboard analytics. Please try again.';
+                }
+                if (errorBanner) errorBanner.classList.remove('d-none');
+            } finally {
+                document.querySelectorAll('.skeleton-kpi').forEach(el => el.style.display = 'none');
+                if (chartSkeleton) chartSkeleton.style.display = 'none';
+                if (actSkeletons) actSkeletons.style.display = 'none';
             }
+        }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            document.getElementById('dashboard-retry-btn')?.addEventListener('click', loadDashboard);
+            loadDashboard();
         });
     </script>
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
