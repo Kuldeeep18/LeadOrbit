@@ -105,11 +105,11 @@
     outline: none;
 }
 
-.campaign-copy-toast {
+.app-toast {
     position: fixed;
     right: 24px;
     bottom: 24px;
-    z-index: 1000;
+    z-index: 1080;
     padding: 10px 16px;
     border-radius: 8px;
     background: #064e3b;
@@ -121,7 +121,7 @@
     transition: opacity 0.2s ease, transform 0.2s ease;
 }
 
-.campaign-copy-toast.visible {
+.app-toast.visible {
     opacity: 1;
     transform: translateY(0);
 }
@@ -1108,8 +1108,8 @@
     </div>
 
     <!-- â”€â”€â”€ Main Layout â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ -->
-    <div class="campaign-copy-toast"
-     id="campaign-copy-toast"
+    <div class="app-toast"
+     id="app-toast"
      role="status"
      aria-live="polite">
 </div>
@@ -1265,6 +1265,29 @@
                 </div>
             </div>
         </div>
+    </dialog>
+
+    <!-- Generic Confirmation Dialog -->
+    <dialog class="template-confirm-dialog" id="confirmActionDialog"
+         aria-labelledby="confirmActionTitle">
+        <form method="dialog" class="modal-dialog modal-dialog-centered">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title" id="confirmActionTitle">
+                        <i class="bi bi-exclamation-triangle-fill text-danger me-2"></i>
+                        Confirm action
+                    </h5>
+                    <button type="submit" value="cancel" class="btn-close" aria-label="Close"></button>
+                </div>
+                <div class="modal-body">
+                    <p class="mb-0" id="confirmActionMessage"></p>
+                </div>
+                <div class="modal-footer">
+                    <button type="submit" value="cancel" class="btn btn-outline-secondary" autofocus>Cancel</button>
+                    <button type="submit" value="confirm" class="btn btn-danger" id="confirm-action-btn">Confirm</button>
+                </div>
+            </div>
+        </form>
     </dialog>
 
     <script type="module" src="./main.js"></script>
@@ -1453,6 +1476,7 @@
         const stepPicker = document.getElementById('step-picker');
         const templateDialog = document.getElementById('template-library-modal');
         const deleteTemplateDialog = document.getElementById('deleteTemplateModal');
+        const confirmActionDialog = document.getElementById('confirmActionDialog');
 
         const params = new URLSearchParams(window.location.search);
         const editId = params.get('id');
@@ -1472,24 +1496,44 @@ function updateCampaignIdDisplay() {
     }
 }
 
-// Show toast notification
-let campaignCopyToastTimer;
+// Show a transient status message.
+let toastTimer;
 
-function showCampaignCopyToast(message, isError = false) {
-    const toast = document.getElementById('campaign-copy-toast');
+function showToast(message, isError = false) {
+    const toast = document.getElementById('app-toast');
 
     if (!toast) return;
+
+    // Native dialogs render in the top layer, so move the toast into the most
+    // recently opened one to keep it visible instead of dimmed behind the backdrop.
+    const host = [...document.querySelectorAll('dialog[open]')].pop() || document.body;
+    if (toast.parentElement !== host) host.appendChild(toast);
 
     toast.textContent = message;
     toast.style.background = isError ? '#7f1d1d' : '#064e3b';
 
     toast.classList.add('visible');
 
-    clearTimeout(campaignCopyToastTimer);
+    clearTimeout(toastTimer);
 
-    campaignCopyToastTimer = setTimeout(() => {
+    toastTimer = setTimeout(() => {
         toast.classList.remove('visible');
-    }, 2500);
+    }, isError ? 5000 : 2500);
+}
+
+// Promise-based replacement for window.confirm().
+function confirmAction(message, confirmLabel = 'Confirm') {
+    document.getElementById('confirmActionMessage').textContent = message;
+    document.getElementById('confirm-action-btn').textContent = confirmLabel;
+    confirmActionDialog.returnValue = '';
+    confirmActionDialog.showModal();
+    return new Promise(resolve => {
+        confirmActionDialog.addEventListener(
+            'close',
+            () => resolve(confirmActionDialog.returnValue === 'confirm'),
+            { once: true },
+        );
+    });
 }
 
 // Copy Campaign ID
@@ -1499,9 +1543,9 @@ async function copyCampaignId() {
     try {
         await navigator.clipboard.writeText(String(campaignId));
 
-        showCampaignCopyToast('Campaign ID copied!');
+        showToast('Campaign ID copied!');
     } catch (error) {
-        showCampaignCopyToast(
+        showToast(
             'Could not copy Campaign ID. Check clipboard permissions.',
             true
         );
@@ -1670,7 +1714,7 @@ async function copyCampaignId() {
                             if (templateDialog.open) document.getElementById('close-template-library').focus();
                         } catch (error) {
                             console.error('Template deletion failed:', error);
-                            alert(error.message || 'Could not delete the template. Please try again.');
+                            showToast(error.message || 'Could not delete the template. Please try again.', true);
                         } finally {
                             confirmButton.disabled = false;
                             confirmButton.innerHTML = '<i class="bi bi-trash me-1"></i> Delete Template';
@@ -1697,7 +1741,7 @@ async function copyCampaignId() {
 
         function applyTemplateToCurrentEmail(template) {
             if (selectedNodeIndex === null || !steps[selectedNodeIndex] || steps[selectedNodeIndex].type !== 'EMAIL') {
-                alert('Select an email step first.');
+                showToast('Select an email step first.', true);
                 return;
             }
             const step = steps[selectedNodeIndex];
@@ -1709,7 +1753,7 @@ async function copyCampaignId() {
 
         async function saveCurrentStepAsTemplate(step) {
             if (!step || step.type !== 'EMAIL') {
-                alert('Please select an email step to save as a template.');
+                showToast('Please select an email step to save as a template.', true);
                 return;
             }
 
@@ -1738,11 +1782,11 @@ async function copyCampaignId() {
                 emailTemplates.push(template);
                 emailTemplatesLoaded = true;
                 announceSave('Template saved.');
-                alert('Template saved successfully.');
+                showToast('Template saved successfully.');
             } catch (error) {
                 console.error(error);
                 announceSave('Template could not be saved: ' + (error.message || 'Please retry.'));
-                alert(error.message || 'Failed to save template.');
+                showToast(error.message || 'Failed to save template.', true);
             }
         }
 
@@ -1831,13 +1875,14 @@ async function copyCampaignId() {
             }
         }
 
-        function applySequenceTemplate(templateKey, mode = 'replace') {
+        async function applySequenceTemplate(templateKey, mode = 'replace') {
             const template = SEQUENCE_TEMPLATES.find(item => item.key === templateKey);
             if (!template) return;
 
             const generatedSteps = cloneStepList(template.steps);
             if (mode === 'replace') {
-                const shouldReplace = steps.length === 0 || confirm(`Replace current steps with "${template.name}" template?`);
+                const shouldReplace = steps.length === 0
+                    || await confirmAction(`Replace current steps with "${template.name}" template?`, 'Replace');
                 if (!shouldReplace) return;
                 steps = generatedSteps;
                 selectedNodeIndex = steps.length > 0 ? 0 : null;
@@ -2367,14 +2412,14 @@ return data;
             }
 
             canvas.querySelectorAll('[data-template-apply]').forEach(btn => {
-                btn.addEventListener('click', () => {
-                    applySequenceTemplate(btn.dataset.templateApply, 'replace');
+                btn.addEventListener('click', async () => {
+                    await applySequenceTemplate(btn.dataset.templateApply, 'replace');
                 });
             });
 
             canvas.querySelectorAll('[data-template-append]').forEach(btn => {
-                btn.addEventListener('click', () => {
-                    applySequenceTemplate(btn.dataset.templateAppend, 'append');
+                btn.addEventListener('click', async () => {
+                    await applySequenceTemplate(btn.dataset.templateAppend, 'append');
                 });
             });
 
@@ -2423,10 +2468,10 @@ return data;
             });
 
             canvas.querySelectorAll('[data-delete]').forEach(btn => {
-                btn.addEventListener('click', (e) => {
+                btn.addEventListener('click', async (e) => {
                     e.stopPropagation();
                     const idx = parseInt(btn.dataset.delete);
-                    if (confirm('Delete this step?')) {
+                    if (await confirmAction('Delete this step?', 'Delete')) {
                         steps.splice(idx, 1);
                         // Branch steps of a deleted condition become regular steps.
                         steps.forEach(s => {
@@ -2875,7 +2920,7 @@ return data;
 
         // Native dialogs make the page inert. Wrap Tab at the visible controls
         // as well, so keyboard navigation stays in the dialog instead of the browser chrome.
-        [stepPicker, templateDialog, deleteTemplateDialog].forEach(dialog => {
+        [stepPicker, templateDialog, deleteTemplateDialog, confirmActionDialog].forEach(dialog => {
             dialog.addEventListener('keydown', event => {
                 if (event.key !== 'Tab') return;
                 const controls = Array.from(dialog.querySelectorAll(
@@ -2936,7 +2981,7 @@ return data;
                     }
                     switchTab(tab.dataset.tab);
                 } catch (e) {
-                    alert(e.message || 'Unable to switch tab right now.');
+                    showToast(e.message || 'Unable to switch tab right now.', true);
                 }
             });
         });
@@ -3019,12 +3064,12 @@ return data;
                     await enrollLeads();
                     await launchCampaign();
                     announceSave('Campaign launched.');
-                    alert('Campaign launched and processing triggered.');
+                    showToast('Campaign launched and processing triggered.');
                     window.location.href = '/campaigns.html';
                 }
             } catch (e) {
                 announceSave('Campaign operation failed: ' + e.message);
-                alert('Error: ' + e.message);
+                showToast('Error: ' + e.message, true);
             } finally {
                 btn.disabled = false;
                 setNextButtonLabel();
@@ -3049,9 +3094,9 @@ return data;
             nextBtn.disabled = true;
             try {
                 await saveCampaign();
-                showCampaignCopyToast('Campaign saved');
+                showToast('Campaign saved');
             } catch (e) {
-                showCampaignCopyToast(e.message || 'Unable to save campaign.', true);
+                showToast(e.message || 'Unable to save campaign.', true);
             } finally {
                 nextBtn.disabled = false;
             }
