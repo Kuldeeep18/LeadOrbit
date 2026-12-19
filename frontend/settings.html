@@ -114,6 +114,7 @@
                                 <input type="password" class="form-control" id="new-password" autocomplete="new-password" placeholder="Leave blank to keep current">
                             </div>
                             <button class="btn btn-primary" id="save-profile-btn">Save Changes</button>
+                            <p id="profile-save-status" class="small mb-0" role="status" aria-live="polite" aria-atomic="true"></p>
                         </div>
                     </div>
 
@@ -299,6 +300,7 @@
                                 <div class="d-flex gap-2 mt-3">
                                     <button id="test-custom-mailbox-btn" type="button" class="btn btn-outline-secondary">Test Connection</button>
                                     <button id="save-custom-mailbox-btn" class="btn btn-primary">Save Custom Mailbox</button>
+                                    <p id="mailbox-save-status" class="small mb-0" role="status" aria-live="polite" aria-atomic="true"></p>
                                 </div>
                                 <div id="custom-mailbox-test-status" class="small mt-2"></div>
                             </div>
@@ -334,17 +336,9 @@
     <script type="module" src="./main.js"></script>
     <script type="module">
         import { fetchWithAuth, clearTokens, API_BASE } from './api.js';
+        import { escapeHtml, showAccessibleModal } from './main.js';
         import { initTeamMembers } from './team-members.js';
 
-        function escapeHtml(value) {
-            return String(value ?? '').replace(/[&<>"']/g, (c) => ({
-                '&': '&amp;',
-                '<': '&lt;',
-                '>': '&gt;',
-                '"': '&quot;',
-                "'": '&#39;',
-            }[c]));
-        }
 
         function showConfirmModal(title, message, confirmLabel, onConfirm) {
             if (!window.bootstrap?.Modal) {
@@ -352,12 +346,12 @@
                 return;
             }
             const modalHtml = `
-                <div class="modal fade" id="dynamicConfirmModal" tabindex="-1">
+                <div class="modal fade" id="dynamicConfirmModal" tabindex="-1" aria-labelledby="dynamicConfirmTitle" aria-hidden="true">
                     <div class="modal-dialog">
                         <div class="modal-content">
                             <div class="modal-header">
-                                <h5 class="modal-title">${escapeHtml(title)}</h5>
-                                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                                <h5 class="modal-title" id="dynamicConfirmTitle">${escapeHtml(title)}</h5>
+                                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
                             </div>
                             <div class="modal-body">
                                 <p>${escapeHtml(message)}</p>
@@ -373,26 +367,28 @@
             const existingModal = document.getElementById('dynamicConfirmModal');
             if (existingModal) existingModal.remove();
             document.body.insertAdjacentHTML('beforeend', modalHtml);
-            const modal = new bootstrap.Modal(document.getElementById('dynamicConfirmModal'));
+            const element = document.getElementById('dynamicConfirmModal');
+            const modal = showAccessibleModal(element, {
+                initialFocus: '.btn-secondary', fallback: () => document.getElementById('save-profile-btn'),
+            });
             document.getElementById('dynamicConfirmBtn').onclick = () => {
+                element.addEventListener('hidden.bs.modal', () => onConfirm?.(), { once: true });
                 modal.hide();
-                if (onConfirm) onConfirm();
             };
-            modal.show();
         }
 
         function showPromptModal(title, message, placeholder, onConfirm) {
             const modalHtml = `
-                <div class="modal fade" id="dynamicPromptModal" tabindex="-1">
+                <div class="modal fade" id="dynamicPromptModal" tabindex="-1" aria-labelledby="dynamicPromptTitle" aria-hidden="true">
                     <div class="modal-dialog">
                         <div class="modal-content">
                             <div class="modal-header">
-                                <h5 class="modal-title">${escapeHtml(title)}</h5>
-                                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                                <h5 class="modal-title" id="dynamicPromptTitle">${escapeHtml(title)}</h5>
+                                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
                             </div>
                             <div class="modal-body">
                                 <p>${escapeHtml(message)}</p>
-                                <input type="text" class="form-control" id="dynamicPromptInput" placeholder="${escapeHtml(placeholder)}">
+                                <input type="text" class="form-control" id="dynamicPromptInput" aria-labelledby="dynamicPromptTitle" placeholder="${escapeHtml(placeholder)}">
                             </div>
                             <div class="modal-footer">
                                 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
@@ -405,13 +401,15 @@
             const existingModal = document.getElementById('dynamicPromptModal');
             if (existingModal) existingModal.remove();
             document.body.insertAdjacentHTML('beforeend', modalHtml);
-            const modal = new bootstrap.Modal(document.getElementById('dynamicPromptModal'));
+            const element = document.getElementById('dynamicPromptModal');
+            const modal = showAccessibleModal(element, {
+                initialFocus: '#dynamicPromptInput', fallback: () => document.getElementById('save-profile-btn'),
+            });
             document.getElementById('dynamicPromptConfirmBtn').onclick = () => {
                 const inputValue = document.getElementById('dynamicPromptInput').value;
+                element.addEventListener('hidden.bs.modal', () => onConfirm?.(inputValue), { once: true });
                 modal.hide();
-                if (onConfirm) onConfirm(inputValue);
             };
-            modal.show();
         }
 
         // Same host as the API ('' means this site's own origin, as in Docker).
@@ -720,6 +718,8 @@
                         alert('Nothing to update.');
                         return;
                     }
+                    const status = document.getElementById('profile-save-status');
+                    status.textContent = 'Saving settings…';
                     saveBtn.disabled = true;
                     saveBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-1" aria-hidden="true"></span>Saving...';
                     try {
@@ -730,6 +730,7 @@
                         if (!res.ok) {
                             const err = await res.json().catch(() => ({}));
                             const msg = err.current_password?.[0] || err.new_password?.[0] || err.organization_name?.[0] || err.webhook_url?.[0] || err.webhook_secret?.[0] || err.custom_tracking_domain?.[0] || err.detail || 'Failed to save settings.';
+                            status.textContent = String(msg);
                             alert(msg);
                         } else {
                             const updated = await res.json();
@@ -748,10 +749,12 @@
                             document.getElementById('new-password').value = '';
                             document.getElementById('gemini-api-key').value = '';
                             document.getElementById('webhook-secret').value = '';
+                            status.textContent = 'Settings saved.';
                             alert('Settings saved.');
                         }
                     } catch (e) {
-                        alert('Could not save settings right now.');
+                        status.textContent = 'Could not save settings right now.';
+                        alert(status.textContent);
                     } finally {
                         saveBtn.disabled = false;
                         saveBtn.textContent = 'Save Changes';
@@ -919,6 +922,8 @@
                         imap_use_ssl: document.getElementById('custom-imap-use-ssl').checked,
                     };
 
+                    const status = document.getElementById('mailbox-save-status');
+                    status.textContent = 'Saving mailbox…';
                     saveCustomMailboxBtn.disabled = true;
                     saveCustomMailboxBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-1" aria-hidden="true"></span>Saving...';
 
@@ -929,16 +934,19 @@
                         });
                         const data = await res.json().catch(() => ({}));
                         if (!res.ok) {
-                            alert(extractApiErrorMessage(data, 'Could not save mailbox.'));
+                            status.textContent = extractApiErrorMessage(data, 'Could not save mailbox.');
+                            alert(status.textContent);
                             return;
                         }
 
-                        alert(`Saved mailbox for ${data.email}.`);
+                        status.textContent = `Saved mailbox for ${data.email}.`;
+                        alert(status.textContent);
                         document.getElementById('custom-smtp-password').value = '';
                         document.getElementById('custom-imap-password').value = '';
                         await loadConnectedAccounts();
                     } catch (e) {
-                        alert('Could not save mailbox right now.');
+                        status.textContent = 'Could not save mailbox right now.';
+                        alert(status.textContent);
                     } finally {
                         saveCustomMailboxBtn.disabled = false;
                         saveCustomMailboxBtn.textContent = 'Save Custom Mailbox';
