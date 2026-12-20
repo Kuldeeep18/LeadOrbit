@@ -515,22 +515,33 @@ class ConnectedAccountsListView(APIView):
         email_address = payload['email_address']
 
         with transaction.atomic():
-            # Prevent non-managers from overwriting another user's or shared mailbox.
-            existing_other = (
-                ConnectedEmailAccount._default_manager
-                .filter(
-                    organization=org,
-                    provider='CUSTOM',
-                    email_address__iexact=email_address,
-                )
-                .exclude(connected_by=request.user)
-                .first()
+            base_qs = ConnectedEmailAccount._default_manager.filter(
+                organization=org,
+                provider='CUSTOM',
+                email_address__iexact=email_address,
             )
-            if existing_other and not _is_org_manager(request.user):
-                return Response(
-                    {'detail': 'You do not have permission to modify this mailbox configuration.'},
-                    status=status.HTTP_403_FORBIDDEN,
-                )
+
+            # Resolve the caller's own target before checking other owners,
+            # since separate users may own CUSTOM rows with the same email.
+            owned_account = base_qs.filter(connected_by=request.user).first()
+
+            # Adopt an unassigned legacy row matching the caller's own email
+            # so updating it doesn't return 403 or create a duplicate row.
+            if not owned_account and email_address == (request.user.email or '').strip().lower():
+                legacy_account = base_qs.filter(connected_by__isnull=True).first()
+                if legacy_account:
+                    legacy_account.connected_by = request.user
+                    legacy_account.save(update_fields=['connected_by', 'updated_at'])
+                    owned_account = legacy_account
+
+            # Prevent non-managers from overwriting another user's or shared mailbox.
+            if not owned_account and not _is_org_manager(request.user):
+                existing_other = base_qs.exclude(connected_by=request.user).first()
+                if existing_other:
+                    return Response(
+                        {'detail': 'You do not have permission to modify this mailbox configuration.'},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
 
             mailbox_fields = {
                 'access_token': '',
