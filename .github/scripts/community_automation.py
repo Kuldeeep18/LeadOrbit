@@ -324,6 +324,20 @@ def extract_linked_issue_numbers(pr_body: str, pr_title: str = "") -> list[int]:
     return numbers
 
 
+def validate_wocs_merge_labels(label_names: list[str]) -> tuple[bool, str]:
+    """Verify exact WOCS pre-merge labels (`wocs` + exactly one `level 1`/`level 2`/`level 3`)."""
+    exact = set(label_names)
+    has_wocs = "wocs" in exact
+    levels = [lbl for lbl in ("level 1", "level 2", "level 3") if lbl in exact]
+    if not has_wocs:
+        return False, "Missing exact lowercase label `wocs`."
+    if len(levels) == 0:
+        return False, "Missing exact level label (`level 1`, `level 2`, or `level 3`)."
+    if len(levels) > 1:
+        return False, f"Multiple level labels found ({', '.join(levels)}); keep exactly one."
+    return True, levels[0]
+
+
 def infer_level_label(issue: dict[str, Any] | None) -> str:
     """Map an issue's labels or title difficulty tag to `level 1`, `level 2`, or `level 3`."""
     if not issue:
@@ -963,11 +977,35 @@ def evaluate_pr(
             )
         return False
 
-    # Rule 6: Apply WoCS + Level labels and merge!
-    level_label = infer_level_label(linked_issue)
-    desired_labels = [lbl for lbl in ("wocs", level_label) if lbl.lower() not in pr_labels]
+    # Rule 6: Apply and verify exact WOCS + single Level label BEFORE merging!
+    exact_pr_labels = [str(lbl.get("name", "")) for lbl in pr.get("labels", [])]
+    existing_exact_levels = [lbl for lbl in ("level 1", "level 2", "level 3") if lbl in exact_pr_labels]
+    if len(existing_exact_levels) > 1:
+        marker = f"<!-- leadorbit-bot:invalid-wocs-labels:{head_sha[:12]} -->"
+        if not has_comment_marker(comments, marker):
+            client.post_comment(
+                pr_num,
+                f"{marker}\n"
+                f"Hi @{author} — this PR currently has multiple WOCS level labels ({', '.join(f'`{l}`' for l in existing_exact_levels)}). "
+                "Per `MERGING_RULES.md`, keep **exactly one** of `level 1`, `level 2`, or `level 3` before merging.",
+            )
+        return False
+
+    level_label = existing_exact_levels[0] if existing_exact_levels else infer_level_label(linked_issue)
+    desired_labels = [lbl for lbl in ("wocs", level_label) if lbl not in exact_pr_labels]
     if desired_labels:
         client.add_labels(pr_num, desired_labels)
+        if not client.dry_run:
+            refreshed = client.get_pr(pr_num)
+            if refreshed is not None:
+                exact_pr_labels = [str(lbl.get("name", "")) for lbl in refreshed.get("labels", [])]
+        else:
+            exact_pr_labels = exact_pr_labels + [l for l in desired_labels if l not in exact_pr_labels]
+
+    labels_ok, labels_detail = validate_wocs_merge_labels(exact_pr_labels)
+    if not labels_ok:
+        print(f"PR #{pr_num}: refusing to merge — pre-merge WOCS label check failed ({labels_detail}).")
+        return False
 
     try:
         client.merge_pr(pr_num)

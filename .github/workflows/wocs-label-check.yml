@@ -1,0 +1,61 @@
+name: WOCS Pre-Merge Label Check
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, labeled, unlabeled, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  verify-wocs-labels:
+    name: WOCS Pre-Merge Label Check
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.pull_request.user.type != 'Bot' &&
+      github.event.pull_request.draft == false
+    steps:
+      - name: Verify exact WOCS and single level label before merge
+        env:
+          LABELS_JSON: ${{ toJson(github.event.pull_request.labels.*.name) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          labels = json.loads(os.environ.get("LABELS_JSON") or "[]")
+          has_wocs = "wocs" in labels
+          exact_levels = [l for l in labels if l in ("level 1", "level 2", "level 3")]
+
+          bad_variants = [
+              l for l in labels
+              if l not in ("wocs", "level 1", "level 2", "level 3")
+              and (
+                  l.lower() == "wocs"
+                  or re.fullmatch(r"\s*level[\s\-_]*[123]\s*", l, re.IGNORECASE)
+                  or re.fullmatch(r"\s*l[123]\s*", l, re.IGNORECASE)
+              )
+          ]
+
+          errors = []
+          if not has_wocs:
+              errors.append("Missing required exact label: `wocs`")
+          if len(exact_levels) == 0:
+              errors.append("Missing required level label: add exactly one of `level 1`, `level 2`, or `level 3`")
+          elif len(exact_levels) > 1:
+              errors.append(f"Multiple level labels found ({exact_levels}); keep exactly one of `level 1`, `level 2`, or `level 3`")
+          if bad_variants:
+              errors.append(f"Invalid label variant(s) detected ({bad_variants}); WOCS only counts exact lowercase `wocs`, `level 1`, `level 2`, `level 3`")
+
+          print(f"Current PR labels: {labels}")
+          if errors:
+              print("::error::WOCS pre-merge label check failed — labels MUST be added BEFORE merging! See MERGING_RULES.md.")
+              for err in errors:
+                  print(f"  - {err}")
+              sys.exit(1)
+
+          print(f"OK: PR has exact required labels (`wocs` + `{exact_levels[0]}`) ready for human review & merge.")
+          PY

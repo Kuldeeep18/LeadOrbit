@@ -39,6 +39,7 @@ class FakeClient:
         self._workflow_runs = workflow_runs or {}
         self._issue_events = issue_events or {}
         self._repo_owner = repo_owner.lower()
+        self.dry_run = False
         self.assigned_calls = []
         self.unassigned_calls = []
         self.posted_comments = []
@@ -117,6 +118,13 @@ class FakeClient:
 
     def add_labels(self, number, labels):
         self.added_labels.append((number, labels))
+        for pr in self._open_prs:
+            if pr["number"] == number:
+                existing = {str(lbl.get("name", "")) for lbl in pr.setdefault("labels", [])}
+                for lbl in labels:
+                    if lbl not in existing:
+                        pr["labels"].append({"name": lbl})
+                        existing.add(lbl)
 
     def merge_pr(self, pr_number):
         self.merged_prs.append(pr_number)
@@ -666,6 +674,43 @@ class PrAutomationTests(unittest.TestCase):
         merged = ca.process_open_prs(client)
         self.assertEqual(merged, 1)
         self.assertEqual(client.merged_prs, [794])
+
+    def test_validate_wocs_merge_labels(self):
+        self.assertEqual(ca.validate_wocs_merge_labels(["wocs", "level 1"]), (True, "level 1"))
+        self.assertEqual(ca.validate_wocs_merge_labels(["wocs", "level 2", "bug"]), (True, "level 2"))
+        self.assertFalse(ca.validate_wocs_merge_labels(["WOCS", "level 1"])[0])
+        self.assertFalse(ca.validate_wocs_merge_labels(["wocs"])[0])
+        self.assertFalse(ca.validate_wocs_merge_labels(["wocs", "level1"])[0])
+        self.assertFalse(ca.validate_wocs_merge_labels(["wocs", "level 1", "level 2"])[0])
+
+    def test_refuses_merge_when_multiple_level_labels_present(self):
+        pr = self._make_pr(number=795, author="alice")
+        pr["labels"] = [{"name": "wocs"}, {"name": "level 1"}, {"name": "level 2"}]
+        client = FakeClient(
+            stargazers=["alice"],
+            issues={746: {"number": 746, "state": "open", "title": "LO-135 [Easy]: Title", "assignees": [{"login": "alice"}], "labels": [], "user": {"login": "kuldeeep18"}}},
+            open_prs=[pr],
+            check_runs={"abc123456789": self._passing_checks()},
+        )
+        merged = ca.process_open_prs(client)
+        self.assertEqual(merged, 0)
+        self.assertEqual(client.merged_prs, [])
+        self.assertTrue(any("invalid-wocs-labels" in body for _, body in client.posted_comments))
+
+    def test_refuses_merge_if_labels_not_persisted(self):
+        pr = self._make_pr(number=796, author="alice")
+        pr["labels"] = []
+        client = FakeClient(
+            stargazers=["alice"],
+            issues={746: {"number": 746, "state": "open", "title": "LO-135 [Easy]: Title", "assignees": [{"login": "alice"}], "labels": [{"name": "level 2"}], "user": {"login": "kuldeeep18"}}},
+            open_prs=[pr],
+            check_runs={"abc123456789": self._passing_checks()},
+        )
+        client.add_labels = lambda num, labels: client.added_labels.append((num, labels))
+        merged = ca.process_open_prs(client)
+        self.assertEqual(merged, 0)
+        self.assertEqual(client.merged_prs, [])
+        self.assertEqual(client.added_labels, [(796, ["wocs", "level 2"])])
 
 
 if __name__ == "__main__":
