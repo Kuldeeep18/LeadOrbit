@@ -12,7 +12,7 @@ from campaigns.views import CampaignViewSet
 from leads.models import Lead
 from tenants.middleware import TenantIsolationMiddleware
 from tenants.models import Organization
-from tenants.security import RateLimitMiddleware, get_client_ip
+from tenants.security import RateLimitMiddleware, SecurityHeadersMiddleware, get_client_ip
 from tenants.throttles import TenantAIThrottle, TenantRateThrottle
 from users.models import User
 
@@ -262,3 +262,215 @@ class TenantIsolationMiddlewareTests(TestCase):
                 response = middleware(request)
 
         self.assertEqual(response.status_code, 200)
+
+class IPv6ClientIpTests(SimpleTestCase):
+    def setUp(self):
+        self.factory = RequestFactory()
+
+    def test_trusted_headers_take_precedence_in_configured_order(self):
+        request = self.factory.get(
+            '/api/v1/leads/',
+            HTTP_CF_CONNECTING_IP='2001:4860:abcd:42::1234',
+            HTTP_TRUE_CLIENT_IP='81.97.145.24',
+            HTTP_X_FORWARDED_FOR='1.1.1.1',
+            REMOTE_ADDR='8.8.8.8',
+        )
+        self.assertEqual(get_client_ip(request), '2001:4860:abcd:42::/64')
+
+    def test_invalid_first_trusted_header_uses_second(self):
+        request = self.factory.get(
+            '/api/v1/leads/',
+            HTTP_CF_CONNECTING_IP='not-an-ip',
+            HTTP_TRUE_CLIENT_IP='[2001:4860:abcd:42::9999]',
+        )
+        self.assertEqual(get_client_ip(request), '2001:4860:abcd:42::/64')
+
+    def test_rightmost_global_xff_ignores_spoofed_leftmost_and_private_addresses(self):
+        request = self.factory.get(
+            '/api/v1/leads/',
+            HTTP_X_FORWARDED_FOR=(
+                '8.8.8.8, 2001:4860:abcd:42::100, '
+                '2001:4860:abcd:43::5, 10.1.2.3, invalid'
+            ),
+            REMOTE_ADDR='172.18.0.5',
+        )
+        self.assertEqual(get_client_ip(request), '2001:4860:abcd:43::/64')
+
+    def test_ipv6_forms_and_rotation_share_a_prefix(self):
+        for raw in (
+            '2001:4860:abcd:0042:0000:0000:0000:0001',
+            '2001:4860:abcd:42::abcd',
+            '[2001:4860:abcd:42:ffff:ffff:ffff:ffff]',
+        ):
+            with self.subTest(raw=raw):
+                req = self.factory.get('/api/v1/leads/', HTTP_CF_CONNECTING_IP=raw)
+                self.assertEqual(get_client_ip(req), '2001:4860:abcd:42::/64')
+
+    def test_different_ipv6_subnets_remain_independent(self):
+        first = self.factory.get(
+            '/api/v1/', HTTP_CF_CONNECTING_IP='2001:4860:abcd:42::1'
+        )
+        second = self.factory.get(
+            '/api/v1/', HTTP_CF_CONNECTING_IP='2001:4860:abcd:43::1'
+        )
+        self.assertNotEqual(get_client_ip(first), get_client_ip(second))
+
+    def test_remote_addr_is_normalized_without_forwarding_headers(self):
+        req = self.factory.get('/api/v1/', REMOTE_ADDR='2001:4860:abcd:42::123')
+        self.assertEqual(get_client_ip(req), '2001:4860:abcd:42::/64')
+
+    def test_ipv4_and_ipv4_mapped_ipv6_share_an_identity(self):
+        for raw in ('81.97.145.24', '::ffff:81.97.145.24'):
+            with self.subTest(raw=raw):
+                req = self.factory.get('/api/v1/', HTTP_CF_CONNECTING_IP=raw)
+                self.assertEqual(get_client_ip(req), '81.97.145.24')
+
+    def test_ipv6_scope_suffix_does_not_create_distinct_buckets(self):
+        for raw in ('fe80::1%eth0', 'fe80::2%eth1'):
+            with self.subTest(raw=raw):
+                req = self.factory.get('/api/v1/', HTTP_CF_CONNECTING_IP=raw)
+                self.assertEqual(get_client_ip(req), 'fe80::/64')
+
+
+class IPv6RateLimitMiddlewareTests(SimpleTestCase):
+    def setUp(self):
+        self.factory = RequestFactory()
+        self.middleware = RateLimitMiddleware(lambda request: HttpResponse('OK'))
+        self.old_requests = RateLimitMiddleware._requests
+        self.old_sweep = RateLimitMiddleware._last_sweep
+        RateLimitMiddleware._requests = {}
+        RateLimitMiddleware._last_sweep = 0.0
+
+    def tearDown(self):
+        RateLimitMiddleware._requests = self.old_requests
+        RateLimitMiddleware._last_sweep = self.old_sweep
+
+    @override_settings(API_RATE_LIMIT_PER_MINUTE=2)
+    def test_ipv6_rotation_in_same_subnet_shares_cache_quota(self):
+        counts = {}
+        keys = []
+
+        def incr(key):
+            keys.append(key)
+            counts[key] = counts.get(key, 0) + 1
+            return counts[key]
+
+        addresses = (
+            '2001:4860:abcd:42::1',
+            '2001:4860:abcd:42::2',
+            '2001:4860:abcd:42::3',
+        )
+        with patch('tenants.security.cache.add', return_value=True), patch(
+            'tenants.security.cache.incr', side_effect=incr
+        ):
+            responses = [
+                self.middleware.process_request(
+                    self.factory.get('/api/v1/leads/', HTTP_CF_CONNECTING_IP=ip)
+                )
+                for ip in addresses
+            ]
+
+        self.assertIsNone(responses[0])
+        self.assertIsNone(responses[1])
+        self.assertEqual(responses[2].status_code, 429)
+        self.assertEqual(len(set(keys)), 1)
+        self.assertEqual(keys[0].split(':')[0:2], ['rl', 'api'])
+        self.assertEqual(len(keys[0].split(':')), 3)
+
+    @override_settings(API_RATE_LIMIT_PER_MINUTE=1)
+    def test_distinct_subnets_have_independent_cache_quota(self):
+        counts = {}
+
+        def incr(key):
+            counts[key] = counts.get(key, 0) + 1
+            return counts[key]
+
+        with patch('tenants.security.cache.add', return_value=True), patch(
+            'tenants.security.cache.incr', side_effect=incr
+        ):
+            first = self.middleware.process_request(self.factory.get(
+                '/api/v1/leads/', HTTP_CF_CONNECTING_IP='2001:4860:abcd:42::1'
+            ))
+            second = self.middleware.process_request(self.factory.get(
+                '/api/v1/leads/', HTTP_CF_CONNECTING_IP='2001:4860:abcd:43::1'
+            ))
+        self.assertIsNone(first)
+        self.assertIsNone(second)
+        self.assertEqual(len(counts), 2)
+
+    @override_settings(API_RATE_LIMIT_PER_MINUTE=2)
+    def test_redis_failure_uses_same_ipv6_prefix_in_memory(self):
+        addresses = (
+            '2001:4860:abcd:42::1',
+            '2001:4860:abcd:42::2',
+            '2001:4860:abcd:42::3',
+        )
+        with patch('tenants.security.cache.add', side_effect=ConnectionError('down')):
+            responses = [
+                self.middleware.process_request(
+                    self.factory.get('/api/v1/leads/', HTTP_CF_CONNECTING_IP=ip)
+                )
+                for ip in addresses
+            ]
+        self.assertIsNone(responses[0])
+        self.assertIsNone(responses[1])
+        self.assertEqual(responses[2].status_code, 429)
+        self.assertEqual(len(RateLimitMiddleware._requests), 1)
+
+    def test_idle_sweep_removes_expired_entries_but_preserves_recent_clients(self):
+        mw = self.middleware
+        with patch('tenants.security.time.time', return_value=1000.0):
+            self.assertFalse(mw._fallback_is_limited('api:old', 2))
+        with patch('tenants.security.time.time', return_value=1030.0):
+            self.assertFalse(mw._fallback_is_limited('api:new', 2))
+        with patch('tenants.security.time.time', return_value=1061.0):
+            self.assertFalse(mw._fallback_is_limited('api:latest', 2))
+        self.assertNotIn('api:old', RateLimitMiddleware._requests)
+        self.assertIn('api:new', RateLimitMiddleware._requests)
+        self.assertIn('api:latest', RateLimitMiddleware._requests)
+
+    @override_settings(API_RATE_LIMIT_PER_MINUTE=0)
+    def test_disabled_limit_skips_cache(self):
+        with patch('tenants.security.cache.add') as add:
+            response = self.middleware.process_request(self.factory.get('/api/v1/'))
+        self.assertIsNone(response)
+        add.assert_not_called()
+
+    def test_non_api_routes_skip_rate_limit_cache(self):
+        with patch('tenants.security.cache.add') as add:
+            response = self.middleware.process_request(self.factory.get('/about/'))
+        self.assertIsNone(response)
+        add.assert_not_called()
+
+
+class SecurityHeadersMiddlewareTests(SimpleTestCase):
+    def setUp(self):
+        self.factory = RequestFactory()
+        self.middleware = SecurityHeadersMiddleware(
+            lambda request: HttpResponse('OK')
+        )
+
+    def test_security_headers_are_set_on_success_responses(self):
+        request = self.factory.get('/api/v1/leads/')
+        response = HttpResponse('ok')
+        response['X-Custom-Header'] = 'preserved'
+        result = self.middleware.process_response(request, response)
+        self.assertIs(result, response)
+        self.assertEqual(result['X-Content-Type-Options'], 'nosniff')
+        self.assertEqual(result['X-Frame-Options'], 'DENY')
+        self.assertEqual(result['X-XSS-Protection'], '1; mode=block')
+        self.assertEqual(result['Referrer-Policy'],
+                         'strict-origin-when-cross-origin')
+        self.assertEqual(result['Permissions-Policy'],
+                         'camera=(), microphone=(), geolocation=()')
+        self.assertEqual(result['X-Custom-Header'], 'preserved')
+
+    def test_security_headers_are_added_to_error_responses_and_non_api_pages(self):
+        for path, status_code in (('/api/v1/token/', 429), ('/home/', 404)):
+            with self.subTest(path=path, status_code=status_code):
+                request = self.factory.get(path)
+                response = HttpResponse(status=status_code)
+                result = self.middleware.process_response(request, response)
+                self.assertEqual(result.status_code, status_code)
+                self.assertEqual(result['X-Content-Type-Options'], 'nosniff')
+                self.assertEqual(result['X-Frame-Options'], 'DENY')
