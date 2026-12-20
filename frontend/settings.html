@@ -509,34 +509,52 @@
                     return;
                 }
 
-                container.innerHTML = accounts.map(account => `
+                container.innerHTML = accounts.map(account => {
+                    const ownerLabel = account.owner_label || account.owner_email || 'Unassigned / Organization';
+                    const providerLabel = account.provider_display || account.provider;
+                    return `
                     <div class="d-flex align-items-center justify-content-between p-2 mb-2 account-row rounded-2 gap-3">
                         <div class="d-flex align-items-center gap-2">
                             <i class="bi ${accountIcon(account.provider)} fs-5" aria-hidden="true"></i>
                             <div>
                                 <div class="fw-semibold small">${escapeHtml(account.email)}</div>
-                                <div class="text-muted" style="font-size:0.75rem;">${escapeHtml(account.provider_display || account.provider)}${account.provider === 'CUSTOM' ? ' &middot; SMTP + IMAP' : ' &middot; Connected'}</div>
+                                <div class="text-muted" style="font-size:0.75rem;">${escapeHtml(providerLabel)}${account.provider === 'CUSTOM' ? ' &middot; SMTP + IMAP' : ' &middot; Connected'} &middot; Owner: ${escapeHtml(ownerLabel)}</div>
                             </div>
                         </div>
                         <div class="d-flex align-items-center gap-2">
                             <span class="badge bg-success-subtle text-success"><i class="bi bi-check-circle me-1" aria-hidden="true"></i>Active</span>
-                            <button type="button" class="btn btn-sm btn-outline-danger delete-account-btn" data-account-id="${escapeHtml(account.id)}">
+                            <button type="button" class="btn btn-sm btn-outline-danger delete-account-btn"
+                                data-account-id="${escapeHtml(account.id)}"
+                                data-account-email="${escapeHtml(account.email)}"
+                                data-account-provider="${escapeHtml(providerLabel)}"
+                                data-account-owner="${escapeHtml(ownerLabel)}">
                                 Remove
                             </button>
                         </div>
                     </div>
-                `).join('');
+                `;
+                }).join('');
 
                 container.querySelectorAll('.delete-account-btn').forEach((button) => {
-                    button.addEventListener('click', () => deleteConnectedAccount(button.dataset.accountId));
+                    button.addEventListener('click', () => deleteConnectedAccount(
+                        button.dataset.accountId,
+                        button.dataset.accountEmail,
+                        button.dataset.accountProvider,
+                        button.dataset.accountOwner
+                    ));
                 });
             } catch (e) {
                 container.innerHTML = '<p class="text-muted small">Could not load accounts.</p>';
             }
         }
 
-        async function deleteConnectedAccount(accountId) {
-            showConfirmModal('Remove Email Account', 'Remove this connected sender account from LeadOrbit?', 'Remove', async () => {
+        async function deleteConnectedAccount(accountId, accountEmail = '', accountProvider = '', accountOwner = '') {
+            const labelParts = [accountEmail, accountProvider ? `(${accountProvider})` : ''].filter(Boolean).join(' ');
+            const ownerText = accountOwner ? ` owned by ${accountOwner}` : '';
+            const message = labelParts
+                ? `Remove ${labelParts}${ownerText} from LeadOrbit?`
+                : 'Remove this connected sender account from LeadOrbit?';
+            showConfirmModal('Remove Email Account', message, 'Remove', async () => {
                 try {
                     const res = await fetchWithAuth(`/connected-accounts/${accountId}/`, { method: 'DELETE' });
                     if (!res.ok && res.status !== 204) {
