@@ -28,7 +28,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from users.models import User
 from users.permissions import get_effective_role
 
-from .models import ConnectedEmailAccount
+from .models import Campaign, ConnectedEmailAccount
 
 logger = logging.getLogger(__name__)
 
@@ -52,11 +52,26 @@ def _user_owns_account(user, account):
     )
 
 
+def _owner_label(account):
+    owner = getattr(account, 'connected_by', None)
+    if not owner:
+        return 'Unassigned / Organization'
+    full_name = f"{getattr(owner, 'first_name', '') or ''} {getattr(owner, 'last_name', '') or ''}".strip()
+    email = getattr(owner, 'email', '') or ''
+    if full_name and email:
+        return f"{full_name} ({email})"
+    return email or full_name or 'Unknown owner'
+
+
 def _connected_accounts_queryset_for_user(user):
     org = user.organization
     if not org:
         return ConnectedEmailAccount._default_manager.none()
-    qs = ConnectedEmailAccount._default_manager.filter(organization=org)
+    qs = (
+        ConnectedEmailAccount._default_manager
+        .filter(organization=org)
+        .select_related('connected_by')
+    )
     if _is_org_manager(user):
         return qs
     return qs.filter(
@@ -102,11 +117,14 @@ def _frontend_settings_redirect(request, preferred_frontend_base: str = '', **pa
 
 
 def _serialize_connected_account(account):
+    owner = getattr(account, 'connected_by', None)
     return {
         'id': str(account.id),
         'email': account.email_address,
         'provider': account.provider,
         'provider_display': account.get_provider_display(),
+        'owner_label': _owner_label(account),
+        'owner_email': owner.email if owner else None,
         'connected': True,
         'supports_smtp': bool(account.smtp_host and account.smtp_port),
         'supports_imap': bool(account.imap_host and account.imap_port),
@@ -525,14 +543,23 @@ class ConnectedAccountsListView(APIView):
             # since separate users may own CUSTOM rows with the same email.
             owned_account = base_qs.filter(connected_by=request.user).first()
 
-            # Adopt an unassigned legacy row matching the caller's own email
-            # so updating it doesn't return 403 or create a duplicate row.
-            if not owned_account and email_address == (request.user.email or '').strip().lower():
+            # Never silently adopt an unassigned mailbox (especially one bound
+            # to existing campaigns) merely because the caller's email matches.
+            if not owned_account:
                 legacy_account = base_qs.filter(connected_by__isnull=True).first()
-                if legacy_account:
-                    legacy_account.connected_by = request.user
-                    legacy_account.save(update_fields=['connected_by', 'updated_at'])
-                    owned_account = legacy_account
+                if legacy_account and (
+                    not _is_org_manager(request.user)
+                    or Campaign._default_manager.filter(connected_account=legacy_account).exists()
+                ):
+                    return Response(
+                        {
+                            'detail': (
+                                'This mailbox is already registered without an active owner '
+                                'or is linked to existing campaigns and cannot be silently claimed.'
+                            )
+                        },
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
 
             # Prevent non-managers from overwriting another user's or shared mailbox.
             if not owned_account and not _is_org_manager(request.user):
@@ -598,6 +625,7 @@ class ConnectedAccountDetailView(APIView):
             return None
         return (
             ConnectedEmailAccount._default_manager
+            .select_related('connected_by')
             .filter(id=account_id, organization=org)
             .first()
         )
