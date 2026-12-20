@@ -741,6 +741,46 @@ class LeadFilterTests(APITestCase):
         self.assertEqual(empty_resp.data, [])
 
 
+    def test_safe_ordering_fields(self):
+        for field in ('created_at', 'score', 'email', 'first_name', 'company'):
+            for prefix in ('', '-'):
+                with self.subTest(field=field, prefix=prefix):
+                    ordering = prefix + field
+                    expected = list(Lead.objects.filter(organization=self.org)
+                                    .order_by(ordering, 'pk').values_list('pk', flat=True))
+                    response = self._get(ordering=ordering)
+                    self.assertEqual(response.status_code, status.HTTP_200_OK)
+                    self.assertEqual([str(item['id']) for item in response.data],
+                                     [str(pk) for pk in expected])
+
+    def test_invalid_ordering_returns_400(self):
+        for field in ('password', 'organization__name', '--score', '', 'email,score'):
+            with self.subTest(field=field):
+                response = self._get(ordering=field)
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('ordering', response.data)
+
+    def test_multi_tag_ordering_query_count(self):
+        LeadTag.objects.create(lead=self.lead_vip, tag=self.tag_cold, organization=self.org)
+        params = {'tags': f'{self.tag_vip.id},{self.tag_cold.id}', 'ordering': 'email'}
+        with CaptureQueriesContext(connection) as queries:
+            response = self._get(**params)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual([item['email'] for item in response.data], ['vip@example.com'])
+        baseline = len(queries.captured_queries)
+        expected = ['vip@example.com']
+        for index in range(10):
+            email = f'matching{index}@example.com'
+            lead = _make_lead(self.org, email)
+            expected.append(email)
+            for tag in (self.tag_vip, self.tag_cold):
+                LeadTag.objects.create(lead=lead, tag=tag, organization=self.org)
+        with self.assertNumQueries(baseline):
+            response = self._get(**params)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual([item['email'] for item in response.data], sorted(expected))
+
+
 class LeadDataIntegrityTests(APITestCase):
     def setUp(self):
         self.org = Organization.objects.create(name='Integrity Org')
