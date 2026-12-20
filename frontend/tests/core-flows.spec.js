@@ -69,7 +69,9 @@ test.describe('1. Login', () => {
     await page.locator('#floatingInput').fill('wrong@example.test');
     await page.locator('#floatingPassword').fill('wrong-password');
     await page.getByRole('button', { name: /sign in/i }).click();
+    await expect(page.locator('#login-error')).toBeVisible();
     await expect(page.locator('#login-error')).toHaveText('Invalid credentials');
+    await expect(page.getByRole('button', { name: /sign in/i })).toBeEnabled();
     await expect(page).toHaveURL(/login\.html$/);
     await expect(page.locator('#floatingInput')).toHaveValue('wrong@example.test');
   });
@@ -104,7 +106,7 @@ test.describe('2. Registration', () => {
   test('registration validation errors are shown in the banner', async ({ page, mockApi }) => {
     await mockApi(
       '**/api/v1/auth/register/',
-      { email: ['A user with this email already exists.'] },
+      { email: ['A user with this email already exists.'], non_field_errors: ['Check the form.'] },
       { method: 'POST', status: 400 },
     );
     await page.goto('/register.html');
@@ -113,7 +115,9 @@ test.describe('2. Registration', () => {
     await page.locator('#emailAddress').fill('taylor@example.test');
     await page.locator('#password').fill('TestPassword123!');
     await page.getByRole('button', { name: /create account|sign up|register/i }).click();
-    await expect(page.locator('#register-error')).toContainText('A user with this email already exists.');
+    await expect(page.locator('#register-error')).toBeVisible();
+    await expect(page.locator('#register-error')).toHaveText('email: A user with this email already exists. Check the form.');
+    await expect(page.getByRole('button', { name: /create account|sign up|register/i })).toBeEnabled();
     await expect(page).toHaveURL(/register\.html$/);
   });
 });

@@ -129,24 +129,20 @@ export const fetchWithAuth = async (endpoint, options = {}) => {
     return response;
 };
 
-// DRF returns either a `detail` string (auth/throttle errors) or a mapping of
-// field name to a list of messages (validation errors). Flatten both into one
-// readable string instead of hiding them behind a generic failure message.
 const readApiError = async (res, fallback) => {
-    try {
-        const payload = await res.json();
-        if (payload && typeof payload === 'object') {
-            const detail = payload.detail || payload.error;
-            if (typeof detail === 'string' && detail) return detail;
-            const fieldErrors = Object.entries(payload)
-                .map(([field, messages]) => `${field}: ${[].concat(messages).join(' ')}`)
-                .join(' ');
-            if (fieldErrors) return fieldErrors;
-        }
-    } catch {
-        // Non-JSON error body (for example an HTML proxy page): use the fallback.
-    }
-    return `${fallback} (HTTP ${res.status})`;
+    const payload = await res.json().catch(() => null);
+    const message = (value) => [value].flat()
+        .filter(item => typeof item === 'string' && item.trim())
+        .join(' ');
+    const detail = message(payload?.detail) || message(payload?.error) || message(payload);
+    if (detail) return detail;
+
+    const fields = Object.entries(payload ?? {}).flatMap(([field, value]) => {
+        const text = message(value);
+        if (!text) return [];
+        return [field === 'non_field_errors' ? text : `${field}: ${text}`];
+    });
+    return fields.join(' ') || `${fallback} (HTTP ${res.status})`;
 };
 
 export const login = async (email, password) => {
