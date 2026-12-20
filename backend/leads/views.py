@@ -20,6 +20,7 @@ from .serializers import BlockedDomainSerializer, LeadImportJobSerializer, LeadS
 
 
 MAX_CSV_IMPORT_BYTES = 10 * 1024 * 1024
+LEAD_ORDERING_FIELDS = frozenset({'created_at', 'score', 'email', 'first_name', 'company'})
 CSV_FORMULA_PREFIXES = ('=', '+', '-', '@', '\t', '\r')
 
 
@@ -143,6 +144,13 @@ class LeadViewSet(viewsets.ModelViewSet):
                 Q(_search_text__icontains=search)
                 | Q(lead_tags__tag__name__icontains=search)
             )
+
+        ordering = params.get('ordering')
+        if ordering is not None:
+            field = ordering[1:] if ordering.startswith('-') else ordering
+            if field not in LEAD_ORDERING_FIELDS:
+                raise ValidationError({'ordering': 'Unsupported ordering field.'})
+            qs = qs.order_by(ordering, 'pk')
 
         return qs.distinct()
 
