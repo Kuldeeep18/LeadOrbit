@@ -4173,6 +4173,22 @@ class NativeOpenTrackingTests(APITestCase):
         self.assertIsNotNone(self.clead.last_opened_at)
         self.assertEqual(self.campaign.open_count, 1)
 
+    def test_open_count_counts_each_campaign_lead_once(self):
+        from campaigns.utils import generate_open_token
+
+        other = CampaignLead.objects.create(
+            organization=self.org,
+            campaign=self.campaign,
+            lead=Lead.objects.create(organization=self.org, email='other@example.com'),
+            current_step=self.step,
+        )
+        for lead, expected in ((self.clead, 1), (self.clead, 1), (other, 2)):
+            token = generate_open_token(lead.id, self.step.id)
+            response = self.client.get('/api/v1/opens/track/', {'t': token})
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+            self.campaign.refresh_from_db()
+            self.assertEqual(self.campaign.open_count, expected)
+
     def test_open_tracking_custom_domain_tenant_isolation(self):
         from campaigns.utils import generate_open_token
         token = generate_open_token(self.clead.id, self.step.id)
