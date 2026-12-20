@@ -504,15 +504,14 @@ class SequenceStepViewSet(viewsets.ModelViewSet):
         return SequenceStep.objects.filter(organization=self.request.user.organization)
 
     def perform_create(self, serializer):
-        campaign_id = self.kwargs.get('campaign_pk')
         try:
-            campaign_id = uuid.UUID(str(campaign_id))
-        except (AttributeError, TypeError, ValueError):
-            raise DRFValidationError({'campaign_pk': 'Invalid campaign id.'})
-        campaign = get_object_or_404(
-            Campaign, id=campaign_id, organization=self.request.user.organization,
-        )
-        serializer.save(campaign=campaign, organization=self.request.user.organization)
+            campaign_id = uuid.UUID(str(self.kwargs.get('campaign_pk')))
+        except ValueError:
+            raise DRFValidationError({'campaign_pk': 'Invalid campaign id.'}) from None
+
+        organization = self.request.user.organization
+        campaign = get_object_or_404(Campaign, id=campaign_id, organization=organization)
+        serializer.save(campaign=campaign, organization=organization)
 
 class EmailTemplateViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated, IsEmailVerified]
