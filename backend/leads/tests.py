@@ -1258,9 +1258,15 @@ class LeadExportCsvTests(APITestCase):
 
     def test_export_respects_search_param(self):
         self.client.force_authenticate(self.user)
-        response = self.client.get(self.export_url, {'search': 'Beta'})
-        rows = self._parse_csv(response)
-        self.assertEqual({row[0] for row in rows[1:]}, {'bob@example.com'})
+        for query, expected_emails in (
+            ('Beta', {'bob@example.com'}),
+            ('Alice Smith', {'alice@example.com'}),
+            ('VIP', {'alice@example.com'}),
+        ):
+            with self.subTest(search=query):
+                response = self.client.get(self.export_url, {'search': query})
+                rows = self._parse_csv(response)
+                self.assertEqual({row[0] for row in rows[1:]}, expected_emails)
 
     def test_export_enforces_organization_isolation(self):
         other_user = _make_user(self.other_org, email='other@example.com')
@@ -1304,7 +1310,7 @@ class LeadExportCsvTests(APITestCase):
         self.assertEqual(len(rows), 2)
         row = rows[1]
         self.assertEqual(row[1], '\'=HYPERLINK("http://evil")')
-        self.assertEqual(row[2], "'+cmd")
+        self.assertEqual(row[2], "'+Cmd")
         self.assertEqual(row[3], "'-1+2")
         self.assertEqual(row[4], "'@SUM(1,1)")
 
