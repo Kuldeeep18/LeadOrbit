@@ -84,6 +84,10 @@
             </header>
 
             <section class="content-wrap">
+                <div id="dashboard-error" class="alert alert-danger" hidden>
+                    <p role="alert" class="mb-2">Unable to load dashboard analytics. Please try again.</p>
+                    <button id="dashboard-retry" type="button" class="btn btn-sm btn-outline-danger">Retry</button>
+                </div>
                 <div class="kpi-grid mb-4">
                     <div class="kpi-card">
                         <div class="kpi-label">
@@ -207,10 +211,21 @@
     <script type="module">
         import { fetchWithAuth } from './api.js';
 
-        document.addEventListener('DOMContentLoaded', async () => {
-            try {
+        document.addEventListener('DOMContentLoaded', () => {
+            const errorBanner = document.getElementById('dashboard-error');
+            const retryButton = document.getElementById('dashboard-retry');
+            const skeletons = document.querySelectorAll('.skeleton-kpi, #chart-skeleton, #activity-skeletons');
+            let loading = false;
+            async function loadDashboard() {
+                if (loading) return;
+                loading = true;
+                retryButton.disabled = true;
+                errorBanner.hidden = true;
+                skeletons.forEach(el => el.style.display = '');
+                try {
                 const res = await fetchWithAuth('/analytics/dashboard/');
-                if (res.ok) {
+                if (!res.ok) throw new Error('Dashboard request failed');
+                {
                     const data = await res.json();
                     document.getElementById('total-leads-count').textContent = Number(data.total_leads || 0).toLocaleString();
                     document.getElementById('active-campaigns-count').textContent = Number(data.active_campaigns || 0).toLocaleString();
@@ -267,7 +282,17 @@
                 }
             } catch (e) {
                 console.error('Dashboard fetch error', e);
+                document.querySelectorAll('.kpi-value-text, #chart-content, #chart-canvas-wrap, #activity-list')
+                    .forEach(el => el.style.display = 'none');
+                errorBanner.hidden = false;
+            } finally {
+                skeletons.forEach(el => el.style.display = 'none');
+                loading = false;
+                retryButton.disabled = false;
             }
+            }
+            retryButton.addEventListener('click', loadDashboard);
+            void loadDashboard();
         });
     </script>
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
