@@ -2,7 +2,8 @@ import csv
 import json
 import uuid
 
-from django.db.models import Q
+from django.db.models import CharField, Q, Value
+from django.db.models.functions import Coalesce, Concat
 from django.http import HttpResponse
 from django.utils.dateparse import parse_date
 from rest_framework import viewsets, parsers, status
@@ -96,7 +97,7 @@ class LeadViewSet(viewsets.ModelViewSet):
           ?created_after=YYYY-MM-DD — leads created on or after this date
           ?created_before=YYYY-MM-DD — leads created on or before this date
           ?status=active|unsubscribed — filter by subscription status
-          ?search=<text>            — filter by name / email / company
+          ?search=<text>            — filter by name / email / company / tag
         """
         qs = Lead.objects.filter(organization=self.request.user.organization).prefetch_related('lead_tags__tag')
         params = self.request.query_params
@@ -127,11 +128,20 @@ class LeadViewSet(viewsets.ModelViewSet):
         # ── Text search ──────────────────────────────────────────────────────
         search = params.get('search', '').strip()
         if search:
-            qs = qs.filter(
-                Q(first_name__icontains=search)
-                | Q(last_name__icontains=search)
-                | Q(email__icontains=search)
-                | Q(company__icontains=search)
+            qs = qs.annotate(
+                _search_text=Concat(
+                    Coalesce('first_name', Value('')),
+                    Value(' '),
+                    Coalesce('last_name', Value('')),
+                    Value(' '),
+                    Coalesce('email', Value('')),
+                    Value(' '),
+                    Coalesce('company', Value('')),
+                    output_field=CharField(),
+                )
+            ).filter(
+                Q(_search_text__icontains=search)
+                | Q(lead_tags__tag__name__icontains=search)
             )
 
         return qs.distinct()
