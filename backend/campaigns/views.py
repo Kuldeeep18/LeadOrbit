@@ -1171,9 +1171,10 @@ class ConnectedAccountTestConnectionView(APIView):
                 status=status.HTTP_200_OK,
             )
         except Exception as exc:
-            logger.warning("Mailbox test connection failed: %s", exc)
+            from .google_auth_views import SAFE_CONNECTION_ERROR_MESSAGE
+            logger.warning("Mailbox test connection failed: %s", type(exc).__name__)
             return Response(
-                {'ok': False, 'detail': 'Connection test failed. Please verify host, port, and credentials.'},
+                {'ok': False, 'detail': SAFE_CONNECTION_ERROR_MESSAGE},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
