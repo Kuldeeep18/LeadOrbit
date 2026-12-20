@@ -4228,3 +4228,171 @@ class EmailTemplateUseEndpointTests(APITestCase):
         self.assertIn(res.status_code, (401, 403))
         self.template.refresh_from_db()
         self.assertEqual(self.template.usage_count, 3)
+
+
+class ConnectedAccountPermissionTests(APITestCase):
+    list_url = '/api/v1/connected-accounts/'
+
+    def setUp(self):
+        self.org_a = Organization.objects.create(name='Connected Org A')
+        self.org_b = Organization.objects.create(name='Connected Org B')
+
+        self.admin_a = User.objects.create_user(
+            email='admin-a@orga.test', password='testpass123',
+            organization=self.org_a, role=User.ROLE_ADMIN, is_email_verified=True,
+        )
+        self.manager_a = User.objects.create_user(
+            email='manager-a@orga.test', password='testpass123',
+            organization=self.org_a, role=User.ROLE_MANAGER, is_email_verified=True,
+        )
+        self.member_a1 = User.objects.create_user(
+            email='member-a1@orga.test', password='testpass123',
+            organization=self.org_a, role=User.ROLE_MEMBER, is_email_verified=True,
+        )
+        self.member_a2 = User.objects.create_user(
+            email='member-a2@orga.test', password='testpass123',
+            organization=self.org_a, role=User.ROLE_MEMBER, is_email_verified=True,
+        )
+        self.admin_b = User.objects.create_user(
+            email='admin-b@orgb.test', password='testpass123',
+            organization=self.org_b, role=User.ROLE_ADMIN, is_email_verified=True,
+        )
+
+        self.acct_a1 = ConnectedEmailAccount._default_manager.create(
+            organization=self.org_a,
+            connected_by=self.member_a1,
+            email_address='member-a1@orga.test',
+            provider='CUSTOM',
+            smtp_host='smtp.orga.test',
+            smtp_port=587,
+            smtp_username='member-a1@orga.test',
+            smtp_password='secret-smtp-password',
+            imap_host='imap.orga.test',
+            imap_port=993,
+            imap_username='member-a1@orga.test',
+            imap_password='secret-imap-password',
+        )
+        self.acct_a2 = ConnectedEmailAccount._default_manager.create(
+            organization=self.org_a,
+            connected_by=self.member_a2,
+            email_address='member-a2@orga.test',
+            provider='CUSTOM',
+            smtp_host='smtp.orga.test',
+            smtp_port=587,
+            imap_host='imap.orga.test',
+            imap_port=993,
+        )
+        self.shared_a = ConnectedEmailAccount._default_manager.create(
+            organization=self.org_a,
+            connected_by=None,
+            email_address='shared@orga.test',
+            provider='CUSTOM',
+            smtp_host='smtp.orga.test',
+            smtp_port=587,
+            imap_host='imap.orga.test',
+            imap_port=993,
+        )
+        self.acct_b = ConnectedEmailAccount._default_manager.create(
+            organization=self.org_b,
+            connected_by=self.admin_b,
+            email_address='admin-b@orgb.test',
+            provider='CUSTOM',
+            smtp_host='smtp.orgb.test',
+            smtp_port=587,
+            imap_host='imap.orgb.test',
+            imap_port=993,
+        )
+
+    def _detail_url(self, account):
+        return f'{self.list_url}{account.id}/'
+
+    def test_anonymous_cannot_access_connected_accounts(self):
+        self.assertEqual(self.client.get(self.list_url).status_code, 401)
+        self.assertEqual(self.client.get(self._detail_url(self.acct_a1)).status_code, 401)
+        self.assertEqual(self.client.delete(self._detail_url(self.acct_a1)).status_code, 401)
+
+    def test_member_lists_only_own_accounts(self):
+        self.client.force_authenticate(user=self.member_a1)
+        res = self.client.get(self.list_url)
+        self.assertEqual(res.status_code, 200)
+        emails = {item['email'] for item in res.data}
+        self.assertEqual(emails, {'member-a1@orga.test'})
+
+    def test_manager_and_admin_list_organization_accounts(self):
+        for user in (self.manager_a, self.admin_a):
+            with self.subTest(role=user.role):
+                self.client.force_authenticate(user=user)
+                res = self.client.get(self.list_url)
+                self.assertEqual(res.status_code, 200)
+                emails = {item['email'] for item in res.data}
+                self.assertEqual(
+                    emails,
+                    {'member-a1@orga.test', 'member-a2@orga.test', 'shared@orga.test'},
+                )
+                self.assertNotIn('admin-b@orgb.test', emails)
+
+    def test_member_cannot_access_or_disconnect_other_or_shared_account(self):
+        self.client.force_authenticate(user=self.member_a1)
+        for account in (self.acct_a2, self.shared_a):
+            with self.subTest(email=account.email_address):
+                self.assertEqual(self.client.get(self._detail_url(account)).status_code, 403)
+                self.assertEqual(self.client.delete(self._detail_url(account)).status_code, 403)
+                self.assertTrue(
+                    ConnectedEmailAccount._default_manager.filter(id=account.id).exists()
+                )
+
+    def test_member_cannot_overwrite_other_or_shared_mailbox_via_post(self):
+        self.client.force_authenticate(user=self.member_a1)
+        payload = {
+            'email_address': 'shared@orga.test',
+            'smtp_host': 'smtp.evil.test',
+            'smtp_port': 587,
+            'smtp_password': 'new-password',
+            'smtp_use_tls': True,
+            'imap_host': 'imap.evil.test',
+            'imap_port': 993,
+            'imap_password': 'new-password',
+        }
+        res = self.client.post(self.list_url, payload, format='json')
+        self.assertEqual(res.status_code, 403)
+        self.shared_a.refresh_from_db()
+        self.assertEqual(self.shared_a.smtp_host, 'smtp.orga.test')
+
+    def test_manager_can_view_and_disconnect_org_account(self):
+        self.client.force_authenticate(user=self.manager_a)
+        res = self.client.get(self._detail_url(self.acct_a2))
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data['email'], 'member-a2@orga.test')
+        self.assertNotIn('smtp_password', res.data)
+        self.assertNotIn('imap_password', res.data)
+
+        del_res = self.client.delete(self._detail_url(self.acct_a2))
+        self.assertEqual(del_res.status_code, 204)
+        self.assertFalse(
+            ConnectedEmailAccount._default_manager.filter(id=self.acct_a2.id).exists()
+        )
+
+    def test_admin_can_view_and_disconnect_shared_account(self):
+        self.client.force_authenticate(user=self.admin_a)
+        self.assertEqual(self.client.get(self._detail_url(self.shared_a)).status_code, 200)
+        self.assertEqual(self.client.delete(self._detail_url(self.shared_a)).status_code, 204)
+        self.assertFalse(
+            ConnectedEmailAccount._default_manager.filter(id=self.shared_a.id).exists()
+        )
+
+    def test_cross_tenant_access_returns_404_for_all_roles(self):
+        for user in (self.member_a1, self.manager_a, self.admin_a):
+            with self.subTest(role=user.role):
+                self.client.force_authenticate(user=user)
+                self.assertEqual(self.client.get(self._detail_url(self.acct_b)).status_code, 404)
+                self.assertEqual(self.client.delete(self._detail_url(self.acct_b)).status_code, 404)
+                self.assertTrue(
+                    ConnectedEmailAccount._default_manager.filter(id=self.acct_b.id).exists()
+                )
+
+    def test_serializer_never_exposes_passwords_or_tokens(self):
+        self.client.force_authenticate(user=self.member_a1)
+        res = self.client.get(self._detail_url(self.acct_a1))
+        self.assertEqual(res.status_code, 200)
+        for sensitive_key in ('smtp_password', 'imap_password', 'access_token', 'refresh_token'):
+            self.assertNotIn(sensitive_key, res.data)
