@@ -363,29 +363,41 @@
         import { escapeHtml, showAccessibleModal } from './main.js';
         import { initTeamMembers } from './team-members.js';
 
+        const toast = document.getElementById('app-toast');
         const toastQueue = [];
-        let toastActive = false;
+        let toastTimer = null;
+
+        function displayToast(message, isError) {
+            toast.textContent = message;
+            toast.style.background = isError ? '#7f1d1d' : '#064e3b';
+            toast.classList.add('visible');
+        }
 
         function showToast(message, isError = false) {
             toastQueue.push({ message, isError });
-            if (!toastActive) showNextToast();
+            if (toastTimer === null) showNextToast();
         }
 
         function showNextToast() {
-            const toast = document.getElementById('app-toast');
             const next = toastQueue.shift();
-            if (!toast || !next) {
-                toastActive = false;
+            if (!next) {
+                toastTimer = null;
                 return;
             }
-            toastActive = true;
-            toast.textContent = next.message;
-            toast.style.background = next.isError ? '#7f1d1d' : '#064e3b';
-            toast.classList.add('visible');
-            setTimeout(() => {
+            displayToast(next.message, next.isError);
+            toastTimer = setTimeout(() => {
                 toast.classList.remove('visible');
-                setTimeout(showNextToast, 200);
+                toastTimer = setTimeout(showNextToast, 200);
             }, next.isError ? 5000 : 2500);
+        }
+
+        function redirectToLogin(message, isError = false) {
+            clearTimeout(toastTimer);
+            toastQueue.length = 0;
+            displayToast(message, isError);
+            toastTimer = setTimeout(() => {
+                window.location.href = '/login.html';
+            }, 1500);
         }
 
         function showConfirmModal(title, message, confirmLabel, onConfirm) {
@@ -853,21 +865,17 @@
                                 try {
                                     const res = await fetchWithAuth('/auth/delete-organization/', { method: 'DELETE' });
                                     const data = await res.json().catch(() => ({}));
-                                    if (!res.ok) {
-                                        showToast(data.detail || data.error || 'Could not delete organization right now.', true);
+                                    if (res.ok) {
+                                        clearTokens();
+                                        redirectToLogin(data.message || 'Organization deleted. You have been signed out.');
                                         return;
                                     }
-                                    clearTokens();
-                                    showToast(data.message || 'Organization deleted. You have been signed out.');
-                                    setTimeout(() => {
-                                        window.location.href = '/login.html';
-                                    }, 1500);
+                                    showToast(data.detail || data.error || 'Could not delete organization right now.', true);
                                 } catch (e) {
                                     showToast('Could not delete organization right now.', true);
-                                } finally {
-                                    deleteOrgBtn.disabled = false;
-                                    deleteOrgBtn.textContent = 'Delete Organization';
                                 }
+                                deleteOrgBtn.disabled = false;
+                                deleteOrgBtn.textContent = 'Delete Organization';
                             })();
                         });
                     });
@@ -904,10 +912,8 @@
                 googleBtn.addEventListener('click', () => {
                     const token = localStorage.getItem('access_token');
                     if (!token) {
-                        showToast('Please log in first to connect your Google account.', true);
-                        setTimeout(() => {
-                            window.location.href = '/login.html';
-                        }, 1500);
+                        googleBtn.disabled = true;
+                        redirectToLogin('Please log in first to connect your Google account.', true);
                         return;
                     }
                     const frontendOrigin = window.location.origin;
