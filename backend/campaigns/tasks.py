@@ -982,6 +982,14 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
         if _skip_blocked_domain_lead(clead):
             return
 
+        account = clead.campaign.connected_account
+        if not account or account.organization_id != clead.campaign.organization_id:
+            logger.warning(
+                f"Skipping email step for {clead.lead.email} on campaign {clead.campaign_id}: "
+                f"no authorized sender account is connected."
+            )
+            return
+
         if not _check_org_email_rate_limit(clead.campaign.organization_id, clead.campaign_id):
             logger.warning(
                 f"Rate limit exceeded for organization {clead.campaign.organization_id}; "
@@ -1076,7 +1084,7 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                 else:
                     raise RuntimeError(f"Unsupported email provider: {account.provider}")
             else:
-                logger.info(f"Mock SENDING EMAIL to {clead.lead.email} | Subject: {subject}")
+                raise RuntimeError("No connected sender account available for delivery.")
         except Exception as send_err:
             logger.error(f"Email send failed for {clead.lead.email}: {send_err}")
             _release_campaign_send(organization, account, quota_now.date())
