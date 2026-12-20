@@ -53,39 +53,16 @@ def _parse_date_param(params, field_name):
 
 
 def _parse_ordering_param(params):
-    """Return safe ``order_by`` fields from ``?ordering=``, or None when absent.
+    raw = params.get('ordering', '').strip()
+    if not raw:
+        return []
 
-    Accepts a comma-separated list of allowlisted fields with an optional ``-``
-    prefix for descending order. Unknown fields are rejected with a 400 instead
-    of reaching the ORM, so callers cannot sort by arbitrary columns or
-    traverse relations.
-    """
-    raw_value = params.get('ordering', '').strip()
-    if not raw_value:
-        return None
-
-    fields = []
-    invalid = []
-    for raw_field in raw_value.split(','):
-        field = raw_field.strip()
-        if not field:
-            continue
-        field_name = field[1:] if field.startswith('-') else field
-        if field_name in LEAD_ORDERING_FIELDS:
-            fields.append(field)
-        else:
-            invalid.append(field)
-
-    if invalid:
-        allowed = ', '.join(sorted(LEAD_ORDERING_FIELDS))
-        raise ValidationError({
-            'ordering': (
-                f"Unsupported ordering field(s): {', '.join(invalid)}. "
-                f"Allowed fields: {allowed}."
-            ),
-        })
-
-    return fields or None
+    fields = [part.strip() for part in raw.split(',')]
+    for field in fields:
+        name = field[1:] if field.startswith('-') else field
+        if name not in LEAD_ORDERING_FIELDS:
+            raise ValidationError({'ordering': 'Unsupported ordering field.'})
+    return fields
 
 
 class LeadImportJobPagination(PageNumberPagination):
@@ -118,12 +95,12 @@ class LeadViewSet(viewsets.ModelViewSet):
         Returns leads scoped to the current user's organization.
 
         Supported query parameters (Issue #244):
+          ?ordering=-score,email    — sort by one or more fields
           ?tags=uuid1,uuid2         — leads that have ALL of the given tags
           ?created_after=YYYY-MM-DD — leads created on or after this date
           ?created_before=YYYY-MM-DD — leads created on or before this date
           ?status=active|unsubscribed — filter by subscription status
           ?search=<text>            — filter by name / email / company
-          ?ordering=field,-field    — sort by allowlisted fields (Issue #839)
         """
         qs = Lead.objects.filter(organization=self.request.user.organization).prefetch_related('lead_tags__tag')
         params = self.request.query_params
@@ -161,12 +138,9 @@ class LeadViewSet(viewsets.ModelViewSet):
                 | Q(company__icontains=search)
             )
 
-        # ── Ordering ────────────────────────────────────────────────────────
         ordering = _parse_ordering_param(params)
         if ordering:
-            # Tie-break on the primary key so rows with equal values keep a
-            # stable order between requests.
-            qs = qs.order_by(*ordering, 'id')
+            qs = qs.order_by(*ordering, 'pk')
 
         return qs.distinct()
 
