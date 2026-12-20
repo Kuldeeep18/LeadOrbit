@@ -4358,7 +4358,7 @@ class ConnectedAccountPermissionTests(APITestCase):
         self.shared_a.refresh_from_db()
         self.assertEqual(self.shared_a.smtp_host, 'smtp.orga.test')
 
-    def test_member_adopts_own_unassigned_legacy_mailbox_on_post(self):
+    def test_member_cannot_silently_adopt_unassigned_campaign_bound_mailbox(self):
         legacy = ConnectedEmailAccount._default_manager.create(
             organization=self.org_a,
             connected_by=None,
@@ -4368,6 +4368,12 @@ class ConnectedAccountPermissionTests(APITestCase):
             smtp_port=587,
             imap_host='imap.old.test',
             imap_port=993,
+        )
+        campaign = Campaign.objects.create(
+            organization=self.org_a,
+            name='Bound Campaign',
+            connected_account=legacy,
+            status='ACTIVE',
         )
         legacy_user = User.objects.create_user(
             email='legacy-member@orga.test', password='testpass123',
@@ -4385,16 +4391,95 @@ class ConnectedAccountPermissionTests(APITestCase):
             'imap_password': 'new-password',
         }
         res = self.client.post(self.list_url, payload, format='json')
-        self.assertEqual(res.status_code, 200)
-        matching = ConnectedEmailAccount._default_manager.filter(
-            organization=self.org_a,
-            provider='CUSTOM',
-            email_address__iexact='legacy-member@orga.test',
-        )
-        self.assertEqual(matching.count(), 1)
+        self.assertEqual(res.status_code, 403)
         legacy.refresh_from_db()
-        self.assertEqual(legacy.connected_by_id, legacy_user.id)
-        self.assertEqual(legacy.smtp_host, 'smtp.new.test')
+        campaign.refresh_from_db()
+        self.assertIsNone(legacy.connected_by_id)
+        self.assertEqual(legacy.smtp_host, 'smtp.old.test')
+        self.assertEqual(campaign.connected_account_id, legacy.id)
+
+    def test_manager_list_includes_owner_labels_for_duplicate_emails(self):
+        manager_copy = ConnectedEmailAccount._default_manager.create(
+            organization=self.org_a,
+            connected_by=self.manager_a,
+            email_address='member-a1@orga.test',
+            provider='CUSTOM',
+            smtp_host='smtp.manager.test',
+            smtp_port=587,
+            imap_host='imap.manager.test',
+            imap_port=993,
+        )
+        self.client.force_authenticate(user=self.manager_a)
+        res = self.client.get(self.list_url)
+        self.assertEqual(res.status_code, 200)
+        by_id = {item['id']: item for item in res.data}
+        self.assertIn(str(self.acct_a1.id), by_id)
+        self.assertIn(str(manager_copy.id), by_id)
+        self.assertNotEqual(
+            by_id[str(self.acct_a1.id)]['owner_label'],
+            by_id[str(manager_copy.id)]['owner_label'],
+        )
+        self.assertIn('member-a1@orga.test', by_id[str(self.acct_a1.id)]['owner_label'])
+        self.assertIn('manager-a@orga.test', by_id[str(manager_copy.id)]['owner_label'])
+
+    def test_send_email_step_skips_when_sender_disconnected_without_advancing(self):
+        from campaigns.tasks import send_email_step
+
+        lead = Lead.objects.create(organization=self.org_a, email='recipient@example.com')
+        campaign = Campaign.objects.create(
+            organization=self.org_a,
+            name='No Sender Campaign',
+            connected_account=None,
+            status='ACTIVE',
+        )
+        step = SequenceStep.objects.create(
+            organization=self.org_a,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            template_subject='Hi',
+            template_body='Hello',
+        )
+        due_at = timezone.now() - timedelta(minutes=5)
+        clead = CampaignLead.objects.create(
+            organization=self.org_a,
+            campaign=campaign,
+            lead=lead,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=due_at,
+        )
+
+        send_email_step(str(clead.id), str(step.id))
+
+        clead.refresh_from_db()
+        campaign.refresh_from_db()
+        self.assertEqual(clead.status, 'ACTIVE')
+        self.assertEqual(clead.current_step_id, step.id)
+        self.assertIsNotNone(clead.next_execution_time)
+        self.assertIsNone(clead.last_sent_message_id)
+        self.assertIsNone(campaign.last_sent_at)
+
+    def test_resume_rejects_missing_sender_for_email_campaign(self):
+        campaign = Campaign.objects.create(
+            organization=self.org_a,
+            name='Paused Email Campaign',
+            connected_account=None,
+            status='PAUSED',
+        )
+        SequenceStep.objects.create(
+            organization=self.org_a,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            template_subject='Hi',
+            template_body='Hello',
+        )
+        self.client.force_authenticate(user=self.manager_a)
+        res = self.client.post(f'/api/v1/campaigns/{campaign.id}/resume/')
+        self.assertEqual(res.status_code, 400)
+        campaign.refresh_from_db()
+        self.assertEqual(campaign.status, 'PAUSED')
 
     def test_member_can_update_own_mailbox_when_another_owner_shares_email(self):
         manager_copy = ConnectedEmailAccount._default_manager.create(
