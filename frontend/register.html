@@ -1,13 +1,12 @@
+
 <!DOCTYPE html>
 <html lang="en">
 
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <!-- Clean Page Title -->
     <title>Register - LeadOrbit</title>
     <script src="./theme-boot.js"></script>
-    <!-- SEO Meta Tags -->
     <meta name="description" content="LeadOrbit - Create your account. Start managing leads and campaigns.">
     <meta name="keywords" content="lead management, outreach, CRM, register, signup">
     <meta name="author" content="LeadOrbit Team">
@@ -20,13 +19,10 @@
     <meta name="twitter:description" content="Sign up for LeadOrbit - AI-powered lead management.">
     <link rel="icon" type="image/png" href="/favicon.png">
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
-    <!-- Loaded Bootstrap Icons -->
     <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
-    <!-- Loaded Google Fonts (Manrope + Sora) -->
     <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Sora:wght@500;600;700;800&display=swap" rel="stylesheet">
     <link href="./theme.css" rel="stylesheet">
 
-    <!-- Shared theme overrides for complete UI consistency -->
     <style>
         body.auth-page {
             background: radial-gradient(circle at 50% 30%, rgba(59, 130, 246, 0.15) 0%, rgba(139, 92, 246, 0.1) 35%, #050811 75%) !important;
@@ -34,6 +30,7 @@
             min-height: 100vh;
             color: #f8fafc;
         }
+
         .custom-glass-card {
             background: rgba(15, 23, 42, 0.75) !important;
             backdrop-filter: blur(20px) !important;
@@ -42,6 +39,7 @@
             border-radius: 20px;
             box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5) !important;
         }
+
         .brand-gradient {
             background: linear-gradient(135deg, #3b82f6, #8b5cf6) !important;
             -webkit-background-clip: text !important;
@@ -50,17 +48,20 @@
             color: transparent !important;
             display: inline-block;
         }
+
         .custom-input {
             background-color: #0b1120 !important;
             border: 1px solid rgba(255, 255, 255, 0.12) !important;
             color: #ffffff !important;
         }
+
         .custom-input:focus {
             background-color: #0f172a !important;
             border-color: #3b82f6 !important;
             box-shadow: 0 0 0 0.25rem rgba(59, 130, 246, 0.25) !important;
             color: #ffffff !important;
         }
+
         .input-group-text-custom {
             background-color: #0b1120 !important;
             border: 1px solid rgba(255, 255, 255, 0.12) !important;
@@ -71,11 +72,10 @@
 </head>
 
 <body class="auth-page d-flex align-items-center min-vh-100">
-  
+
     <div class="container py-5">
         <div class="row justify-content-center">
             <div class="col-md-6 col-lg-5">
-                <!-- Applied our custom glass style container -->
                 <div class="custom-glass-card p-4 shadow-lg">
                     <div class="card-body">
                         <div class="mb-3">
@@ -91,20 +91,34 @@
                         </div>
 
                         <form aria-label="Registration form">
+
+                            <div id="registerError"
+                                 class="alert alert-danger d-none"
+                                 role="alert"
+                                 aria-live="assertive">
+                            </div>
+
                             <div class="row mb-3">
                                 <div class="col-6">
                                     <label for="firstName" class="form-label text-white-50 small fw-semibold">First Name</label>
                                     <div class="input-group">
-                                        <span class="input-group-text  input-group-text-custom"><i class="bi bi-person" aria-hidden="true" ></i></span>
-                                        <input type="text" class="form-control form-control-lg fs-6 custom-input" id="firstName" autocomplete="given-name"
+                                        <span class="input-group-text input-group-text-custom">
+                                            <i class="bi bi-person" aria-hidden="true"></i>
+                                        </span>
+                                        <input type="text" class="form-control form-control-lg fs-6 custom-input"
+                                            id="firstName" autocomplete="given-name"
                                             placeholder="Jane" required style="border-left: none !important;">
                                     </div>
                                 </div>
+
                                 <div class="col-6">
                                     <label for="lastName" class="form-label text-white-50 small fw-semibold">Last Name</label>
                                     <div class="input-group">
-                                        <span class="input-group-text input-group-text-custom"><i class="bi bi-person" aria-hidden="true"></i></span>
-                                        <input type="text" class="form-control form-control-lg fs-6 custom-input" id="lastName"  autocomplete="family-name"
+                                        <span class="input-group-text input-group-text-custom">
+                                            <i class="bi bi-person" aria-hidden="true"></i>
+                                        </span>
+                                        <input type="text" class="form-control form-control-lg fs-6 custom-input"
+                                            id="lastName" autocomplete="family-name"
                                             placeholder="Doe" required style="border-left: none !important;">
                                     </div>
                                 </div>
@@ -113,46 +127,57 @@
                             <div class="mb-3">
                                 <label for="emailAddress" class="form-label text-white-50 small fw-semibold">Email Address</label>
                                 <div class="input-group">
-                                    <span class="input-group-text input-group-text-custom"><i class="bi bi-envelope" aria-hidden="true"></i></span>
-                                    <input type="email" class="form-control form-control-lg fs-6 custom-input" id="emailAddress"  autocomplete="email"
+                                    <span class="input-group-text input-group-text-custom">
+                                        <i class="bi bi-envelope" aria-hidden="true"></i>
+                                    </span>
+                                    <input type="email" class="form-control form-control-lg fs-6 custom-input"
+                                        id="emailAddress" autocomplete="email"
                                         placeholder="name@example.com" required style="border-left: none !important;">
                                 </div>
                             </div>
+
                             <div class="mb-4">
-    <label for="password"
-        class="form-label text-muted small fw-semibold">
-        Password
-    </label>
+                                <label for="password" class="form-label text-muted small fw-semibold">
+                                    Password
+                                </label>
 
-    <div class="password-toggle-wrapper">
-        <input
-            type="password"
-            class="form-control form-control-lg fs-6 custom-input"
-            id="password"
-            placeholder="Min. 8 characters"
-            required
-        >
+                                <div class="password-toggle-wrapper">
+                                    <input
+                                        type="password"
+                                        class="form-control form-control-lg fs-6 custom-input"
+                                        id="password"
+                                        placeholder="Min. 8 characters"
+                                        required
+                                    >
 
-        <button
-            type="button"
-            id="passwordToggle"
-            class="password-toggle-btn"
-            aria-label="Show password"
-            aria-pressed="false"
-        >
-            <i class="bi bi-eye" aria-hidden="true"></i>
-        </button>
-    </div>
-</div>
+                                    <button
+                                        type="button"
+                                        id="passwordToggle"
+                                        class="password-toggle-btn"
+                                        aria-label="Show password"
+                                        aria-pressed="false"
+                                    >
+                                        <i class="bi bi-eye" aria-hidden="true"></i>
+                                    </button>
+                                </div>
+                            </div>
 
                             <div class="d-grid mb-3">
-                                <button class="btn btn-lg fw-semibold text-dark" style="background: linear-gradient(45deg, #00b4db, #00ffca); border: none;" type="submit">Sign Up</button>
+                                <button class="btn btn-lg fw-semibold text-dark"
+                                    style="background: linear-gradient(45deg, #00b4db, #00ffca); border: none;"
+                                    type="submit">
+                                    Sign Up
+                                </button>
                             </div>
                         </form>
 
                         <div class="text-center mt-4">
-                            <p class="mb-0 small text-white-50">Already have an account? <a href="/login.html"
-                                    class="text-decoration-none fw-semibold" style="color: #00ffca;">Sign in</a></p>
+                            <p class="mb-0 small text-white-50">
+                                Already have an account?
+                                <a href="/login.html" class="text-decoration-none fw-semibold" style="color: #00ffca;">
+                                    Sign in
+                                </a>
+                            </p>
                         </div>
                     </div>
                 </div>
@@ -162,64 +187,69 @@
 
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
     <script type="module" src="./main.js"></script>
-   <script type="module">
-    import { register } from './api.js';
 
-    const form = document.querySelector('form');
-    const btn = form.querySelector('button[type="submit"]');
+    <script type="module">
+        import { register } from './api.js';
 
-    const originalText = btn.innerHTML;
-    let isSubmitting = false;
+        const form = document.querySelector('form');
+        const btn = form.querySelector('button[type="submit"]');
+        const errorBox = document.getElementById('registerError');
 
-    form.addEventListener('submit', async (e) => {
-        e.preventDefault();
+        const originalText = btn.innerHTML;
+        let isSubmitting = false;
 
-        // Prevent duplicate submissions
-        if (isSubmitting) return;
+        form.addEventListener('submit', async (e) => {
+            e.preventDefault();
 
-        isSubmitting = true;
-        btn.disabled = true;
-        btn.setAttribute('aria-busy', 'true');
+            if (isSubmitting) return;
 
-        // Show loading spinner
-        btn.innerHTML = `
-            <span class="spinner-border spinner-border-sm me-2"
-                  role="status"
-                  aria-hidden="true"></span>
-            Signing Up...
-        `;
+            // Hide any previous error message.
+            errorBox.textContent = '';
+            errorBox.classList.add('d-none');
 
-        const first_name = document.getElementById('firstName').value;
-        const last_name = document.getElementById('lastName').value;
-        const email = document.getElementById('emailAddress').value;
-        const password = document.getElementById('password').value;
+            isSubmitting = true;
+            btn.disabled = true;
+            btn.setAttribute('aria-busy', 'true');
 
-        const organization_name = first_name + "'s Organization";
+            btn.innerHTML = `
+                <span class="spinner-border spinner-border-sm me-2"
+                      role="status"
+                      aria-hidden="true"></span>
+                Signing Up...
+            `;
 
-        try {
-            await register({
-                first_name,
-                last_name,
-                email,
-                password,
-                organization_name
-            });
+            const first_name = document.getElementById('firstName').value;
+            const last_name = document.getElementById('lastName').value;
+            const email = document.getElementById('emailAddress').value;
+            const password = document.getElementById('password').value;
 
-            window.location.href = '/dashboard.html';
+            const organization_name = first_name + "'s Organization";
 
-        } catch (err) {
-            console.error('Registration error:', err);
+            try {
+                await register({
+                    first_name,
+                    last_name,
+                    email,
+                    password,
+                    organization_name
+                });
 
-            alert('Registration failed. Please try again.');
+                window.location.href = '/dashboard.html';
 
-            // Restore button after failure
-            isSubmitting = false;
-            btn.disabled = false;
-            btn.removeAttribute('aria-busy');
-            btn.innerHTML = originalText;
-        }
-    });
-</script>
+            } catch (err) {
+                console.error('Registration error:', err);
+
+                errorBox.textContent = err.message || 'Registration failed. Please try again.';
+                errorBox.classList.remove('d-none');
+
+                // Restore button after failure.
+                isSubmitting = false;
+                btn.disabled = false;
+                btn.removeAttribute('aria-busy');
+                btn.innerHTML = originalText;
+            }
+        });
+    </script>
 </body>
 
 </html>

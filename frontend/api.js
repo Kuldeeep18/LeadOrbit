@@ -129,13 +129,41 @@ export const fetchWithAuth = async (endpoint, options = {}) => {
     return response;
 };
 
+
+const getApiErrorMessage = async (response, fallback) => {
+    try {
+        const data = await response.json();
+
+        if (typeof data === 'string') return data;
+        if (typeof data.detail === 'string') return data.detail;
+
+        return Object.entries(data)
+            .map(([field, messages]) => {
+                const message = Array.isArray(messages)
+                    ? messages.join(', ')
+                    : typeof messages === 'string'
+                        ? messages
+                        : JSON.stringify(messages);
+
+                return `${field}: ${message}`;
+            })
+            .join('\n') || fallback;
+    } catch {
+        return fallback;
+    }
+};
+
 export const login = async (email, password) => {
     const res = await fetch(`${API_BASE}/token/`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password })
     });
-    if (!res.ok) throw new Error("Login failed");
+
+    if (!res.ok) {
+        throw new Error(await getApiErrorMessage(res, 'Login failed'));
+    }
+
     const data = await res.json();
     setTokens(data.access, data.refresh);
     return data;
@@ -147,7 +175,11 @@ export const register = async (userData) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(userData)
     });
-    if (!res.ok) throw new Error("Registration failed");
+
+    if (!res.ok) {
+        throw new Error(await getApiErrorMessage(res, 'Registration failed'));
+    }
+
     const data = await res.json();
     setTokens(data.access, data.refresh);
     return data;

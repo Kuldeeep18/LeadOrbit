@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="en">
 
@@ -68,65 +69,71 @@
 </head>
 
 <body class="auth-page d-flex align-items-center min-vh-100">
-  
+
     <div class="container py-5">
         <div class="row justify-content-center">
             <div class="col-md-6 col-lg-4">
-                <!-- Applied our custom glass styles -->
                 <div class="custom-glass-card p-4 shadow-lg">
                     <div class="card-body">
-                       <div class="mb-3">
+                        <div class="mb-3">
                             <a href="/landing.html" class="btn btn-outline-secondary btn-sm d-inline-flex align-items-center gap-2">
                                 <span>&larr;</span>
                                 <span>Back to Home</span>
                             </a>
                         </div>
-                        
+
                         <div class="text-center mb-4">
-                            <!-- Applied the premium brand gradient -->
                             <h2 class="brand-gradient mb-1" style="font-family: 'Sora', sans-serif; font-weight: 800; font-size: 2.5rem;">LeadOrbit</h2>
                             <p class="text-white-50 small">Welcome back! Please enter your details.</p>
                         </div>
 
                         <form aria-label="Login form">
+
+                            <!-- Inline API error message -->
+                            <div id="loginError"
+                                 class="alert alert-danger d-none"
+                                 role="alert"
+                                 aria-live="assertive">
+                            </div>
+
                             <div class="mb-3">
                                 <label for="floatingInput" class="form-label text-white-50 small fw-semibold">Email Address</label>
                                 <div class="input-group">
                                     <span class="input-group-text input-group-text-custom">
                                         <i class="bi bi-envelope" aria-hidden="true"></i>
                                     </span>
-                                    <input type="email" class="form-control form-control-lg fs-6 custom-input style-init" id="floatingInput"  autocomplete="email"
+                                    <input type="email" class="form-control form-control-lg fs-6 custom-input style-init" id="floatingInput" autocomplete="email"
                                         placeholder="name@example.com" required style="border-left: none !important;">
                                 </div>
                             </div>
 
-<div class="mb-4">
-    <label for="floatingPassword" class="form-label text-muted small fw-semibold">
-        Password
-    </label>
+                            <div class="mb-4">
+                                <label for="floatingPassword" class="form-label text-muted small fw-semibold">
+                                    Password
+                                </label>
 
-    <div class="password-toggle-wrapper">
-        <input
-            type="password"
-            class="form-control form-control-lg fs-6 custom-input"
-            id="floatingPassword"
-            placeholder="Password"
-            required
-        >
+                                <div class="password-toggle-wrapper">
+                                    <input
+                                        type="password"
+                                        class="form-control form-control-lg fs-6 custom-input"
+                                        id="floatingPassword"
+                                        placeholder="Password"
+                                        required
+                                    >
 
-        <button
-            type="button"
-            id="floatingPasswordToggle"
-            class="password-toggle-btn"
-            aria-label="Show password"
-            aria-pressed="false"
-        >
-            <i class="bi bi-eye" aria-hidden="true"></i>
-        </button>
-    </div>
-</div>
+                                    <button
+                                        type="button"
+                                        id="floatingPasswordToggle"
+                                        class="password-toggle-btn"
+                                        aria-label="Show password"
+                                        aria-pressed="false"
+                                    >
+                                        <i class="bi bi-eye" aria-hidden="true"></i>
+                                    </button>
+                                </div>
+                            </div>
 
-<div class="d-grid mb-3">
+                            <div class="d-grid mb-3">
                                 <button class="btn btn-lg fw-semibold text-dark" style="background: linear-gradient(45deg, #00b4db, #00ffca); border: none;" type="submit">Sign In</button>
                             </div>
                         </form>
@@ -143,54 +150,58 @@
 
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
     <script type="module" src="./main.js"></script>
+
     <script type="module">
         import { login } from './api.js';
 
-    const form = document.querySelector('form');
-    const btn = form.querySelector('button[type="submit"]');
+        const form = document.querySelector('form');
+        const btn = form.querySelector('button[type="submit"]');
+        const errorBox = document.getElementById('loginError');
 
-    const originalText = btn.innerHTML;
-    let isSubmitting = false;
+        const originalText = btn.innerHTML;
+        let isSubmitting = false;
 
-    form.addEventListener('submit', async (e) => {
-        e.preventDefault();
+        form.addEventListener('submit', async (e) => {
+            e.preventDefault();
 
-        // Prevent duplicate submissions
-        if (isSubmitting) return;
+            if (isSubmitting) return;
 
-        isSubmitting = true;
-        btn.disabled = true;
-        btn.setAttribute('aria-busy', 'true');
+            // Hide previous error
+            errorBox.textContent = '';
+            errorBox.classList.add('d-none');
 
-        // Show loading spinner
-        btn.innerHTML = `
-            <span class="spinner-border spinner-border-sm me-2"
-                  role="status"
-                  aria-hidden="true"></span>
-            Signing In...
-        `;
+            isSubmitting = true;
+            btn.disabled = true;
+            btn.setAttribute('aria-busy', 'true');
 
-        const email = document.getElementById('floatingInput').value;
-        const password = document.getElementById('floatingPassword').value;
+            btn.innerHTML = `
+                <span class="spinner-border spinner-border-sm me-2"
+                      role="status"
+                      aria-hidden="true"></span>
+                Signing In...
+            `;
 
-        try {
-            await login(email, password);
+            const email = document.getElementById('floatingInput').value;
+            const password = document.getElementById('floatingPassword').value;
 
-            window.location.href = '/dashboard.html';
+            try {
+                await login(email, password);
 
-        } catch (err) {
-            console.error('Login error:', err);
+                window.location.href = '/dashboard.html';
 
-            alert('Login failed. Please check your credentials.');
+            } catch (err) {
+                console.error('Login error:', err);
 
-            // Restore button after failure
-            isSubmitting = false;
-            btn.disabled = false;
-            btn.removeAttribute('aria-busy');
-            btn.innerHTML = originalText;
-        }
-    });
-</script>
+                errorBox.textContent = err.message || 'Login failed. Please try again.';
+                errorBox.classList.remove('d-none');
+
+                isSubmitting = false;
+                btn.disabled = false;
+                btn.removeAttribute('aria-busy');
+                btn.innerHTML = originalText;
+            }
+        });
+    </script>
 </body>
 
 </html>
