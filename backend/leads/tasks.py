@@ -373,10 +373,11 @@ def scrape_leads_task(self, job_id):
             .values_list('email', flat=True)
         )
         existing_emails = {e.lower() for e in existing_emails if e}
-        blocked_domains = set(
-            BlockedDomain.objects.filter(organization=job.organization)
+        blocked_domains = {
+            normalize_domain(domain)
+            for domain in BlockedDomain.objects.filter(organization=job.organization)
             .values_list('domain', flat=True)
-        )
+        }
 
         new_leads = []
         seen_in_job = set()
