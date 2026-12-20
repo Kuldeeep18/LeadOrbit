@@ -1,3 +1,4 @@
+
 const { test, expect, DASHBOARD, signedIn, signedOut } = require('./fixtures');
 
 const CAMPAIGNS = [
@@ -5,17 +6,27 @@ const CAMPAIGNS = [
   { id: 12, name: 'Winter Follow-up', status: 'DRAFT', enrolled_count: 2, steps: [{ type: 'WAIT' }] },
   { id: 13, name: 'Paused Renewal', status: 'PAUSED', enrolled_count: 1, steps: [] },
 ];
+
 const LEADS = [
   { id: 1, first_name: 'Alice', last_name: 'Smith', email: 'alice@example.test', phone: '5550001', company: 'Acme', score: 85, global_unsubscribe: false, tags: [] },
   { id: 2, first_name: 'Bob', last_name: 'Jones', email: 'bob@example.test', phone: '5550002', company: 'Beta', score: 60, global_unsubscribe: true, tags: [] },
 ];
+
 const PROFILE = {
-  id: 7, email: 'owner@example.test', role: 'ADMIN',
-  organization: { id: 3, name: 'Example Workspace', enable_ai_personalization: true, has_gemini_api_key: false },
+  id: 7,
+  email: 'owner@example.test',
+  role: 'ADMIN',
+  organization: {
+    id: 3,
+    name: 'Example Workspace',
+    enable_ai_personalization: true,
+    has_gemini_api_key: false,
+  },
 };
 
 test.describe('1. Login', () => {
   test.beforeEach(async ({ page }) => signedOut(page));
+
   test('valid credentials store tokens and redirect to dashboard', async ({ page }) => {
     // Use one explicit API router for the complete login -> dashboard transition.
     // This avoids overlapping route handlers masking an auth response with the
@@ -31,12 +42,15 @@ test.describe('1. Login', () => {
           body: JSON.stringify({ access: 'signed-in', refresh: 'refresh-token' }),
         });
       }
+
       if (pathname.endsWith('/auth/me/')) {
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(PROFILE) });
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify(PROFILE),
+        });
       }
-      // The app may refresh a token during protected-page initialization.
-      // Keep that branch deterministic too, rather than letting it hit the
-      // catch-all 501 response and trigger the production login redirect.
+
       if (pathname.endsWith('/token/refresh/') && method === 'POST') {
         return route.fulfill({
           status: 200,
@@ -44,9 +58,15 @@ test.describe('1. Login', () => {
           body: JSON.stringify({ access: 'signed-in-refreshed', refresh: 'refresh-token' }),
         });
       }
+
       if (pathname.endsWith('/analytics/dashboard/')) {
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(DASHBOARD) });
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify(DASHBOARD),
+        });
       }
+
       return route.fulfill({
         status: 501,
         contentType: 'application/json',
@@ -58,52 +78,71 @@ test.describe('1. Login', () => {
     await page.locator('#floatingInput').fill('owner@example.test');
     await page.locator('#floatingPassword').fill('TestPassword123!');
     await page.getByRole('button', { name: /sign in/i }).click();
+
     await expect(page).toHaveURL(/dashboard\.html$/);
     await expect.poll(() => page.evaluate(() => localStorage.getItem('access_token'))).toBe('signed-in');
     await expect(page.locator('#total-leads-count')).toHaveText('12');
   });
-  test('invalid credentials show an error without redirect', async ({ page, mockApi }) => {
-    await mockApi('**/api/v1/token/', { detail: 'Invalid credentials' }, { method: 'POST', status: 401 });
-    await page.goto('/login.html');
 
-    // Accept the native alert immediately so it cannot block the page/test
-    // while Playwright is waiting for the dialog event.
-    let dialogMessage = '';
-    page.on('dialog', dialog => {
-      dialogMessage = dialog.message();
-      void dialog.accept();
+  test('invalid credentials show an error without redirect', async ({ page, mockApi }) => {
+    await mockApi('**/api/v1/token/', { detail: 'Invalid credentials' }, {
+      method: 'POST',
+      status: 401,
     });
 
+    await page.goto('/login.html');
     await page.locator('#floatingInput').fill('wrong@example.test');
     await page.locator('#floatingPassword').fill('wrong-password');
     await page.getByRole('button', { name: /sign in/i }).click();
-    await expect.poll(() => dialogMessage).toContain('Login failed');
+
+    const errorBox = page.locator('#loginError');
+
+    await expect(errorBox).toBeVisible();
+    await expect(errorBox).toContainText('Invalid credentials');
     await expect(page).toHaveURL(/login\.html$/);
     await expect(page.locator('#floatingInput')).toHaveValue('wrong@example.test');
+    await expect(page.getByRole('button', { name: /sign in/i })).toBeEnabled();
   });
 });
 
 test.describe('2. Registration', () => {
   test.beforeEach(async ({ page }) => signedOut(page));
+
   test('registration sends account details and redirects on success', async ({ page, mockApi }) => {
     let payload;
+
     await page.route('**/api/v1/auth/register/', async route => {
       payload = route.request().postDataJSON();
-      await route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify({ access: 'registered', refresh: 'refresh' }) });
+      await route.fulfill({
+        status: 201,
+        contentType: 'application/json',
+        body: JSON.stringify({ access: 'registered', refresh: 'refresh' }),
+      });
     });
+
     await mockApi('**/api/v1/analytics/dashboard/', DASHBOARD);
     await mockApi('**/api/v1/auth/me/', PROFILE);
+
     await page.goto('/register.html');
     await page.locator('#firstName').fill('Taylor');
     await page.locator('#lastName').fill('Example');
     await page.locator('#emailAddress').fill('taylor@example.test');
     await page.locator('#password').fill('TestPassword123!');
     await page.getByRole('button', { name: /create account|sign up|register/i }).click();
+
     await expect(page).toHaveURL(/dashboard\.html$/);
-    expect(payload).toMatchObject({ first_name: 'Taylor', last_name: 'Example', email: 'taylor@example.test', organization_name: "Taylor's Organization" });
+
+    expect(payload).toMatchObject({
+      first_name: 'Taylor',
+      last_name: 'Example',
+      email: 'taylor@example.test',
+      organization_name: "Taylor's Organization",
+    });
   });
+
   test('registration fields are present and required', async ({ page }) => {
     await page.goto('/register.html');
+
     for (const id of ['#firstName', '#lastName', '#emailAddress', '#password']) {
       await expect(page.locator(id)).toBeVisible();
       await expect(page.locator(id)).toHaveAttribute('required', '');
@@ -113,10 +152,12 @@ test.describe('2. Registration', () => {
 
 test.describe('3. Dashboard', () => {
   test.beforeEach(async ({ page }) => signedIn(page));
+
   test.beforeEach(async ({ page, mockApi }) => {
     await mockApi('**/api/v1/analytics/dashboard/', DASHBOARD);
     await mockApi('**/api/v1/auth/me/', PROFILE);
   });
+
   test('KPI cards and recent activity render', async ({ page }) => {
     await page.goto('/dashboard.html');
     await expect(page.locator('#total-leads-count')).toHaveText('12');
@@ -126,6 +167,7 @@ test.describe('3. Dashboard', () => {
     await expect(page.locator('#activity-list')).toContainText('Workspace active');
     await expect(page.locator('#activity-detail')).toContainText('12 leads');
   });
+
   test('performance chart canvas is present', async ({ page }) => {
     await page.goto('/dashboard.html');
     await expect(page.locator('#dashboard-chart')).toBeAttached();
@@ -135,17 +177,20 @@ test.describe('3. Dashboard', () => {
 test.describe('4. Campaigns list', () => {
   test.beforeEach(async ({ page }) => signedIn(page));
   test.beforeEach(async ({ mockApi }) => mockApi('**/api/v1/campaigns/', CAMPAIGNS));
+
   test('campaign cards and KPI counts render', async ({ page }) => {
     await page.goto('/campaigns.html');
     await expect(page.locator('#campaigns-grid')).toContainText('Spring Outreach');
     await expect(page.locator('#stat-total')).toHaveText('3');
     await expect(page.locator('#stat-active')).toHaveText('1');
   });
+
   test('search and status filter narrow the campaign list', async ({ page }) => {
     await page.goto('/campaigns.html');
     await page.locator('#campaign-search').fill('Winter');
     await expect(page.locator('#campaigns-grid')).toContainText('Winter Follow-up');
     await expect(page.locator('#campaigns-grid')).not.toContainText('Spring Outreach');
+
     await page.locator('#campaign-search').fill('');
     await page.locator('.filter-chip[data-filter="PAUSED"]').click();
     await expect(page.locator('#campaigns-grid')).toContainText('Paused Renewal');
@@ -155,16 +200,32 @@ test.describe('4. Campaigns list', () => {
 
 test.describe('5. Campaign builder', () => {
   test.beforeEach(async ({ page }) => signedIn(page));
+
   test('creates a campaign with an email step and saves its sequence', async ({ page, mockApi }) => {
     await mockApi('**/api/v1/leads/', []);
     await mockApi('**/api/v1/connected-accounts/', []);
     await mockApi('**/api/v1/email-templates/', []);
+
     let payload;
+
     await page.route('**/api/v1/campaigns/', async route => {
-      if (route.request().method() !== 'POST') return route.fulfill({ status: 200, contentType: 'application/json', body: '[]' });
+      if (route.request().method() !== 'POST') {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: '[]',
+        });
+      }
+
       payload = route.request().postDataJSON();
-      return route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify({ id: 321, ...payload }) });
+
+      return route.fulfill({
+        status: 201,
+        contentType: 'application/json',
+        body: JSON.stringify({ id: 321, ...payload }),
+      });
     });
+
     await page.goto('/campaign-builder.html');
     await page.locator('#campaign-name').fill('E2E Sequence');
     await page.locator('.add-btn[data-insert]').first().click();
@@ -173,58 +234,90 @@ test.describe('5. Campaign builder', () => {
     await page.locator('#ep-subject').fill('Hello from E2E');
     await page.locator('#ep-body').fill('A deterministic test email body.');
     await page.locator('#next-step-btn').click();
+
     await expect.poll(() => payload).toBeTruthy();
+
     expect(payload).toMatchObject({
       name: 'E2E Sequence',
       status: 'DRAFT',
-      steps: [expect.objectContaining({ type: 'EMAIL', subject: 'Hello from E2E', body: 'A deterministic test email body.' })],
+      steps: [
+        expect.objectContaining({
+          type: 'EMAIL',
+          subject: 'Hello from E2E',
+          body: 'A deterministic test email body.',
+        }),
+      ],
     });
+
     await expect(page.locator('[data-tab="leads"]')).toHaveClass(/active/);
   });
 });
 
 test.describe('6. Leads and CSV import', () => {
   test.beforeEach(async ({ page }) => signedIn(page));
+
   async function mockLeadApis(mockApi) {
     await mockApi('**/api/v1/leads/**', LEADS);
     await mockApi('**/api/v1/lead-import-jobs/**', []);
     await mockApi('**/api/v1/tags/**', []);
   }
+
   test('lead rows, counts, and search render', async ({ page, mockApi }) => {
     await mockLeadApis(mockApi);
     await page.goto('/leads.html');
+
     await expect(page.locator('#leads-table-body')).toContainText('Alice');
     await expect(page.locator('#leads-count')).toHaveText('2');
+
     await page.locator('#lead-search').fill('bob');
     await expect(page.locator('#leads-table-body')).toContainText('bob@example.test');
     await expect(page.locator('#leads-table-body')).not.toContainText('Alice');
   });
+
   test('CSV preview and import submit the selected file and mapping', async ({ page, mockApi }) => {
     await mockLeadApis(mockApi);
+
     let previewed = false;
     let importBody;
+
     await page.route('**/api/v1/leads/preview_csv/', async route => {
       previewed = true;
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
-        headers: ['Email', 'First Name'], suggestions: ['email', 'first_name'],
-        fields: ['email', 'first_name', 'last_name', 'company', 'linkedin_url', 'phone'],
-      }) });
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          headers: ['Email', 'First Name'],
+          suggestions: ['email', 'first_name'],
+          fields: ['email', 'first_name', 'last_name', 'company', 'linkedin_url', 'phone'],
+        }),
+      });
     });
+
     await page.route('**/api/v1/leads/import_csv/', async route => {
       importBody = route.request().postData();
-      await route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ job_id: 91 }) });
+      await route.fulfill({
+        status: 202,
+        contentType: 'application/json',
+        body: JSON.stringify({ job_id: 91 }),
+      });
     });
+
     await page.goto('/leads.html');
     await page.getByRole('button', { name: /import csv/i }).click();
+
     await page.locator('#csv-file').setInputFiles({
-      name: 'leads-e2e.csv', mimeType: 'text/csv',
+      name: 'leads-e2e.csv',
+      mimeType: 'text/csv',
       buffer: Buffer.from('email,first_name\ncasey@example.test,Casey\n'),
     });
+
     await page.locator('#upload-btn').click();
     await expect.poll(() => previewed).toBe(true);
     await expect(page.locator('#csv-mapping')).toBeVisible();
+
     await page.locator('#upload-btn').click();
     await expect.poll(() => importBody).toBeTruthy();
+
     expect(importBody).toContain('casey@example.test');
     expect(importBody).toContain('mapping');
   });
@@ -232,84 +325,115 @@ test.describe('6. Leads and CSV import', () => {
 
 test.describe('7. Settings', () => {
   test.beforeEach(async ({ page }) => signedIn(page));
+
   test.beforeEach(async ({ mockApi }) => {
     await mockApi('**/api/v1/auth/me/', PROFILE);
     await mockApi('**/api/v1/connected-accounts/', []);
   });
+
   test('profile settings load and can be saved', async ({ page, mockApi }) => {
     let update;
+
     await page.route('**/api/v1/auth/me/', async route => {
       if (route.request().method() === 'PATCH') {
         update = route.request().postDataJSON();
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(PROFILE) });
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify(PROFILE),
+        });
       }
-      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(PROFILE) });
+
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(PROFILE),
+      });
     });
+
     await page.goto('/settings.html');
     await expect(page.locator('#profile-email')).toHaveValue('owner@example.test');
     await expect(page.locator('#org-name')).toHaveValue('Example Workspace');
+
     await page.locator('#org-name').fill('Updated Workspace');
     await page.locator('#save-profile-btn').click();
-    await expect.poll(() => update).toMatchObject({ organization_name: 'Updated Workspace' });
+
+    await expect.poll(() => update).toMatchObject({
+      organization_name: 'Updated Workspace',
+    });
   });
+
   test('Google connect action starts OAuth navigation without contacting Google', async ({ page }) => {
-    await page.route('**/auth/google/login?*', route => route.fulfill({ status: 200, contentType: 'text/html', body: '<title>Mock OAuth</title>' }));
+    await page.route('**/auth/google/login?*', route =>
+      route.fulfill({
+        status: 200,
+        contentType: 'text/html',
+        body: '<title>Mock OAuth</title>',
+      })
+    );
+
     await page.goto('/settings.html');
     await page.locator('#google-connect-btn').click();
+
     await expect(page).toHaveURL(/auth\/google\/login/);
     await expect(page).toHaveTitle('Mock OAuth');
   });
+
   test('theme toggle changes its checked state', async ({ page }) => {
     await page.goto('/settings.html');
+
     const toggle = page.locator('#theme-toggle');
     const initial = await toggle.isChecked();
+
     await toggle.click();
     await expect(toggle).toBeChecked({ checked: !initial });
   });
 });
 
 test('back-to-top button has type button', async ({ page }) => {
-    await signedIn(page);
+  await signedIn(page);
 
-    await page.route('**/api/v1/analytics/dashboard/', route =>
-        route.fulfill({
-            status: 200,
-            contentType: 'application/json',
-            body: JSON.stringify(DASHBOARD),
-        })
-    );
+  await page.route('**/api/v1/analytics/dashboard/', route =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(DASHBOARD),
+    })
+  );
 
-    await page.route('**/api/v1/auth/me/', route =>
-        route.fulfill({
-            status: 200,
-            contentType: 'application/json',
-            body: JSON.stringify({
-                id: 7,
-                email: 'owner@example.test',
-                role: 'ADMIN',
-                organization: {
-                    id: 3,
-                    name: 'Example Workspace',
-                    enable_ai_personalization: true,
-                    has_gemini_api_key: false,
-                },
-            }),
-        })
-    );
+  await page.route('**/api/v1/auth/me/', route =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        id: 7,
+        email: 'owner@example.test',
+        role: 'ADMIN',
+        organization: {
+          id: 3,
+          name: 'Example Workspace',
+          enable_ai_personalization: true,
+          has_gemini_api_key: false,
+        },
+      }),
+    })
+  );
 
-    await page.goto('/dashboard.html');
+  await page.goto('/dashboard.html');
 
-    const button = page.locator('#back-to-top');
+  const button = page.locator('#back-to-top');
 
-    await expect(button).toBeAttached();
-    await expect(button).toHaveAttribute('type', 'button');
+  await expect(button).toBeAttached();
+  await expect(button).toHaveAttribute('type', 'button');
 });
 
 test.describe('8. Analytics channel breakdown', () => {
   test.beforeEach(async ({ page }) => signedIn(page));
+
   test('includes Phone Call (CALL) steps alongside existing channels', async ({ page, mockApi }) => {
     await mockApi('**/api/v1/analytics/dashboard/**', DASHBOARD);
     await mockApi('**/api/v1/auth/me/', PROFILE);
+
     await mockApi('**/api/v1/campaigns/', [
       {
         id: 21,
@@ -330,7 +454,9 @@ test.describe('8. Analytics channel breakdown', () => {
     await expect.poll(() =>
       page.evaluate(() => {
         const chart = window.Chart?.getChart(document.getElementById('channelChart'));
+
         if (!chart) return null;
+
         return {
           labels: chart.data.labels,
           data: chart.data.datasets[0].data,
@@ -341,8 +467,8 @@ test.describe('8. Analytics channel breakdown', () => {
       labels: ['Email', 'LinkedIn', 'SMS', 'Phone Call', 'WhatsApp', 'Wait', 'Manual', 'Open', 'Reply', 'Click'],
       data: [1, 0, 1, 2, 0, 0, 0, 0, 0, 0],
       colors: [
-        '#0d6efd', '#0a66c2', '#16a34a', '#f97316', '#25d366', '#94a3b8',
-        '#64748b', '#14b8a6', '#f59e0b', '#ef4444',
+        '#0d6efd', '#0a66c2', '#16a34a', '#f97316', '#25d366',
+        '#94a3b8', '#64748b', '#14b8a6', '#f59e0b', '#ef4444',
       ],
     });
   });
@@ -360,10 +486,12 @@ test.describe('9. Base64URL JWT decoding and session warning', () => {
     const exp = Math.floor(Date.now() / 1000) + 60;
     const header = toBase64Url({ alg: 'HS256', typ: 'JWT' });
     const payload = toBase64Url({ sub: 'user-1', marker: '>>>???', label: 'café', exp });
+
     expect(payload).toContain('-');
     expect(payload).toContain('_');
     expect(payload).not.toContain('=');
     expect(payload.length % 4).not.toBe(0);
+
     const token = `${header}.${payload}.sig`;
 
     await page.addInitScript((accessToken) => {
@@ -377,9 +505,9 @@ test.describe('9. Base64URL JWT decoding and session warning', () => {
 
     await page.goto('/dashboard.html');
 
-    // Verify decodeJwt + getTokenExpiryTime directly in browser context (including UTF-8 and malformed tokens)
     const results = await page.evaluate(async (jwt) => {
       const { decodeJwt, getTokenExpiryTime } = await import('/main.js');
+
       return {
         decoded: decodeJwt(jwt),
         expiry: getTokenExpiryTime(),
@@ -390,14 +518,20 @@ test.describe('9. Base64URL JWT decoding and session warning', () => {
       };
     }, token);
 
-    expect(results.decoded).toEqual({ sub: 'user-1', marker: '>>>???', label: 'café', exp });
+    expect(results.decoded).toEqual({
+      sub: 'user-1',
+      marker: '>>>???',
+      label: 'café',
+      exp,
+    });
+
     expect(results.expiry).toBe(exp * 1000);
     expect(results.missingSegments).toBeNull();
     expect(results.twoSegments).toBeNull();
     expect(results.emptyPayload).toBeNull();
     expect(results.nonString).toBeNull();
 
-    // Token expires in 60s (< 2m warning window), so scheduleSessionWarning shows the modal immediately
+    // Token expires in 60s (< 2m warning window), so the modal should appear immediately.
     await expect(page.locator('#sessionTimeoutModal')).toBeVisible();
   });
 });
