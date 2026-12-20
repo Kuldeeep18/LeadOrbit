@@ -3669,16 +3669,48 @@ class ConnectedAccountTestConnectionTests(APITestCase):
         self.assertEqual(res.data['smtp'], 'connected')
         self.assertEqual(res.data['imap'], 'connected')
 
+        from campaigns.google_auth_views import SAFE_CONNECTION_ERROR_MESSAGE
+
+        smtp_error = 'secret internal banner super-secret-smtp-pass'
         with patch('campaigns.views._validate_public_mail_host', return_value=None), \
-             patch('campaigns.mailbox_service._connect_smtp', side_effect=RuntimeError('secret internal banner')):
+             patch('campaigns.mailbox_service._connect_smtp', side_effect=RuntimeError(smtp_error)), \
+             self.assertLogs('campaigns.views', level='WARNING') as smtp_logs:
             fail_res = self.client.post(
                 '/api/v1/connected-accounts/test-connection/',
-                {'smtp_host': 'smtp.example.com'},
+                {'smtp_host': 'smtp.example.com', 'smtp_password': 'super-secret-smtp-pass'},
                 format='json',
             )
         self.assertEqual(fail_res.status_code, 400)
         self.assertFalse(fail_res.data['ok'])
+        self.assertEqual(fail_res.data['detail'], SAFE_CONNECTION_ERROR_MESSAGE)
         self.assertNotIn('secret internal banner', fail_res.data['detail'])
+        self.assertNotIn('super-secret-smtp-pass', fail_res.data['detail'])
+        smtp_log_text = '\n'.join(smtp_logs.output)
+        self.assertNotIn('secret internal banner', smtp_log_text)
+        self.assertNotIn('super-secret-smtp-pass', smtp_log_text)
+
+        imap_error = 'imap secret banner super-secret-imap-pass'
+        with patch('campaigns.views._validate_public_mail_host', return_value=None), \
+             patch('campaigns.mailbox_service._connect_smtp', return_value=mock_smtp), \
+             patch('campaigns.mailbox_service._connect_imap', side_effect=RuntimeError(imap_error)), \
+             self.assertLogs('campaigns.views', level='WARNING') as imap_logs:
+            imap_fail_res = self.client.post(
+                '/api/v1/connected-accounts/test-connection/',
+                {
+                    'smtp_host': 'smtp.example.com',
+                    'imap_host': 'imap.example.com',
+                    'imap_password': 'super-secret-imap-pass',
+                },
+                format='json',
+            )
+        self.assertEqual(imap_fail_res.status_code, 400)
+        self.assertFalse(imap_fail_res.data['ok'])
+        self.assertEqual(imap_fail_res.data['detail'], SAFE_CONNECTION_ERROR_MESSAGE)
+        self.assertNotIn('imap secret banner', imap_fail_res.data['detail'])
+        self.assertNotIn('super-secret-imap-pass', imap_fail_res.data['detail'])
+        imap_log_text = '\n'.join(imap_logs.output)
+        self.assertNotIn('imap secret banner', imap_log_text)
+        self.assertNotIn('super-secret-imap-pass', imap_log_text)
 
 
 class DashboardAnalyticsTimeSeriesTests(APITestCase):
