@@ -2,7 +2,9 @@ import csv
 import json
 import uuid
 
-from django.db.models import Q
+from django.db.models import CharField, Q, Value
+from django.db.models.functions import Coalesce, Concat
+from django.http import HttpResponse
 from django.utils.dateparse import parse_date
 from rest_framework import viewsets, parsers, status
 from rest_framework.views import APIView
@@ -18,6 +20,17 @@ from .serializers import BlockedDomainSerializer, LeadImportJobSerializer, LeadS
 
 
 MAX_CSV_IMPORT_BYTES = 10 * 1024 * 1024
+CSV_FORMULA_PREFIXES = ('=', '+', '-', '@', '\t', '\r')
+
+
+def sanitize_csv_cell(value):
+    """Neutralize spreadsheet formula-injection payloads without mutating stored data."""
+    if value is None:
+        return ''
+    text = str(value)
+    if text.startswith(CSV_FORMULA_PREFIXES):
+        return f"'{text}"
+    return text
 
 
 def _decode_csv_upload(raw):
@@ -84,7 +97,7 @@ class LeadViewSet(viewsets.ModelViewSet):
           ?created_after=YYYY-MM-DD — leads created on or after this date
           ?created_before=YYYY-MM-DD — leads created on or before this date
           ?status=active|unsubscribed — filter by subscription status
-          ?search=<text>            — filter by name / email / company
+          ?search=<text>            — filter by name / email / company / tag
         """
         qs = Lead.objects.filter(organization=self.request.user.organization).prefetch_related('lead_tags__tag')
         params = self.request.query_params
@@ -115,17 +128,70 @@ class LeadViewSet(viewsets.ModelViewSet):
         # ── Text search ──────────────────────────────────────────────────────
         search = params.get('search', '').strip()
         if search:
-            qs = qs.filter(
-                Q(first_name__icontains=search)
-                | Q(last_name__icontains=search)
-                | Q(email__icontains=search)
-                | Q(company__icontains=search)
+            qs = qs.annotate(
+                _search_text=Concat(
+                    Coalesce('first_name', Value('')),
+                    Value(' '),
+                    Coalesce('last_name', Value('')),
+                    Value(' '),
+                    Coalesce('email', Value('')),
+                    Value(' '),
+                    Coalesce('company', Value('')),
+                    output_field=CharField(),
+                )
+            ).filter(
+                Q(_search_text__icontains=search)
+                | Q(lead_tags__tag__name__icontains=search)
             )
 
         return qs.distinct()
 
     def perform_create(self, serializer):
         serializer.save(organization=self.request.user.organization)
+
+    @action(detail=False, methods=['get'], url_path='export-csv')
+    def export_csv(self, request):
+        leads = self.filter_queryset(self.get_queryset())
+
+        response = HttpResponse(content_type='text/csv; charset=utf-8')
+        response['Content-Disposition'] = 'attachment; filename="leads.csv"'
+
+        writer = csv.writer(response)
+        headers = [
+            'Email',
+            'First Name',
+            'Last Name',
+            'Company',
+            'Phone',
+            'LinkedIn URL',
+            'Score',
+            'Status',
+            'Tags',
+            'Created At',
+        ]
+        writer.writerow([sanitize_csv_cell(header) for header in headers])
+
+        for lead in leads:
+            tags = ', '.join(
+                lead_tag.tag.name for lead_tag in lead.lead_tags.all()
+            )
+            status_label = 'Unsubscribed' if lead.global_unsubscribe else 'Active'
+            created_at = lead.created_at.isoformat() if lead.created_at else ''
+            row = [
+                lead.email,
+                lead.first_name,
+                lead.last_name,
+                lead.company,
+                lead.phone,
+                lead.linkedin_url,
+                lead.score,
+                status_label,
+                tags,
+                created_at,
+            ]
+            writer.writerow([sanitize_csv_cell(cell) for cell in row])
+
+        return response
 
     @action(detail=False, methods=['delete'], url_path='delete-all')
     def delete_all(self, request):

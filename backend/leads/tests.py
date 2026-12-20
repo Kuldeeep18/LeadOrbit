@@ -1,4 +1,6 @@
 from datetime import timedelta
+import csv
+import io
 import json
 import uuid
 from unittest.mock import patch
@@ -1159,3 +1161,171 @@ class LeadScrapeTests(APITestCase):
         bob = Lead.objects.get(organization=self.org, email='bob@valid.com')
         self.assertIsNone(bob.linkedin_url)
         self.assertFalse(Lead.objects.filter(organization=self.org, email='user@mail.blocked.com').exists())
+
+
+class LeadExportCsvTests(APITestCase):
+    export_url = '/api/v1/leads/export-csv/'
+    expected_headers = [
+        'Email',
+        'First Name',
+        'Last Name',
+        'Company',
+        'Phone',
+        'LinkedIn URL',
+        'Score',
+        'Status',
+        'Tags',
+        'Created At',
+    ]
+
+    def setUp(self):
+        self.org = Organization.objects.create(name='Export Org')
+        self.other_org = Organization.objects.create(name='Other Export Org')
+        self.user = _make_user(self.org, email='exporter@example.com')
+        self.tag_vip = _make_tag(self.org, 'VIP')
+        self.lead_active = _make_lead(
+            self.org,
+            'alice@example.com',
+            first_name='Alice',
+            last_name='Smith',
+            company='Acme Corp',
+            phone='5551234',
+            linkedin_url='https://linkedin.com/in/alice',
+            score=42,
+            global_unsubscribe=False,
+        )
+        LeadTag.objects.create(lead=self.lead_active, tag=self.tag_vip, organization=self.org)
+        self.lead_unsub = _make_lead(
+            self.org,
+            'bob@example.com',
+            first_name='Bob',
+            last_name='Jones',
+            company='Beta Inc',
+            global_unsubscribe=True,
+        )
+        self.other_lead = _make_lead(
+            self.other_org,
+            'secret@other.example.com',
+            first_name='Other',
+            last_name='Tenant',
+        )
+
+    @staticmethod
+    def _parse_csv(response):
+        content = response.content.decode('utf-8')
+        return list(csv.reader(io.StringIO(content)))
+
+    def test_authenticated_user_can_export_leads_with_headers_and_metadata(self):
+        self.client.force_authenticate(self.user)
+        response = self.client.get(self.export_url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response['Content-Type'], 'text/csv; charset=utf-8')
+        self.assertEqual(response['Content-Disposition'], 'attachment; filename="leads.csv"')
+
+        rows = self._parse_csv(response)
+        self.assertEqual(rows[0], self.expected_headers)
+        self.assertEqual(len(rows), 3)
+
+        by_email = {row[0]: row for row in rows[1:]}
+        self.assertIn('alice@example.com', by_email)
+        self.assertIn('bob@example.com', by_email)
+        self.assertNotIn('secret@other.example.com', by_email)
+
+        alice_row = by_email['alice@example.com']
+        self.assertEqual(alice_row[1], 'Alice')
+        self.assertEqual(alice_row[2], 'Smith')
+        self.assertEqual(alice_row[3], 'Acme Corp')
+        self.assertEqual(alice_row[4], '5551234')
+        self.assertEqual(alice_row[5], 'https://linkedin.com/in/alice')
+        self.assertEqual(alice_row[6], '42')
+        self.assertEqual(alice_row[7], 'Active')
+        self.assertEqual(alice_row[8], 'VIP')
+
+        bob_row = by_email['bob@example.com']
+        self.assertEqual(bob_row[7], 'Unsubscribed')
+
+    def test_export_respects_filters(self):
+        self.client.force_authenticate(self.user)
+
+        active_resp = self.client.get(self.export_url, {'status': 'active'})
+        active_rows = self._parse_csv(active_resp)
+        self.assertEqual({row[0] for row in active_rows[1:]}, {'alice@example.com'})
+
+        tag_resp = self.client.get(self.export_url, {'tags': str(self.tag_vip.id)})
+        tag_rows = self._parse_csv(tag_resp)
+        self.assertEqual({row[0] for row in tag_rows[1:]}, {'alice@example.com'})
+
+    def test_export_respects_search_param(self):
+        self.client.force_authenticate(self.user)
+        for query, expected_emails in (
+            ('Beta', {'bob@example.com'}),
+            ('Alice Smith', {'alice@example.com'}),
+            ('VIP', {'alice@example.com'}),
+        ):
+            with self.subTest(search=query):
+                response = self.client.get(self.export_url, {'search': query})
+                rows = self._parse_csv(response)
+                self.assertEqual({row[0] for row in rows[1:]}, expected_emails)
+
+    def test_export_enforces_organization_isolation(self):
+        other_user = _make_user(self.other_org, email='other@example.com')
+        self.client.force_authenticate(other_user)
+
+        response = self.client.get(self.export_url)
+        rows = self._parse_csv(response)
+        emails = {row[0] for row in rows[1:]}
+        self.assertEqual(emails, {'secret@other.example.com'})
+        self.assertNotIn('alice@example.com', emails)
+        self.assertNotIn('bob@example.com', emails)
+
+    def test_export_sanitizes_formula_injection_values(self):
+        from leads.views import sanitize_csv_cell
+
+        payloads = {
+            '=SUM(1,2)': "'=SUM(1,2)",
+            '+1+2': "'+1+2",
+            '-1-2': "'-1-2",
+            '@SUM(A1)': "'@SUM(A1)",
+            '\tcmd': "'\tcmd",
+            '\rcmd': "'\rcmd",
+            'Normal Value': 'Normal Value',
+            None: '',
+        }
+        for raw, expected in payloads.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(sanitize_csv_cell(raw), expected)
+
+        _make_lead(
+            self.org,
+            'formula@example.com',
+            first_name='=HYPERLINK("http://evil")',
+            last_name='+cmd',
+            company='-1+2',
+            phone='@SUM(1,1)',
+        )
+        self.client.force_authenticate(self.user)
+        response = self.client.get(self.export_url, {'search': 'formula@example.com'})
+        rows = self._parse_csv(response)
+        self.assertEqual(len(rows), 2)
+        row = rows[1]
+        self.assertEqual(row[1], '\'=HYPERLINK("http://evil")')
+        self.assertEqual(row[2], "'+Cmd")
+        self.assertEqual(row[3], "'-1+2")
+        self.assertEqual(row[4], "'@SUM(1,1)")
+
+        stored = Lead.objects.get(organization=self.org, email='formula@example.com')
+        self.assertEqual(stored.first_name, '=HYPERLINK("http://evil")')
+        self.assertEqual(stored.company, '-1+2')
+
+    def test_export_handles_empty_result_set(self):
+        self.client.force_authenticate(self.user)
+        response = self.client.get(self.export_url, {'search': 'nonexistent-lead-xyz'})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response['Content-Type'], 'text/csv; charset=utf-8')
+        rows = self._parse_csv(response)
+        self.assertEqual(rows, [self.expected_headers])
+
+    def test_unauthenticated_user_cannot_export_csv(self):
+        response = self.client.get(self.export_url)
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
