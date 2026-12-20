@@ -1193,7 +1193,10 @@ class LeadScrapeTests(APITestCase):
         from leads.models import BlockedDomain, Lead, LeadScrapeJob
         from leads.tasks import scrape_leads_task
 
-        BlockedDomain.objects.create(organization=self.org, domain='blocked.com')
+        blocked = BlockedDomain.objects.create(organization=self.org, domain='blocked.com')
+        # Simulate a legacy row that predates model normalization.
+        BlockedDomain.objects.filter(pk=blocked.pk).update(domain='BLOCKED.Com')
+        BlockedDomain.objects.create(organization=self.other_org, domain='valid.com')
         job = LeadScrapeJob.objects.create(
             organization=self.org,
             query='Tech leads',
