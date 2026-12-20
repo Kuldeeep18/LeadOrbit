@@ -4171,7 +4171,7 @@ class NativeOpenTrackingTests(APITestCase):
         self.clead.refresh_from_db()
         self.campaign.refresh_from_db()
         self.assertIsNotNone(self.clead.last_opened_at)
-        self.assertGreaterEqual(self.campaign.open_count, 1)
+        self.assertEqual(self.campaign.open_count, 1)
 
     def test_open_tracking_custom_domain_tenant_isolation(self):
         from campaigns.utils import generate_open_token
