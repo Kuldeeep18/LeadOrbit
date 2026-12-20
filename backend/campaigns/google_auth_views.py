@@ -25,12 +25,44 @@ from rest_framework.response import Response
 from rest_framework import serializers, status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 
+from users.models import User
+from users.permissions import get_effective_role
+
 from .models import ConnectedEmailAccount
 
 logger = logging.getLogger(__name__)
 
 GOOGLE_OAUTH_STATE_SALT = 'leadorbit-google-oauth-state'
 GOOGLE_OAUTH_STATE_MAX_AGE_SECONDS = 10 * 60
+SAFE_CONNECTION_ERROR_MESSAGE = (
+    'Connection test failed. Please verify host, port, and credentials.'
+)
+
+
+def _is_org_manager(user):
+    return get_effective_role(user) in {User.ROLE_ADMIN, User.ROLE_MANAGER}
+
+
+def _user_owns_account(user, account):
+    if account.connected_by_id == user.id:
+        return True
+    return (
+        account.connected_by_id is None
+        and (account.email_address or '').lower() == (user.email or '').lower()
+    )
+
+
+def _connected_accounts_queryset_for_user(user):
+    org = user.organization
+    if not org:
+        return ConnectedEmailAccount._default_manager.none()
+    qs = ConnectedEmailAccount._default_manager.filter(organization=org)
+    if _is_org_manager(user):
+        return qs
+    return qs.filter(
+        Q(connected_by=user)
+        | Q(connected_by__isnull=True, email_address__iexact=user.email)
+    )
 
 
 def _is_local_host(hostname: str) -> bool:
@@ -309,7 +341,7 @@ class GoogleOAuthCallbackView(APIView):
             )
 
         if token_response.status_code != 200:
-            logger.error(f"[OAuth Callback] Token exchange failed: {token_response.text}")
+            logger.error(f"[OAuth Callback] Token exchange failed with status={token_response.status_code}")
             return _frontend_settings_redirect(
                 request,
                 preferred_frontend_base=frontend_origin,
@@ -436,10 +468,12 @@ class GoogleOAuthCallbackView(APIView):
 class ConnectedAccountsListView(APIView):
     """
     GET /api/v1/connected-accounts/
-    Returns the list of connected email accounts for the current user's org.
+    Returns connected email accounts:
+      - MEMBER (and legacy USER): own accounts only (+ legacy matching email).
+      - MANAGER / ADMIN: all accounts belonging to the user's organization.
 
     POST /api/v1/connected-accounts/
-    Creates or updates a custom SMTP/IMAP mailbox for the current user.
+    Creates or updates a custom SMTP/IMAP mailbox scoped to the user's organization.
     """
     permission_classes = [IsAuthenticated]
 
@@ -449,21 +483,14 @@ class ConnectedAccountsListView(APIView):
             logger.warning(f"[ConnectedAccounts] User {request.user.email} has no organization")
             return Response([], status=status.HTTP_200_OK)
 
-        # Show only sender accounts owned by the current user.
-        # Legacy fallback: include pre-ownership records that match current user's email.
         accounts = (
-            ConnectedEmailAccount._default_manager
-            .filter(organization=org)
-            .filter(
-                Q(connected_by=request.user)
-                | Q(connected_by__isnull=True, email_address__iexact=request.user.email)
-            )
+            _connected_accounts_queryset_for_user(request.user)
             .order_by('-updated_at', '-created_at')
         )
         deduped = []
         seen = set()
         for account in accounts:
-            key = (account.email_address.lower(), account.provider)
+            key = (account.email_address.lower(), account.provider, account.connected_by_id)
             if key in seen:
                 continue
             seen.add(key)
@@ -485,8 +512,26 @@ class ConnectedAccountsListView(APIView):
         serializer = CustomMailboxAccountSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         payload = serializer.validated_data
+        email_address = payload['email_address']
 
         with transaction.atomic():
+            # Prevent non-managers from overwriting another user's or shared mailbox.
+            existing_other = (
+                ConnectedEmailAccount._default_manager
+                .filter(
+                    organization=org,
+                    provider='CUSTOM',
+                    email_address__iexact=email_address,
+                )
+                .exclude(connected_by=request.user)
+                .first()
+            )
+            if existing_other and not _is_org_manager(request.user):
+                return Response(
+                    {'detail': 'You do not have permission to modify this mailbox configuration.'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
             mailbox_fields = {
                 'access_token': '',
                 'refresh_token': None,
@@ -506,7 +551,6 @@ class ConnectedAccountsListView(APIView):
             # The unique constraint is on Lower(email_address), so look the
             # existing mailbox up case-insensitively; an exact lookup would miss
             # it and the insert would hit an IntegrityError.
-            email_address = payload['email_address']
             account, created = ConnectedEmailAccount._default_manager.update_or_create(
                 organization=org,
                 connected_by=request.user,
@@ -528,26 +572,48 @@ class ConnectedAccountsListView(APIView):
 
 class ConnectedAccountDetailView(APIView):
     """
+    GET /api/v1/connected-accounts/<uuid:account_id>/
     DELETE /api/v1/connected-accounts/<uuid:account_id>/
-    Removes a connected email account owned by the current user.
+
+    - Cross-tenant or non-existent account: HTTP 404.
+    - Same-org account accessed/deleted by a MEMBER who does not own it: HTTP 403.
+    - MANAGER / ADMIN: may view and disconnect any account in their organization.
     """
     permission_classes = [IsAuthenticated]
 
-    def delete(self, request, account_id):
-        account = (
+    def _get_org_account(self, request, account_id):
+        org = request.user.organization
+        if not org:
+            return None
+        return (
             ConnectedEmailAccount._default_manager
-            .filter(
-                id=account_id,
-                organization=request.user.organization,
-            )
-            .filter(
-                Q(connected_by=request.user)
-                | Q(connected_by__isnull=True, email_address__iexact=request.user.email)
-            )
+            .filter(id=account_id, organization=org)
             .first()
         )
+
+    def get(self, request, account_id):
+        account = self._get_org_account(request, account_id)
         if not account:
             return Response({'detail': 'Connected account not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        if not _is_org_manager(request.user) and not _user_owns_account(request.user, account):
+            return Response(
+                {'detail': 'You do not have permission to access this connected account.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        return Response(_serialize_connected_account(account))
+
+    def delete(self, request, account_id):
+        account = self._get_org_account(request, account_id)
+        if not account:
+            return Response({'detail': 'Connected account not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        if not _is_org_manager(request.user) and not _user_owns_account(request.user, account):
+            return Response(
+                {'detail': 'You do not have permission to disconnect this connected account.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
         account.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
