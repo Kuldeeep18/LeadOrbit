@@ -3329,10 +3329,12 @@ class CampaignWorkflowTests(APITestCase):
         mocked_send.assert_called_once()
 
     def test_send_email_step_skips_blocked_domain_leads(self):
-        BlockedDomain.objects.create(
+        blocked = BlockedDomain.objects.create(
             organization=self.organization,
             domain='blocked.test',
         )
+        # Simulate a legacy row that predates model normalization.
+        BlockedDomain.objects.filter(pk=blocked.pk).update(domain='BLOCKED.Test')
         account = ConnectedEmailAccount.objects.create(
             organization=self.organization,
             connected_by=self.user,

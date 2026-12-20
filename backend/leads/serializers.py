@@ -161,7 +161,7 @@ class BlockedDomainSerializer(serializers.ModelSerializer):
         if organization and domain:
             existing = BlockedDomain.objects.filter(
                 organization=organization,
-                domain=domain,
+                domain__iexact=domain,
             )
             if self.instance:
                 existing = existing.exclude(id=self.instance.id)

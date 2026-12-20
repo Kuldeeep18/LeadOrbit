@@ -312,6 +312,42 @@ class BlockedDomainPermissionTests(APITestCase):
                 )
 
 
+    def test_duplicate_blocked_domain_returns_field_error(self):
+        self.client.force_authenticate(self.admin)
+        for domain in ('spam.example.com', ' SPAM.Example.COM ', 'https://spam.example.com/path'):
+            with self.subTest(domain=domain):
+                response = self.client.post(self.list_url, {'domain': domain}, format='json')
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('domain', response.data)
+                self.assertEqual(BlockedDomain.objects.filter(organization=self.organization).count(), 1)
+
+    def test_legacy_mixed_case_duplicate_returns_400(self):
+        BlockedDomain.objects.filter(pk=self.blocked.pk).update(domain='SPAM.Example.COM')
+        self.client.force_authenticate(self.admin)
+        response = self.client.post(self.list_url, {'domain': 'spam.example.com'}, format='json')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('domain', response.data)
+
+    def test_other_organization_can_block_same_domain(self):
+        other = Organization.objects.create(name='Other Blocked Domain Org')
+        admin = _make_user(other, email='other-block-admin@example.com')
+        self.client.force_authenticate(admin)
+        response = self.client.post(self.list_url, {'domain': ' SPAM.Example.COM '}, format='json')
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(BlockedDomain.objects.filter(organization=other, domain='spam.example.com').exists())
+
+    def test_update_excludes_current_domain_but_rejects_other_duplicate(self):
+        self.client.force_authenticate(self.admin)
+        response = self.client.patch(self.detail_url, {'domain': 'SPAM.Example.COM'}, format='json')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        BlockedDomain.objects.create(organization=self.organization, domain='other.example.com')
+        response = self.client.patch(self.detail_url, {'domain': 'OTHER.EXAMPLE.COM'}, format='json')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('domain', response.data)
+        self.blocked.refresh_from_db()
+        self.assertEqual(self.blocked.domain, 'spam.example.com')
+
+
 class LeadIsolationAPITests(APITestCase):
     def setUp(self):
         self.org_a = Organization.objects.create(name='Org A')
@@ -1157,7 +1193,10 @@ class LeadScrapeTests(APITestCase):
         from leads.models import BlockedDomain, Lead, LeadScrapeJob
         from leads.tasks import scrape_leads_task
 
-        BlockedDomain.objects.create(organization=self.org, domain='blocked.com')
+        blocked = BlockedDomain.objects.create(organization=self.org, domain='blocked.com')
+        # Simulate a legacy row that predates model normalization.
+        BlockedDomain.objects.filter(pk=blocked.pk).update(domain='BLOCKED.Com')
+        BlockedDomain.objects.create(organization=self.other_org, domain='valid.com')
         job = LeadScrapeJob.objects.create(
             organization=self.org,
             query='Tech leads',
