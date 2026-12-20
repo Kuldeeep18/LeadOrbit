@@ -720,9 +720,12 @@ def _lead_domain_is_blocked(lead):
     if not candidates:
         return False
 
+    from django.db.models.functions import Lower
+
     return BlockedDomain.objects.filter(
         organization_id=lead.organization_id,
-        domain__in=candidates,
+    ).annotate(normalized_domain=Lower('domain')).filter(
+        normalized_domain__in=candidates,
     ).exists()
 
 
