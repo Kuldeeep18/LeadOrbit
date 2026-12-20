@@ -359,6 +359,28 @@ class CampaignViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        if campaign.steps.filter(channel_type='EMAIL').exists():
+            if not campaign.connected_account_id:
+                return Response(
+                    {
+                        "error": "Campaign has no connected sender account. Please reconnect a sender account before resuming.",
+                        "campaign_id": str(campaign.id),
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            account = ConnectedEmailAccount._default_manager.filter(
+                id=campaign.connected_account_id,
+                organization_id=request.user.organization_id,
+            ).first()
+            if not account:
+                return Response(
+                    {
+                        "error": "Connected sender account is missing or unauthorized. Please reconnect a valid sender account before resuming.",
+                        "campaign_id": str(campaign.id),
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
         campaign.status = 'ACTIVE'
         campaign.save(update_fields=['status'])
         process_active_leads.delay()
