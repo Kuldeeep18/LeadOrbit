@@ -4358,6 +4358,73 @@ class ConnectedAccountPermissionTests(APITestCase):
         self.shared_a.refresh_from_db()
         self.assertEqual(self.shared_a.smtp_host, 'smtp.orga.test')
 
+    def test_member_adopts_own_unassigned_legacy_mailbox_on_post(self):
+        legacy = ConnectedEmailAccount._default_manager.create(
+            organization=self.org_a,
+            connected_by=None,
+            email_address='legacy-member@orga.test',
+            provider='CUSTOM',
+            smtp_host='smtp.old.test',
+            smtp_port=587,
+            imap_host='imap.old.test',
+            imap_port=993,
+        )
+        legacy_user = User.objects.create_user(
+            email='legacy-member@orga.test', password='testpass123',
+            organization=self.org_a, role=User.ROLE_MEMBER, is_email_verified=True,
+        )
+        self.client.force_authenticate(user=legacy_user)
+        payload = {
+            'email_address': 'legacy-member@orga.test',
+            'smtp_host': 'smtp.new.test',
+            'smtp_port': 587,
+            'smtp_password': 'new-password',
+            'smtp_use_tls': True,
+            'imap_host': 'imap.new.test',
+            'imap_port': 993,
+            'imap_password': 'new-password',
+        }
+        res = self.client.post(self.list_url, payload, format='json')
+        self.assertEqual(res.status_code, 200)
+        matching = ConnectedEmailAccount._default_manager.filter(
+            organization=self.org_a,
+            provider='CUSTOM',
+            email_address__iexact='legacy-member@orga.test',
+        )
+        self.assertEqual(matching.count(), 1)
+        legacy.refresh_from_db()
+        self.assertEqual(legacy.connected_by_id, legacy_user.id)
+        self.assertEqual(legacy.smtp_host, 'smtp.new.test')
+
+    def test_member_can_update_own_mailbox_when_another_owner_shares_email(self):
+        manager_copy = ConnectedEmailAccount._default_manager.create(
+            organization=self.org_a,
+            connected_by=self.manager_a,
+            email_address='member-a1@orga.test',
+            provider='CUSTOM',
+            smtp_host='smtp.manager.test',
+            smtp_port=587,
+            imap_host='imap.manager.test',
+            imap_port=993,
+        )
+        self.client.force_authenticate(user=self.member_a1)
+        payload = {
+            'email_address': 'member-a1@orga.test',
+            'smtp_host': 'smtp.updated.test',
+            'smtp_port': 587,
+            'smtp_password': 'updated-password',
+            'smtp_use_tls': True,
+            'imap_host': 'imap.updated.test',
+            'imap_port': 993,
+            'imap_password': 'updated-password',
+        }
+        res = self.client.post(self.list_url, payload, format='json')
+        self.assertEqual(res.status_code, 200)
+        self.acct_a1.refresh_from_db()
+        manager_copy.refresh_from_db()
+        self.assertEqual(self.acct_a1.smtp_host, 'smtp.updated.test')
+        self.assertEqual(manager_copy.smtp_host, 'smtp.manager.test')
+
     def test_manager_can_view_and_disconnect_org_account(self):
         self.client.force_authenticate(user=self.manager_a)
         res = self.client.get(self._detail_url(self.acct_a2))
