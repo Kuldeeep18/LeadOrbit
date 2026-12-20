@@ -59,6 +59,18 @@ class RegisterViewTests(APITestCase):
         self.assertIn('organization_name', response.data)
         self.assertFalse(User.objects.filter(email='blank@example.com').exists())
 
+    def test_register_rejects_email_over_model_limit(self):
+        email = 'a' * 64 + '@' + '.'.join(['b' * 63, 'c' * 63, 'd' * 58, 'org'])
+        response = self.client.post(
+            '/api/v1/auth/register/',
+            {'email': email, 'password': 'StrongPass123!', 'organization_name': 'New Org'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.data['email'][0].code, 'max_length')
+        self.assertFalse(Organization.objects.filter(name='New Org').exists())
+
     def test_register_rejects_organization_name_over_model_limit(self):
         response = self.client.post(
             '/api/v1/auth/register/',

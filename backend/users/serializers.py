@@ -49,20 +49,14 @@ class UserSerializer(serializers.ModelSerializer):
         fields = ['id', 'email', 'role', 'organization', 'is_active', 'is_email_verified']
 
 class RegisterSerializer(serializers.Serializer):
-    email = serializers.EmailField(max_length=254)
+    email = serializers.EmailField(max_length=User._meta.get_field('email').max_length)
     password = serializers.CharField(write_only=True)
-    organization_name = serializers.CharField(max_length=255)
+    organization_name = serializers.CharField(max_length=Organization._meta.get_field('name').max_length)
 
     def validate_email(self, value):
-        value = value.strip().lower()
+        value = value.lower()
         if User.objects.filter(email__iexact=value).exists():
             raise serializers.ValidationError('A user with this email already exists.')
-        return value
-
-    def validate_organization_name(self, value):
-        value = value.strip()
-        if not value:
-            raise serializers.ValidationError('Organization name cannot be blank.')
         return value
 
     def validate(self, attrs):
