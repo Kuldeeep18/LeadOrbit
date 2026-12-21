@@ -201,15 +201,81 @@ class IssueCommentAutomationTests(unittest.TestCase):
         self.assertEqual(client.unassigned_calls, [(406, "alice")])
         self.assertIn("unassigned", client.posted_comments[0][1])
 
-    def test_stargazer_with_existing_open_issue_hits_one_issue_limit(self):
+    def test_stargazer_requesting_new_issue_cancels_previous_without_pr_and_switches(self):
         client = FakeClient(
             stargazers=["alice"],
-            issues={747: {"number": 747, "state": "open", "assignees": []}},
+            issues={
+                746: {"number": 746, "state": "open", "assignees": [{"login": "alice"}]},
+                747: {"number": 747, "state": "open", "assignees": []},
+            },
             open_assigned={"alice": [{"number": 746}]},
         )
         ca.handle_issue_comment(client, 747, "alice", "User", "/assign")
+        self.assertEqual(client.unassigned_calls, [(746, "alice")])
+        self.assertEqual(client.assigned_calls, [(747, "alice")])
+        self.assertTrue(any(n == 746 and "cancelled" in body for n, body in client.posted_comments))
+        self.assertTrue(any(n == 747 and "You have been **assigned**" in body and "#746" in body for n, body in client.posted_comments))
+
+    def test_stargazer_with_open_pr_keeps_first_issue_and_is_not_switched(self):
+        client = FakeClient(
+            stargazers=["alice"],
+            issues={
+                746: {"number": 746, "state": "open", "assignees": [{"login": "alice"}]},
+                747: {"number": 747, "state": "open", "assignees": []},
+            },
+            open_assigned={"alice": [{"number": 746}]},
+            open_prs=[{"number": 902, "title": "fix: thing", "author": {"login": "alice"}, "body": "Closes #746"}],
+        )
+        ca.handle_issue_comment(client, 747, "alice", "User", "/assign")
+        self.assertEqual(client.unassigned_calls, [])
         self.assertEqual(client.assigned_calls, [])
-        self.assertIn("one issue at a time", client.posted_comments[0][1])
+        self.assertIn("active PR", client.posted_comments[0][1])
+
+    def test_non_assign_comment_on_other_issue_does_not_cancel_assignment(self):
+        client = FakeClient(
+            stargazers=["alice"],
+            contributors=["alice"],
+            issues={
+                746: {"number": 746, "state": "open", "assignees": [{"login": "alice"}]},
+                747: {"number": 747, "state": "open", "assignees": []},
+            },
+            open_assigned={"alice": [{"number": 746}]},
+        )
+        ca.handle_issue_comment(client, 747, "alice", "User", "Nice issue, good catch!")
+        self.assertEqual(client.unassigned_calls, [])
+        self.assertEqual(client.assigned_calls, [])
+
+    def test_assign_request_on_already_assigned_issue_does_not_cancel_existing(self):
+        now = datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc)
+        client = FakeClient(
+            stargazers=["alice", "bob"],
+            issues={
+                746: {"number": 746, "state": "open", "assignees": [{"login": "alice"}]},
+                747: {"number": 747, "state": "open", "assignees": [{"login": "bob"}]},
+            },
+            issue_events={
+                747: [{"event": "assigned", "assignee": {"login": "bob"}, "created_at": "2026-12-16T10:00:00Z"}]
+            },
+            open_assigned={"alice": [{"number": 746}]},
+        )
+        ca.handle_issue_comment(client, 747, "alice", "User", "/assign", now=now)
+        self.assertEqual(client.unassigned_calls, [])
+        self.assertEqual(client.assigned_calls, [])
+        self.assertIn("already assigned to @bob", client.posted_comments[0][1])
+
+    def test_unstarred_assign_request_does_not_cancel_existing(self):
+        client = FakeClient(
+            stargazers=[],
+            issues={
+                746: {"number": 746, "state": "open", "assignees": [{"login": "alice"}]},
+                747: {"number": 747, "state": "open", "assignees": []},
+            },
+            open_assigned={"alice": [{"number": 746}]},
+        )
+        ca.handle_issue_comment(client, 747, "alice", "User", "/assign")
+        self.assertEqual(client.unassigned_calls, [])
+        self.assertEqual(client.assigned_calls, [])
+        self.assertIn("Repository Star Required", client.posted_comments[0][1])
 
     def test_issue_held_under_24h_is_not_reassigned(self):
         now = datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc)

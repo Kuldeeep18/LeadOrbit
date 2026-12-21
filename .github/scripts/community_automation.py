@@ -9,7 +9,7 @@ Enforces repository contribution rules for Winter of Code Social (WoCS):
      provided:
        * They have starred the repository.
        * The issue is open and unassigned (or held > 24h with no open linked PR).
-       * They do not already have another open assigned issue (1 issue at a time).
+       * If they already hold another open assigned issue with no open linked PR, that earlier assignment is cancelled and switched to the new issue (1 issue at a time).
    - Releases/reassigns open issues held >= ISSUE_HOLD_TIMEOUT_HOURS (24h) without an open linked PR.
 2. Pull requests:
    - Evaluates open PRs created on or after ACTIVE_EPOCH_ISO (2026-11-01T00:00:00Z).
@@ -458,13 +458,24 @@ def find_stale_assignees(
     return stale, latest_stale_at
 
 
-def _build_assigned_comment(issue_number: int, username: str, *, previous_holders: list[str] | None = None) -> str:
+def _build_assigned_comment(
+    issue_number: int,
+    username: str,
+    *,
+    previous_holders: list[str] | None = None,
+    switched_from: list[int] | None = None,
+) -> str:
     marker = f"<!-- leadorbit-bot:assigned:@{username.lower()} -->"
     handoff_note = ""
     if previous_holders:
         prev_mentions = ", ".join(f"@{u}" for u in previous_holders)
-        handoff_note = (
+        handoff_note += (
             f"*(Released after being held over {ISSUE_HOLD_TIMEOUT_HOURS}h without an open PR by {prev_mentions}.)*\n\n"
+        )
+    if switched_from:
+        prev_issues = ", ".join(f"#{n}" for n in switched_from)
+        handoff_note += (
+            f"*(Your previous assignment on {prev_issues} without an open PR was automatically cancelled and switched here.)*\n\n"
         )
     return (
         f"{marker}\n"
@@ -691,6 +702,7 @@ def handle_issue_comment(
         return
 
     previous_holders: list[str] = []
+    open_prs: list[dict[str, Any]] | None = None
     if assignees:
         open_prs = client.get_open_prs(limit=200)
         stale_logins, _ = find_stale_assignees(client, issue, comments, open_prs, now=now)
@@ -730,28 +742,50 @@ def handle_issue_comment(
         return
 
     open_assigned = [i for i in client.get_open_assigned_issues(commenter) if i.get("number") != issue_number]
+    switched_from: list[int] = []
     if open_assigned:
-        if previous_holders:
-            _post_stale_unassigned_comment(client, issue_number, previous_holders)
-        marker = f"<!-- leadorbit-bot:one-issue-limit:@{commenter.lower()} -->"
-        if not has_comment_marker(comments, marker):
-            existing_nums = ", ".join(f"#{i['number']}" for i in open_assigned[:3])
+        if open_prs is None:
+            open_prs = client.get_open_prs(limit=200)
+        with_pr = [i for i in open_assigned if assignee_has_open_pr_for_issue(open_prs, i["number"], commenter)]
+        without_pr = [i for i in open_assigned if not assignee_has_open_pr_for_issue(open_prs, i["number"], commenter)]
+        if with_pr:
+            if previous_holders:
+                _post_stale_unassigned_comment(client, issue_number, previous_holders)
+            marker = f"<!-- leadorbit-bot:one-issue-limit:@{commenter.lower()} -->"
+            if not has_comment_marker(comments, marker):
+                existing_nums = ", ".join(f"#{i['number']}" for i in with_pr[:3])
+                client.post_comment(
+                    issue_number,
+                    f"{marker}\n"
+                    f"Hi @{commenter} 👋 — you already have an open assigned issue with an active PR ({existing_nums}).\n\n"
+                    "To keep contributions fair across the community, we assign **one issue at a time**. "
+                    "Please finish that PR first, and then comment `/assign` here!",
+                )
+            return
+        for old_issue in without_pr:
+            old_num = old_issue["number"]
+            client.unassign_issue(old_num, commenter)
+            switched_from.append(old_num)
             client.post_comment(
-                issue_number,
-                f"{marker}\n"
-                f"Hi @{commenter} 👋 — you currently already have an open assigned issue ({existing_nums}).\n\n"
-                "To keep contributions fair across the community and prevent issue hoarding, we assign **one issue at a time**. "
-                "Please submit your PR for that issue first, and then comment `/assign` here!",
+                old_num,
+                f"<!-- leadorbit-bot:switched-from:@{commenter.lower()}:{issue_number} -->\n"
+                f"Hi @{commenter} 👋 — because you requested assignment on **#{issue_number}** without an open PR here, "
+                f"your assignment on **#{old_num}** has been automatically **cancelled** so another contributor can pick it up.\n\n"
+                "*(Per our 1-issue-at-a-time rule in `MERGING_RULES.md`.)*",
             )
-        return
 
     # Eligible! Assign immediately.
     client.assign_issue(issue_number, commenter)
     assigned_marker = f"<!-- leadorbit-bot:assigned:@{commenter.lower()} -->"
-    if previous_holders or not has_comment_marker(comments, assigned_marker):
+    if previous_holders or switched_from or not has_comment_marker(comments, assigned_marker):
         client.post_comment(
             issue_number,
-            _build_assigned_comment(issue_number, commenter, previous_holders=previous_holders or None),
+            _build_assigned_comment(
+                issue_number,
+                commenter,
+                previous_holders=previous_holders or None,
+                switched_from=switched_from or None,
+            ),
         )
 
 

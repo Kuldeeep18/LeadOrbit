@@ -26,7 +26,7 @@ This document is the single source of truth for all contribution, starring, issu
 
 - **Open or claim an issue first:** Every PR must reference a valid open issue (for example `Closes #<issue-number>` in the PR description).
 - **How to claim:** Comment `/assign`, `/claim`, or a clear assignment request on an unassigned open issue (after starring the repo).
-- **1 issue at a time:** A contributor may hold at most **1 open assigned issue** per repository at a time.
+- **1 issue at a time (auto-switch on reassign):** A contributor may hold at most **1 open assigned issue** per repository at a time. If you request assignment (`/assign`, `/claim`, etc.) on another open **unassigned** issue while already assigned to one with **no open linked PR**, your earlier assignment is automatically **cancelled** and switched to the new issue. (If you already have an open linked PR for your current issue, keep finishing it first; general comments or requests on already-assigned issues do not cancel your current assignment.)
 - **24-hour (1-day) hold limit:** If an assigned issue stays open for **24 hours** with no open linked PR from the assignee, the assignee is unassigned so another contributor can pick it up.
 - **No hijacking:** Do not open a PR for an issue already assigned to someone else.
 
