@@ -10,12 +10,14 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import BooleanField, ExpressionWrapper, F, Q
 from django.http import HttpResponseRedirect, HttpResponseBadRequest
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from users.permissions import IsEmailVerified, IsOrgManager
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
@@ -502,9 +504,15 @@ class SequenceStepViewSet(viewsets.ModelViewSet):
         return SequenceStep.objects.filter(organization=self.request.user.organization)
 
     def perform_create(self, serializer):
-        campaign_id = self.kwargs.get('campaign_pk')
-        campaign = Campaign.objects.get(id=campaign_id, organization=self.request.user.organization)
-        serializer.save(campaign=campaign, organization=self.request.user.organization)
+        organization = self.request.user.organization
+        try:
+            campaign_id = uuid.UUID(str(self.kwargs.get('campaign_pk')))
+        except ValueError:
+            raise DRFValidationError({'campaign_pk': 'A valid campaign id is required.'}) from None
+
+        # 404 when the campaign does not exist or belongs to another organization.
+        campaign = get_object_or_404(Campaign, id=campaign_id, organization=organization)
+        serializer.save(campaign=campaign, organization=organization)
 
 class EmailTemplateViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated, IsEmailVerified]
