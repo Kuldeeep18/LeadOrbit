@@ -1,4 +1,5 @@
 import itertools
+import uuid
 from base64 import urlsafe_b64decode
 from datetime import datetime, time, timedelta, timezone as dt_timezone
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ from django.db import connection
 from django.test import Client, SimpleTestCase, override_settings
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.test import APITestCase
+from rest_framework.test import APITestCase, APIRequestFactory, force_authenticate
 
 from campaigns.models import (
     Campaign, CampaignLead, ConnectedEmailAccount, DailySendCount, MailboxDailySendCount, SequenceStep,
@@ -38,6 +39,7 @@ from campaigns.tasks import (
     update_warmup_limits,
 )
 from campaigns.utils import generate_click_token, generate_unsubscribe_token
+from campaigns.views import SequenceStepViewSet
 from leads.models import BlockedDomain, Lead
 from tenants.models import Organization
 from users.models import User
@@ -4246,3 +4248,54 @@ class EmailTemplateUseEndpointTests(APITestCase):
         self.assertIn(res.status_code, (401, 403))
         self.template.refresh_from_db()
         self.assertEqual(self.template.usage_count, 3)
+
+
+class SequenceStepCreateTests(APITestCase):
+    def setUp(self):
+        self.organization = Organization.objects.create(name='Sequence Org')
+        self.other_organization = Organization.objects.create(name='Other Sequence Org')
+        self.user = User.objects.create_user(
+            email='manager@sequence.test', password='StrongPass123!',
+            organization=self.organization, role='MANAGER', is_email_verified=True,
+        )
+        self.campaign = Campaign.objects.create(organization=self.organization, name='Sequence campaign')
+        self.other_campaign = Campaign.objects.create(
+            organization=self.other_organization, name='Foreign campaign',
+        )
+
+    def _create_step(self, campaign_pk=None, payload=None):
+        kwargs = {} if campaign_pk is None else {'campaign_pk': campaign_pk}
+        request = APIRequestFactory().post(
+            '/api/v1/campaigns/steps/',
+            payload or {'step_order': 1, 'channel_type': 'EMAIL'},
+            format='json',
+        )
+        force_authenticate(request, user=self.user)
+        view = SequenceStepViewSet.as_view({'post': 'create'})
+        return view(request, **kwargs)
+
+    def test_create_returns_400_for_missing_or_malformed_campaign_pk(self):
+        for campaign_pk in (None, '', 'not-a-uuid'):
+            with self.subTest(campaign_pk=campaign_pk):
+                response = self._create_step(campaign_pk=campaign_pk)
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('campaign_pk', response.data)
+        self.assertFalse(SequenceStep.objects.exists())
+
+    def test_create_returns_404_for_unknown_or_foreign_campaign(self):
+        for campaign_pk in (str(uuid.uuid4()), str(self.other_campaign.id)):
+            with self.subTest(campaign_pk=campaign_pk):
+                response = self._create_step(campaign_pk=campaign_pk)
+                self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertFalse(SequenceStep.objects.exists())
+
+    def test_create_attaches_step_to_campaign_and_caller_organization(self):
+        response = self._create_step(
+            campaign_pk=str(self.campaign.id),
+            payload={'step_order': 1, 'channel_type': 'EMAIL', 'template_subject': 'Hello'},
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        step = SequenceStep.objects.get()
+        self.assertEqual(step.campaign_id, self.campaign.id)
+        self.assertEqual(step.organization_id, self.organization.id)
+        self.assertEqual(response.data['step_order'], 1)
