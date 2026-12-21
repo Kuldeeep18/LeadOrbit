@@ -8,9 +8,60 @@ from rest_framework.test import APITestCase
 
 from tenants.models import Organization
 from users.models import User
+from users.serializers import RegisterSerializer
 
 
 class RegisterViewTests(APITestCase):
+    def test_register_trims_and_lowercases_email_and_trims_organization_name(self):
+        response = self.client.post(
+            '/api/v1/auth/register/',
+            {
+                'email': '  New.User@Example.COM  ',
+                'password': 'StrongPass123!',
+                'organization_name': '  Example Organization  ',
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        user = User.objects.get()
+        organization = Organization.objects.get()
+        self.assertEqual(user.email, 'new.user@example.com')
+        self.assertEqual(organization.name, 'Example Organization')
+
+    def test_register_rejects_whitespace_only_organization_name(self):
+        response = self.client.post(
+            '/api/v1/auth/register/',
+            {
+                'email': 'new@example.com',
+                'password': 'StrongPass123!',
+                'organization_name': '   \t  ',
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('organization_name', response.data)
+        self.assertFalse(User.objects.filter(email='new@example.com').exists())
+        self.assertFalse(Organization.objects.exists())
+
+    def test_register_does_not_accept_unused_user_name_fields(self):
+        response = self.client.post(
+            '/api/v1/auth/register/',
+            {
+                'email': 'new@example.com',
+                'password': 'StrongPass123!',
+                'organization_name': 'Example Organization',
+                'first_name': 'Ignored',
+                'last_name': 'Fields',
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertNotIn('first_name', RegisterSerializer().fields)
+        self.assertNotIn('last_name', RegisterSerializer().fields)
+
     def test_register_rejects_duplicate_email_case_insensitive(self):
         organization = Organization.objects.create(name='Existing Org')
         User.objects.create_user(
