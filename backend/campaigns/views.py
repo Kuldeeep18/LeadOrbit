@@ -1177,7 +1177,6 @@ class OpenTrackingView(APIView):
     def get(self, request):
         from django.core.exceptions import ValidationError
         from django.db import transaction
-        from django.db.models import F
         from django.utils import timezone
         from .tasks import _campaign_tracking_enabled, _execute_condition_open_step, _queue_outgoing_webhook
         from .utils import read_open_token
@@ -1200,7 +1199,6 @@ class OpenTrackingView(APIView):
                 now = timezone.now()
                 lead.last_opened_at = now
                 lead.save(update_fields=['last_opened_at'])
-                Campaign.objects.filter(id=lead.campaign_id).update(open_count=F('open_count') + 1)
 
                 transaction.on_commit(
                     lambda: _queue_outgoing_webhook(lead, 'email.opened', now=now)
