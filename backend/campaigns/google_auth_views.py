@@ -25,6 +25,8 @@ from rest_framework.response import Response
 from rest_framework import serializers, status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 
+from users.permissions import IsOrgManager
+
 from .models import ConnectedEmailAccount
 
 logger = logging.getLogger(__name__)
@@ -433,6 +435,14 @@ class GoogleOAuthCallbackView(APIView):
         )
 
 
+def _owned_connected_accounts(user):
+    # Unowned custom mailboxes are shared, not personal legacy OAuth accounts.
+    return Q(connected_by=user) | (
+        Q(connected_by__isnull=True, email_address__iexact=user.email)
+        & ~Q(provider='CUSTOM')
+    )
+
+
 class ConnectedAccountsListView(APIView):
     """
     GET /api/v1/connected-accounts/
@@ -449,21 +459,14 @@ class ConnectedAccountsListView(APIView):
             logger.warning(f"[ConnectedAccounts] User {request.user.email} has no organization")
             return Response([], status=status.HTTP_200_OK)
 
-        # Show only sender accounts owned by the current user.
-        # Legacy fallback: include pre-ownership records that match current user's email.
-        accounts = (
-            ConnectedEmailAccount._default_manager
-            .filter(organization=org)
-            .filter(
-                Q(connected_by=request.user)
-                | Q(connected_by__isnull=True, email_address__iexact=request.user.email)
-            )
-            .order_by('-updated_at', '-created_at')
-        )
+        accounts = ConnectedEmailAccount._default_manager.filter(organization=org)
+        if not IsOrgManager().has_permission(request, self):
+            accounts = accounts.filter(_owned_connected_accounts(request.user))
+        accounts = accounts.order_by('-updated_at', '-created_at')
         deduped = []
         seen = set()
         for account in accounts:
-            key = (account.email_address.lower(), account.provider)
+            key = (account.email_address.lower(), account.provider, account.connected_by_id)
             if key in seen:
                 continue
             seen.add(key)
@@ -529,25 +532,28 @@ class ConnectedAccountsListView(APIView):
 class ConnectedAccountDetailView(APIView):
     """
     DELETE /api/v1/connected-accounts/<uuid:account_id>/
-    Removes a connected email account owned by the current user.
+    Removes an owned account, or an organization account for managers/admins.
     """
     permission_classes = [IsAuthenticated]
 
     def delete(self, request, account_id):
-        account = (
-            ConnectedEmailAccount._default_manager
-            .filter(
-                id=account_id,
-                organization=request.user.organization,
-            )
-            .filter(
-                Q(connected_by=request.user)
-                | Q(connected_by__isnull=True, email_address__iexact=request.user.email)
-            )
-            .first()
-        )
-        if not account:
+        if not request.user.organization_id:
             return Response({'detail': 'Connected account not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-        account.delete()
+        with transaction.atomic():
+            accounts = ConnectedEmailAccount._default_manager.filter(
+                id=account_id,
+                organization_id=request.user.organization_id,
+            ).select_for_update()
+            account = accounts.first()
+            if not account:
+                return Response({'detail': 'Connected account not found.'}, status=status.HTTP_404_NOT_FOUND)
+            if not IsOrgManager().has_permission(request, self) and not accounts.filter(
+                _owned_connected_accounts(request.user)
+            ).exists():
+                return Response(
+                    {'detail': 'You do not have permission to disconnect this account.'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            account.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
