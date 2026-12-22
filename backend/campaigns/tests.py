@@ -1398,6 +1398,8 @@ class CampaignWorkflowTests(APITestCase):
         self.assertIn('connected_account_id', response.data)
 
     def test_connected_accounts_endpoint_returns_only_current_user_accounts(self):
+        self.user.role = User.ROLE_MEMBER
+        self.user.save(update_fields=['role'])
         teammate = User.objects.create_user(
             email='teammate2@acme.test',
             password='StrongPass123!',
@@ -4299,3 +4301,112 @@ class SequenceStepCreateTests(APITestCase):
         self.assertEqual(step.campaign_id, self.campaign.id)
         self.assertEqual(step.organization_id, self.organization.id)
         self.assertEqual(response.data['step_order'], 1)
+
+
+class ConnectedAccountRoleTests(APITestCase):
+    endpoint = '/api/v1/connected-accounts/'
+
+    def setUp(self):
+        self.org = Organization.objects.create(name='Permission Org')
+        self.other_org = Organization.objects.create(name='Other Permission Org')
+        self.member = self.make_user('member', User.ROLE_MEMBER)
+        self.manager = self.make_user('manager', User.ROLE_MANAGER)
+        self.admin = self.make_user('admin', User.ROLE_ADMIN)
+        self.legacy = self.make_user('legacy', User.ROLE_LEGACY_USER)
+        self.own = self.make_account(self.member, 'personal')
+        self.other = self.make_account(self.manager, 'manager')
+        self.shared = self.make_account(None, 'shared')
+        self.foreign = self.make_account(None, 'foreign', self.other_org)
+
+    def make_user(self, name, role):
+        return User.objects.create_user(
+            email=f'{name}@example.test', password='SyntheticPassword123!',
+            organization=self.org, role=role, is_email_verified=True,
+        )
+
+    def make_account(self, owner, name, org=None):
+        return ConnectedEmailAccount._default_manager.create(
+            organization=org or self.org, connected_by=owner,
+            email_address=f'{name}@example.test', provider='CUSTOM',
+            access_token='synthetic-access', refresh_token='synthetic-refresh',
+        )
+
+    def test_role_scoped_listing(self):
+        for user, expected in (
+            (self.member, {self.own.pk}),
+            (self.legacy, set()),
+            (self.manager, {self.own.pk, self.other.pk, self.shared.pk}),
+            (self.admin, {self.own.pk, self.other.pk, self.shared.pk}),
+        ):
+            with self.subTest(role=user.role):
+                self.client.force_authenticate(user)
+                response = self.client.get(self.endpoint)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual({row['id'] for row in response.data}, {str(pk) for pk in expected})
+                for row in response.data:
+                    self.assertFalse({'smtp_password', 'imap_password', 'access_token', 'refresh_token'} & row.keys())
+
+    def test_cross_tenant_delete_is_not_found_for_every_role(self):
+        for user in (self.member, self.legacy, self.manager, self.admin):
+            with self.subTest(role=user.role):
+                self.client.force_authenticate(user)
+                self.assertEqual(self.client.delete(f'{self.endpoint}{self.foreign.pk}/').status_code, 404)
+                self.assertTrue(ConnectedEmailAccount._default_manager.filter(pk=self.foreign.pk).exists())
+
+    def test_member_cannot_disconnect_other_or_shared_mailbox(self):
+        self.client.force_authenticate(self.member)
+        matching = self.make_account(None, 'member')
+        for account in (self.other, self.shared, matching):
+            with self.subTest(account=account.pk):
+                self.assertEqual(self.client.delete(f'{self.endpoint}{account.pk}/').status_code, 403)
+                self.assertTrue(ConnectedEmailAccount._default_manager.filter(pk=account.pk).exists())
+        self.assertEqual(self.client.delete(f'{self.endpoint}{self.own.pk}/').status_code, 204)
+
+    def test_manager_and_admin_can_disconnect_org_accounts(self):
+        for user in (self.manager, self.admin):
+            with self.subTest(role=user.role):
+                account = self.make_account(None, user.role.lower())
+                self.client.force_authenticate(user)
+                self.assertEqual(self.client.delete(f'{self.endpoint}{account.pk}/').status_code, 204)
+                self.assertFalse(ConnectedEmailAccount._default_manager.filter(pk=account.pk).exists())
+
+    def test_post_is_scoped_to_authenticated_owner(self):
+        self.client.force_authenticate(self.member)
+        payload = {
+            'email_address': self.other.email_address,
+            'organization': str(self.other_org.pk),
+            'connected_by': str(self.manager.pk),
+            'smtp_host': 'smtp.example.test', 'smtp_port': 587,
+            'smtp_password': 'synthetic-smtp-password',
+            'imap_host': 'imap.example.test', 'imap_port': 993,
+            'imap_password': 'synthetic-imap-password',
+        }
+        response = self.client.post(self.endpoint, payload, format='json')
+        self.assertEqual(response.status_code, 201)
+        account = ConnectedEmailAccount._default_manager.get(pk=response.data['id'])
+        self.assertEqual(account.connected_by_id, self.member.pk)
+        self.assertEqual(account.organization_id, self.org.pk)
+        self.other.refresh_from_db()
+        self.assertEqual(self.other.access_token, 'synthetic-access')
+        self.assertNotIn('synthetic-smtp-password', str(response.data))
+        self.assertNotIn('synthetic-imap-password', str(response.data))
+
+    def test_missing_credentials_do_not_echo_other_password(self):
+        self.client.force_authenticate(self.member)
+        payload = {
+            'email_address': 'new@example.test',
+            'smtp_host': 'smtp.example.test', 'smtp_port': 587,
+            'smtp_password': 'synthetic-smtp-password',
+            'imap_host': 'imap.example.test', 'imap_port': 993,
+            'imap_password': 'synthetic-imap-password',
+        }
+        for missing in ('smtp_password', 'imap_password'):
+            with self.subTest(missing=missing):
+                response = self.client.post(self.endpoint, {**payload, missing: ''}, format='json')
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(missing, response.data)
+                self.assertNotIn('synthetic-smtp-password', str(response.data))
+                self.assertNotIn('synthetic-imap-password', str(response.data))
+        self.assertFalse(ConnectedEmailAccount._default_manager.filter(
+            organization=self.org, email_address=payload['email_address'],
+        ).exists())
