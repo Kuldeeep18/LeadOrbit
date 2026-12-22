@@ -21,9 +21,33 @@
     <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
     <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Sora:wght@500;600;700&display=swap" rel="stylesheet">
     <link href="./theme.css" rel="stylesheet">
+    <style>
+        .app-toast {
+            position: fixed;
+            right: 24px;
+            bottom: 24px;
+            z-index: 1080;
+            max-width: min(420px, calc(100% - 48px));
+            padding: 10px 16px;
+            border-radius: 8px;
+            background: #064e3b;
+            color: #ecfdf5;
+            font-size: 14px;
+            opacity: 0;
+            transform: translateY(8px);
+            pointer-events: none;
+            transition: opacity 0.2s ease, transform 0.2s ease;
+        }
+
+        .app-toast.visible {
+            opacity: 1;
+            transform: translateY(0);
+        }
+    </style>
 </head>
 
 <body>
+    <div class="app-toast" id="app-toast" role="status" aria-live="polite"></div>
     <div id="sidebar-overlay"></div>
     <div class="app-shell">
         <aside class="sidebar" role="navigation" aria-label="Main navigation">
@@ -339,6 +363,42 @@
         import { escapeHtml, showAccessibleModal } from './main.js';
         import { initTeamMembers } from './team-members.js';
 
+        const toast = document.getElementById('app-toast');
+        const toastQueue = [];
+        let toastTimer = null;
+
+        function displayToast(message, isError) {
+            toast.textContent = message;
+            toast.style.background = isError ? '#7f1d1d' : '#064e3b';
+            toast.classList.add('visible');
+        }
+
+        function showToast(message, isError = false) {
+            toastQueue.push({ message, isError });
+            if (toastTimer === null) showNextToast();
+        }
+
+        function showNextToast() {
+            const next = toastQueue.shift();
+            if (!next) {
+                toastTimer = null;
+                return;
+            }
+            displayToast(next.message, next.isError);
+            toastTimer = setTimeout(() => {
+                toast.classList.remove('visible');
+                toastTimer = setTimeout(showNextToast, 200);
+            }, next.isError ? 5000 : 2500);
+        }
+
+        function redirectToLogin(message, isError = false) {
+            clearTimeout(toastTimer);
+            toastQueue.length = 0;
+            displayToast(message, isError);
+            toastTimer = setTimeout(() => {
+                window.location.href = '/login.html';
+            }, 1500);
+        }
 
         function showConfirmModal(title, message, confirmLabel, onConfirm) {
             if (!window.bootstrap?.Modal) {
@@ -541,12 +601,12 @@
                     const res = await fetchWithAuth(`/connected-accounts/${accountId}/`, { method: 'DELETE' });
                     if (!res.ok && res.status !== 204) {
                         const err = await res.json().catch(() => ({}));
-                        alert(err.detail || 'Could not remove account right now.');
+                        showToast(err.detail || 'Could not remove account right now.', true);
                         return;
                     }
                     await loadConnectedAccounts();
                 } catch (e) {
-                    alert('Could not remove account right now.');
+                    showToast('Could not remove account right now.', true);
                 }
             });
         }
@@ -598,14 +658,14 @@
                     try {
                         const res = await fetchWithAuth('/auth/me/', { method: 'PATCH', body: JSON.stringify({ gemini_api_key: '' }) });
                         if (!res.ok) {
-                            alert('Could not clear the key right now.');
+                            showToast('Could not clear the key right now.', true);
                             return;
                         }
                         document.getElementById('gemini-api-key').value = '';
                         updateGeminiKeyStatus(false);
-                        alert('Gemini API key cleared.');
+                        showToast('Gemini API key cleared.');
                     } catch (e) {
-                        alert('Could not clear the key right now.');
+                        showToast('Could not clear the key right now.', true);
                     }
                 });
             });
@@ -618,14 +678,14 @@
                             const res = await fetchWithAuth('/auth/me/', { method: 'PATCH', body: JSON.stringify({ webhook_secret: '' }) });
                             if (!res.ok) {
                                 const err = await res.json().catch(() => ({}));
-                                alert(err.detail || 'Could not clear webhook secret.');
+                                showToast(err.detail || 'Could not clear webhook secret.', true);
                                 return;
                             }
                             document.getElementById('webhook-secret').value = '';
                             updateWebhookSecretStatus(false);
-                            alert('Webhook secret cleared.');
+                            showToast('Webhook secret cleared.');
                         } catch (e) {
-                            alert('Could not clear webhook secret right now.');
+                            showToast('Could not clear webhook secret right now.', true);
                         }
                     });
                 });
@@ -640,13 +700,13 @@
                         const res = await fetchWithAuth('/auth/verify-tracking-domain/', { method: 'POST' });
                         const data = await res.json().catch(() => ({}));
                         if (!res.ok) {
-                            alert(extractApiErrorMessage(data, 'CNAME verification failed.'));
+                            showToast(extractApiErrorMessage(data, 'CNAME verification failed.'), true);
                             return;
                         }
                         updateTrackingDomainStatus(data);
-                        alert('Custom tracking domain verified.');
+                        showToast('Custom tracking domain verified.');
                     } catch (e) {
-                        alert('Could not verify custom tracking domain right now.');
+                        showToast('Could not verify custom tracking domain right now.', true);
                     } finally {
                         verifyTrackingDomainBtn.disabled = false;
                         verifyTrackingDomainBtn.textContent = 'Verify CNAME';
@@ -662,15 +722,15 @@
                             const res = await fetchWithAuth('/auth/me/', { method: 'PATCH', body: JSON.stringify({ custom_tracking_domain: '' }) });
                             const data = await res.json().catch(() => ({}));
                             if (!res.ok) {
-                                alert(extractApiErrorMessage(data, 'Could not clear custom tracking domain.'));
+                                showToast(extractApiErrorMessage(data, 'Could not clear custom tracking domain.'), true);
                                 return;
                             }
                             initialCustomTrackingDomain = '';
                             document.getElementById('custom-tracking-domain').value = '';
                             updateTrackingDomainStatus(data.organization || {});
-                            alert('Custom tracking domain cleared.');
+                            showToast('Custom tracking domain cleared.');
                         } catch (e) {
-                            alert('Could not clear custom tracking domain right now.');
+                            showToast('Could not clear custom tracking domain right now.', true);
                         }
                     });
                 });
@@ -684,7 +744,7 @@
                     const current_password = document.getElementById('current-password').value;
                     // The API requires the current password whenever a new one is set.
                     if (new_password && !current_password) {
-                        alert('Enter your current password to set a new password.');
+                        showToast('Enter your current password to set a new password.', true);
                         document.getElementById('current-password').focus();
                         return;
                     }
@@ -715,7 +775,7 @@
                         payload.custom_tracking_domain = custom_tracking_domain;
                     }
                     if (Object.keys(payload).length === 0) {
-                        alert('Nothing to update.');
+                        showToast('Nothing to update.');
                         return;
                     }
                     const status = document.getElementById('profile-save-status');
@@ -731,7 +791,7 @@
                             const err = await res.json().catch(() => ({}));
                             const msg = err.current_password?.[0] || err.new_password?.[0] || err.organization_name?.[0] || err.webhook_url?.[0] || err.webhook_secret?.[0] || err.custom_tracking_domain?.[0] || err.detail || 'Failed to save settings.';
                             status.textContent = String(msg);
-                            alert(msg);
+                            showToast(msg, true);
                         } else {
                             const updated = await res.json();
                             if (updated.organization) {
@@ -750,11 +810,11 @@
                             document.getElementById('gemini-api-key').value = '';
                             document.getElementById('webhook-secret').value = '';
                             status.textContent = 'Settings saved.';
-                            alert('Settings saved.');
+                            showToast('Settings saved.');
                         }
                     } catch (e) {
                         status.textContent = 'Could not save settings right now.';
-                        alert(status.textContent);
+                        showToast(status.textContent, true);
                     } finally {
                         saveBtn.disabled = false;
                         saveBtn.textContent = 'Save Changes';
@@ -773,12 +833,12 @@
                                 const res = await fetchWithAuth('/leads/delete-all/', { method: 'DELETE' });
                                 const data = await res.json().catch(() => ({}));
                                 if (!res.ok) {
-                                    alert(data.detail || data.error || 'Could not delete leads right now.');
+                                    showToast(data.detail || data.error || 'Could not delete leads right now.', true);
                                     return;
                                 }
-                                alert(data.message || 'All leads were deleted.');
+                                showToast(data.message || 'All leads were deleted.');
                             } catch (e) {
-                                alert('Could not delete leads right now.');
+                                showToast('Could not delete leads right now.', true);
                             } finally {
                                 deleteLeadsBtn.disabled = false;
                                 deleteLeadsBtn.textContent = 'Delete All Leads';
@@ -795,7 +855,7 @@
                     showPromptModal('Delete Organization', `Type "${orgName}" to permanently delete this organization.`, `Enter "${orgName}"`, (typedName) => {
                         if (!typedName) return;
                         if (typedName.trim() !== orgName) {
-                            alert('Organization name did not match. Nothing was deleted.');
+                            showToast('Organization name did not match. Nothing was deleted.', true);
                             return;
                         }
                         showConfirmModal('Confirm Deletion', 'This will permanently delete the organization and sign you out. Continue?', 'Yes, Delete', () => {
@@ -805,19 +865,17 @@
                                 try {
                                     const res = await fetchWithAuth('/auth/delete-organization/', { method: 'DELETE' });
                                     const data = await res.json().catch(() => ({}));
-                                    if (!res.ok) {
-                                        alert(data.detail || data.error || 'Could not delete organization right now.');
+                                    if (res.ok) {
+                                        clearTokens();
+                                        redirectToLogin(data.message || 'Organization deleted. You have been signed out.');
                                         return;
                                     }
-                                    clearTokens();
-                                    alert(data.message || 'Organization deleted. You have been signed out.');
-                                    window.location.href = '/login.html';
+                                    showToast(data.detail || data.error || 'Could not delete organization right now.', true);
                                 } catch (e) {
-                                    alert('Could not delete organization right now.');
-                                } finally {
-                                    deleteOrgBtn.disabled = false;
-                                    deleteOrgBtn.textContent = 'Delete Organization';
+                                    showToast('Could not delete organization right now.', true);
                                 }
+                                deleteOrgBtn.disabled = false;
+                                deleteOrgBtn.textContent = 'Delete Organization';
                             })();
                         });
                     });
@@ -854,8 +912,8 @@
                 googleBtn.addEventListener('click', () => {
                     const token = localStorage.getItem('access_token');
                     if (!token) {
-                        alert('Please log in first to connect your Google account.');
-                        window.location.href = '/login.html';
+                        googleBtn.disabled = true;
+                        redirectToLogin('Please log in first to connect your Google account.', true);
                         return;
                     }
                     const frontendOrigin = window.location.origin;
@@ -935,18 +993,18 @@
                         const data = await res.json().catch(() => ({}));
                         if (!res.ok) {
                             status.textContent = extractApiErrorMessage(data, 'Could not save mailbox.');
-                            alert(status.textContent);
+                            showToast(status.textContent, true);
                             return;
                         }
 
                         status.textContent = `Saved mailbox for ${data.email}.`;
-                        alert(status.textContent);
+                        showToast(status.textContent);
                         document.getElementById('custom-smtp-password').value = '';
                         document.getElementById('custom-imap-password').value = '';
                         await loadConnectedAccounts();
                     } catch (e) {
                         status.textContent = 'Could not save mailbox right now.';
-                        alert(status.textContent);
+                        showToast(status.textContent, true);
                     } finally {
                         saveCustomMailboxBtn.disabled = false;
                         saveCustomMailboxBtn.textContent = 'Save Custom Mailbox';
