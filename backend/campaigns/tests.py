@@ -4410,3 +4410,27 @@ class ConnectedAccountRoleTests(APITestCase):
         self.assertFalse(ConnectedEmailAccount._default_manager.filter(
             organization=self.org, email_address=payload['email_address'],
         ).exists())
+
+    def test_connection_failures_do_not_echo_or_log_credentials(self):
+        self.client.force_authenticate(self.manager)
+        secret = 'synthetic-private-credential-banner'
+        payload = {
+            'smtp_host': 'smtp.example.test', 'smtp_password': secret,
+            'imap_host': 'imap.example.test', 'imap_password': secret,
+        }
+        for protocol in ('smtp', 'imap'):
+            with self.subTest(protocol=protocol):
+                with patch('campaigns.views._validate_public_mail_host'), patch(
+                    'campaigns.mailbox_service._connect_smtp',
+                    side_effect=RuntimeError(secret) if protocol == 'smtp' else None,
+                ), patch(
+                    'campaigns.mailbox_service._connect_imap',
+                    side_effect=RuntimeError(secret) if protocol == 'imap' else None,
+                ), self.assertLogs('campaigns.views', level='WARNING') as logs:
+                    response = self.client.post(
+                        self.endpoint + 'test-connection/', payload, format='json',
+                    )
+                self.assertEqual(response.status_code, 400)
+                self.assertFalse(response.data['ok'])
+                self.assertNotIn(secret, str(response.data))
+                self.assertNotIn(secret, '\n'.join(logs.output))
