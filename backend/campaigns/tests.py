@@ -1369,7 +1369,7 @@ class CampaignWorkflowTests(APITestCase):
 
         with patch('campaigns.tasks.send_email_step.delay') as mocked_delay:
             process_active_leads()
-            mocked_delay.assert_called_once_with(campaign_lead.id, email_step.id)
+            mocked_delay.assert_called_once_with(str(campaign_lead.id), str(email_step.id))
 
     def test_create_campaign_rejects_connected_account_not_owned_by_current_user(self):
         teammate = User.objects.create_user(
