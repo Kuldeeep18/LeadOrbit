@@ -4504,3 +4504,216 @@ class SequenceIdentityTests(APITestCase):
             self.campaign.refresh_from_db()
             self.assertEqual(self.campaign.name, 'Sequence')
             self.assertEqual(self.campaign.steps.count(), 2)
+
+
+class SchedulerRegressionTests(APITestCase):
+    def setUp(self):
+        self.org = Organization.objects.create(name='Scheduler Regression Org')
+        self.user = User.objects.create_user(
+            email='scheduler-owner@example.test',
+            password='StrongPass123!',
+            organization=self.org,
+            role='ADMIN',
+        )
+
+    def _create_campaign_and_step(self, name='Regression Campaign'):
+        campaign = Campaign.objects.create(
+            organization=self.org,
+            name=name,
+            status='ACTIVE',
+        )
+        step = SequenceStep.objects.create(
+            organization=self.org,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hello',
+            template_body='Body',
+        )
+        return campaign, step
+
+    def test_celery_task_arguments_are_json_serializable(self):
+        import json
+
+        campaign, step = self._create_campaign_and_step('JSON Serializability')
+        lead = Lead.objects.create(
+            organization=self.org,
+            email='json-serializable@example.test',
+        )
+        clead = CampaignLead.objects.create(
+            organization=self.org,
+            campaign=campaign,
+            lead=lead,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+
+        with override_settings(CELERY_TASK_ALWAYS_EAGER=False), patch(
+            'campaigns.tasks.send_email_step.delay'
+        ) as mock_delay:
+            processed = process_active_leads_once(campaign_id=campaign.id)
+
+        self.assertEqual(processed, 1)
+        mock_delay.assert_called_once()
+        args = mock_delay.call_args.args
+        self.assertEqual(len(args), 2)
+        self.assertIsInstance(args[0], str)
+        self.assertIsInstance(args[1], str)
+        self.assertEqual(args, (str(clead.id), str(step.id)))
+        self.assertEqual(json.loads(json.dumps(args)), [str(clead.id), str(step.id)])
+
+    def test_future_scheduled_leads_are_excluded_and_due_leads_ordered(self):
+        now = timezone.now()
+        campaign, step = self._create_campaign_and_step('Due Lead Filtering')
+
+        past_lead = Lead.objects.create(organization=self.org, email='past@example.test')
+        equal_lead = Lead.objects.create(organization=self.org, email='equal@example.test')
+        null_lead = Lead.objects.create(organization=self.org, email='null@example.test')
+        future_lead = Lead.objects.create(organization=self.org, email='future@example.test')
+
+        past_clead = CampaignLead.objects.create(
+            organization=self.org,
+            campaign=campaign,
+            lead=past_lead,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=now - timedelta(minutes=5),
+        )
+        equal_clead = CampaignLead.objects.create(
+            organization=self.org,
+            campaign=campaign,
+            lead=equal_lead,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=now,
+        )
+        null_clead = CampaignLead.objects.create(
+            organization=self.org,
+            campaign=campaign,
+            lead=null_lead,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=None,
+        )
+        future_clead = CampaignLead.objects.create(
+            organization=self.org,
+            campaign=campaign,
+            lead=future_lead,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=now + timedelta(minutes=10),
+        )
+
+        with override_settings(CELERY_TASK_ALWAYS_EAGER=False), patch(
+            'campaigns.tasks.send_email_step.delay'
+        ) as mock_delay:
+            processed = process_active_leads_once(now=now, campaign_id=campaign.id)
+
+        self.assertEqual(processed, 3)
+        dispatched_ids = [call.args[0] for call in mock_delay.call_args_list]
+        self.assertNotIn(str(future_clead.id), dispatched_ids)
+        self.assertCountEqual(
+            dispatched_ids,
+            [str(past_clead.id), str(equal_clead.id), str(null_clead.id)],
+        )
+        # Past-due lead must be dispatched before the lead scheduled exactly at `now`.
+        self.assertLess(
+            dispatched_ids.index(str(past_clead.id)),
+            dispatched_ids.index(str(equal_clead.id)),
+        )
+
+    def test_campaign_completes_on_global_unsubscribe_in_send_email_step(self):
+        campaign, step = self._create_campaign_and_step('Unsubscribe In Task')
+        lead = Lead.objects.create(
+            organization=self.org,
+            email='unsub-task@example.test',
+            global_unsubscribe=True,
+        )
+        clead = CampaignLead.objects.create(
+            organization=self.org,
+            campaign=campaign,
+            lead=lead,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+
+        with patch(
+            'campaigns.tasks._maybe_mark_campaign_completed',
+            wraps=__import__('campaigns.tasks', fromlist=['_maybe_mark_campaign_completed'])._maybe_mark_campaign_completed,
+        ) as mock_complete:
+            send_email_step(str(clead.id), str(step.id))
+
+        clead.refresh_from_db()
+        campaign.refresh_from_db()
+        self.assertEqual(clead.status, 'FINISHED')
+        self.assertIsNone(clead.current_step)
+        self.assertIsNone(clead.next_execution_time)
+        mock_complete.assert_called_once()
+        self.assertEqual(campaign.status, 'COMPLETED')
+
+    def test_campaign_completes_on_global_unsubscribe_in_scheduler(self):
+        campaign, step = self._create_campaign_and_step('Unsubscribe In Scheduler')
+        lead = Lead.objects.create(
+            organization=self.org,
+            email='unsub-scheduler@example.test',
+            global_unsubscribe=True,
+        )
+        clead = CampaignLead.objects.create(
+            organization=self.org,
+            campaign=campaign,
+            lead=lead,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+
+        processed = process_active_leads_once(campaign_id=campaign.id)
+
+        self.assertEqual(processed, 1)
+        clead.refresh_from_db()
+        campaign.refresh_from_db()
+        self.assertEqual(clead.status, 'FINISHED')
+        self.assertIsNone(clead.current_step)
+        self.assertIsNone(clead.next_execution_time)
+        self.assertEqual(campaign.status, 'COMPLETED')
+
+    def test_unsubscribe_does_not_complete_campaign_with_other_unfinished_leads(self):
+        campaign, step = self._create_campaign_and_step('Partial Unsubscribe')
+        unsub_lead = Lead.objects.create(
+            organization=self.org,
+            email='unsub-one@example.test',
+            global_unsubscribe=True,
+        )
+        active_lead = Lead.objects.create(
+            organization=self.org,
+            email='still-active@example.test',
+            global_unsubscribe=False,
+        )
+        unsub_clead = CampaignLead.objects.create(
+            organization=self.org,
+            campaign=campaign,
+            lead=unsub_lead,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+        active_clead = CampaignLead.objects.create(
+            organization=self.org,
+            campaign=campaign,
+            lead=active_lead,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() + timedelta(minutes=30),
+        )
+
+        process_active_leads_once(campaign_id=campaign.id)
+
+        unsub_clead.refresh_from_db()
+        active_clead.refresh_from_db()
+        campaign.refresh_from_db()
+        self.assertEqual(unsub_clead.status, 'FINISHED')
+        self.assertEqual(active_clead.status, 'ACTIVE')
+        self.assertEqual(campaign.status, 'ACTIVE')
