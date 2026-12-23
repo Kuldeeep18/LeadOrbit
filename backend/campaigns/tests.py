@@ -4607,7 +4607,8 @@ class MailboxCredentialAndTransportSecurityTests(APITestCase):
         from django.db import connection
         from campaigns.fields import decrypt_mailbox_credential, encrypt_mailbox_credential
 
-        crafted_plaintext = f"enc::{base64.urlsafe_b64encode(b'\x80' + b'A' * 72).decode('ascii')}"
+        fake_token = base64.urlsafe_b64encode(b'\x80' + b'A' * 72).decode('ascii')
+        crafted_plaintext = f'enc::{fake_token}'
         encrypted = encrypt_mailbox_credential(crafted_plaintext)
         self.assertNotEqual(encrypted, crafted_plaintext)
         self.assertEqual(decrypt_mailbox_credential(encrypted), crafted_plaintext)
