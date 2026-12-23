@@ -7,7 +7,13 @@ from email.mime.text import MIMEText
 from email.parser import BytesParser
 from email.utils import formataddr, make_msgid
 
-from .email_rendering import TEST_HEADER, TEST_MESSAGE_ID_MARKER, build_email_bodies, sanitize_header_value
+from .email_rendering import (
+    TEST_HEADER,
+    TEST_MESSAGE_ID_MARKER,
+    build_email_bodies,
+    sanitize_header_value,
+    validate_public_mail_host,
+)
 from .gmail_service import _extract_failed_recipients, add_reply_headers, is_test_bounce
 
 logger = logging.getLogger(__name__)
@@ -42,6 +48,7 @@ def _imap_login_parts(account):
 
 def _connect_smtp(account):
     """Open and authenticate an SMTP client using the account settings."""
+    validate_public_mail_host(account.smtp_host, account.smtp_port, require_resolution=True)
     if account.smtp_use_ssl:
         client = smtplib.SMTP_SSL(account.smtp_host, account.smtp_port, timeout=20)
     else:
@@ -103,6 +110,7 @@ def send_smtp_email(account, to_email, subject, body_html, unsubscribe_url=None,
 
 def _connect_imap(account):
     """Open and authenticate an IMAP client using the account settings."""
+    validate_public_mail_host(account.imap_host, account.imap_port, require_resolution=True)
     if account.imap_use_ssl:
         client = imaplib.IMAP4_SSL(account.imap_host, account.imap_port, timeout=IMAP_TIMEOUT_SECONDS)
     else:

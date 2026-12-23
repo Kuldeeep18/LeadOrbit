@@ -4544,6 +4544,9 @@ class MailboxCredentialAndTransportSecurityTests(APITestCase):
         with patch('campaigns.gmail_service.Credentials', return_value=fake_creds):
             _get_credentials(account)
 
+        self.assertIsNotNone(account.token_expiry)
+        self.assertFalse(timezone.is_naive(account.token_expiry))
+
         account.refresh_from_db()
         self.assertIsNotNone(account.token_expiry)
         self.assertFalse(timezone.is_naive(account.token_expiry))
@@ -4597,3 +4600,84 @@ class MailboxCredentialAndTransportSecurityTests(APITestCase):
         self.assertNotIn('\n', parsed_smtp['To'])
         self.assertNotIn('\r', parsed_smtp['Subject'])
         self.assertNotIn('\n', parsed_smtp['Subject'])
+
+    def test_crafted_fernet_shaped_fresh_password_is_encrypted_at_rest(self):
+        import base64
+        from cryptography.fernet import Fernet
+        from django.db import connection
+        from campaigns.fields import decrypt_mailbox_credential, encrypt_mailbox_credential
+
+        crafted_plaintext = f"enc::{base64.urlsafe_b64encode(b'\x80' + b'A' * 72).decode('ascii')}"
+        encrypted = encrypt_mailbox_credential(crafted_plaintext)
+        self.assertNotEqual(encrypted, crafted_plaintext)
+        self.assertEqual(decrypt_mailbox_credential(encrypted), crafted_plaintext)
+
+        # Stored foreign ciphertext loaded via ORM must remain un-re-encrypted on unrelated save
+        other_token = Fernet(Fernet.generate_key()).encrypt(b'kept-secret').decode('utf-8')
+        foreign_ciphertext = f'enc::{other_token}'
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.org,
+            connected_by=self.user,
+            provider='CUSTOM',
+            email_address='preserve@example.test',
+            smtp_password=crafted_plaintext,
+        )
+        db_pk = ConnectedEmailAccount._meta.pk.get_db_prep_value(account.id, connection)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                'UPDATE campaigns_connectedemailaccount SET smtp_password = %s WHERE id = %s',
+                [foreign_ciphertext, db_pk],
+            )
+
+        reloaded = ConnectedEmailAccount.objects.get(id=account.id)
+        reloaded.display_name = 'Updated Display Name'
+        reloaded.save()
+
+        with connection.cursor() as cursor:
+            cursor.execute(
+                'SELECT smtp_password FROM campaigns_connectedemailaccount WHERE id = %s',
+                [db_pk],
+            )
+            raw_stored = cursor.fetchone()[0]
+        self.assertEqual(raw_stored, foreign_ciphertext)
+
+    def test_connect_smtp_and_imap_reject_private_or_unresolved_hosts(self):
+        from types import SimpleNamespace
+        from campaigns.mailbox_service import _connect_imap, _connect_smtp
+
+        account = SimpleNamespace(
+            smtp_host='127.0.0.1',
+            smtp_port=587,
+            smtp_use_tls=True,
+            smtp_use_ssl=False,
+            imap_host='169.254.169.254',
+            imap_port=993,
+            imap_use_ssl=True,
+            email_address='ssrf@example.test',
+            smtp_username='',
+            smtp_password='',
+            imap_username='',
+            imap_password='',
+        )
+        with patch('campaigns.mailbox_service.smtplib.SMTP') as smtp_mock, \
+             patch('campaigns.mailbox_service.imaplib.IMAP4_SSL') as imap_mock:
+            with self.assertRaises(ValueError):
+                _connect_smtp(account)
+            with self.assertRaises(ValueError):
+                _connect_imap(account)
+            smtp_mock.assert_not_called()
+            imap_mock.assert_not_called()
+
+        # DNS rebinding case: hostname resolves to private address at connect time
+        account.smtp_host = 'rebind.example.test'
+        account.imap_host = 'rebind.example.test'
+        private_addr = [(2, 1, 6, '', ('10.0.0.5', 587))]
+        with patch('socket.getaddrinfo', return_value=private_addr), \
+             patch('campaigns.mailbox_service.smtplib.SMTP') as smtp_mock, \
+             patch('campaigns.mailbox_service.imaplib.IMAP4_SSL') as imap_mock:
+            with self.assertRaises(ValueError):
+                _connect_smtp(account)
+            with self.assertRaises(ValueError):
+                _connect_imap(account)
+            smtp_mock.assert_not_called()
+            imap_mock.assert_not_called()

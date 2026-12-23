@@ -55,6 +55,10 @@ def _looks_like_fernet_token(token):
     return len(raw) >= 73 and raw[0] == 0x80
 
 
+class _PreservedEncryptedCredential(str):
+    """Marker for stored ciphertext preserved after a key-mismatch decryption failure."""
+
+
 def encrypt_mailbox_credential(value):
     """Encrypt a mailbox credential for at-rest storage."""
     if value in (None, ""):
@@ -64,7 +68,7 @@ def encrypt_mailbox_credential(value):
         return value
 
     if (
-        isinstance(value, str)
+        isinstance(value, _PreservedEncryptedCredential)
         and value.startswith(ENCRYPTED_VALUE_PREFIX)
         and _looks_like_fernet_token(value[len(ENCRYPTED_VALUE_PREFIX) :])
     ):
@@ -97,7 +101,7 @@ def decrypt_mailbox_credential(value):
         logger.warning(
             "Failed to decrypt mailbox credential with current encryption key; returning stored ciphertext."
         )
-        return value
+        return _PreservedEncryptedCredential(value)
 
 
 class EncryptedTextField(models.TextField):
