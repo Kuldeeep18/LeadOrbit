@@ -1921,7 +1921,7 @@ class CampaignWorkflowTests(APITestCase):
             'campaigns.tasks.analyze_reply',
         ) as classify:
             self.assertEqual(poll_gmail_for_replies(), 'Detected 0 new replies.')
-        check.assert_not_called()
+        check.assert_called_once()
         classify.assert_not_called()
         campaign_lead.refresh_from_db()
         self.assertEqual(campaign_lead.last_replied_at, original_reply)

@@ -115,7 +115,7 @@ class OutOfOfficeReplyTests(TestCase):
         self.campaign.save(update_fields=["connected_account"])
         self.campaign_lead.last_sent_message_id = "original-message"
         self.campaign_lead.save(update_fields=["last_sent_message_id"])
-        with patch("campaigns.tasks.check_for_replies", return_value={"original-message": "Away"}) as check:
+        with patch("campaigns.tasks.check_for_replies", return_value={"original-message": {"id": "ooo-1", "text": "Away"}}) as check:
             self.assertEqual(poll_gmail_for_replies(), "Detected 1 new replies.")
             self.campaign_lead.refresh_from_db()
             original_reply = self.campaign_lead.last_replied_at
@@ -129,4 +129,15 @@ class OutOfOfficeReplyTests(TestCase):
         self.assertIsNone(self.campaign_lead.ooo_resume_at)
         schedule.assert_called_once()
         classifier.assert_called_once()
-        check.assert_called_once()
+        self.assertEqual(check.call_count, 2)
+
+        classifier.return_value = {'category': 'UNSUBSCRIBE'}
+        with patch('campaigns.tasks.check_for_replies', return_value={
+            'original-message': {'id': 'reply-2', 'text': 'Unsubscribe me'},
+        }):
+            self.assertEqual(poll_gmail_for_replies(), 'Detected 1 new replies.')
+        self.lead.refresh_from_db()
+        self.assertTrue(self.lead.global_unsubscribe)
+        self.campaign_lead.refresh_from_db()
+        self.assertEqual(self.campaign_lead.processed_reply_ids, ['ooo-1', 'reply-2'])
+        schedule.assert_called_once()

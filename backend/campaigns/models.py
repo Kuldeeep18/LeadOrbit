@@ -158,6 +158,7 @@ class CampaignLead(TenantModel):
     next_execution_time = models.DateTimeField(null=True, blank=True)
     last_sent_message_id = models.CharField(max_length=255, null=True, blank=True)
     sent_message_ids = models.JSONField(default=list, blank=True)
+    processed_reply_ids = models.JSONField(default=list, blank=True)
     gmail_thread_id = models.CharField(max_length=255, blank=True, default='')
     gmail_references = models.JSONField(default=list, blank=True)
     gmail_thread_subject = models.TextField(blank=True, default='')

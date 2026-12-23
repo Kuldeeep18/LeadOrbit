@@ -1231,7 +1231,6 @@ def poll_gmail_for_replies():
         Q(last_sent_message_id__isnull=False) | ~Q(sent_message_ids=[]),
         status__in=['ACTIVE', 'ENROLLED', 'FINISHED'],
         campaign__connected_account__provider='GOOGLE',
-        last_replied_at__isnull=True,
     ).select_related('campaign__connected_account', 'lead')
 
     account_map = {}
@@ -1248,7 +1247,7 @@ def poll_gmail_for_replies():
         msg_ids = [mid for cl in leads for mid in cl.message_ids()]
 
         try:
-            replies = check_for_replies(account, msg_ids)
+            replies = check_for_replies(account, msg_ids, include_identity=True)
         except Exception as e:
             logger.error(f"Failed to poll replies for {account.email_address}: {e}")
             continue
@@ -1261,14 +1260,26 @@ def poll_gmail_for_replies():
                 with transaction.atomic():
                     # Recheck under a row lock: overlapping polls may have fetched the same reply.
                     current = CampaignLead.objects.select_for_update().filter(
-                        pk=clead.pk, last_replied_at__isnull=True,
+                        pk=clead.pk,
                         status__in=['ACTIVE', 'ENROLLED', 'FINISHED'],
                     ).first()
                     if current is None:
                         continue
+                    # The same inbound message may appear under several sent IDs.
+                    reply = replies[matched]
+                    if isinstance(reply, dict):
+                        reply_id, reply_text = reply['id'], reply['text']
+                    else:
+                        # Compatibility for callers returning the legacy snippet shape.
+                        reply_text = reply
+                        reply_id = 'legacy:' + hashlib.sha256(reply_text.encode()).hexdigest()
+                    if reply_id in current.processed_reply_ids:
+                        continue
                     _handle_detected_campaign_reply(
-                        current, now=detected_at, reply_text=replies[matched],
+                        current, now=detected_at, reply_text=reply_text,
                     )
+                    current.processed_reply_ids = [*current.processed_reply_ids, reply_id]
+                    current.save(update_fields=['processed_reply_ids'])
                 total_replies += 1
                 logger.info(
                     "Reply detected for %s in campaign %s",
