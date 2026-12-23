@@ -1,3 +1,4 @@
+import idna
 import re
 from celery import shared_task
 from django.conf import settings
@@ -51,6 +52,18 @@ def _extract_custom_variables(row):
     return custom_variables
 
 
+def _canonical_domain(value):
+    """Normalize a domain and convert internationalized labels to IDNA ASCII."""
+    domain = (value or '').strip()
+    if domain.startswith('[') and domain.endswith(']'):
+        return domain.lower()
+    domain = normalize_domain(domain)
+    try:
+        return idna.encode(domain, uts46=True, transitional=False).decode('ascii')
+    except idna.IDNAError:
+        return ''
+
+
 def _mapped_rows(file_contents, fields):
     reader = read_csv(file_contents)
     headers = next(reader)
@@ -96,10 +109,10 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None, column_ma
     total_rows = 0
     seen_emails = set()
     blocked_domains = {
-        normalize_domain(domain)
+        _canonical_domain(domain)
         for domain in BlockedDomain.objects.filter(organization=org)
         .values_list('domain', flat=True)
-    }
+    } - {''}
 
     for row_number, (normalized_row, custom_variables) in enumerate(rows, start=2):
         total_rows += 1
@@ -137,7 +150,17 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None, column_ma
             continue
 
         if blocked_domains:
-            domain_parts = normalize_domain(email.rsplit('@', 1)[1]).split('.')
+            email_domain = _canonical_domain(email.rsplit('@', 1)[1])
+            if not email_domain:
+                failed_count += 1
+                error_log.append({
+                    'row': row_number,
+                    'email': email,
+                    'error': 'Invalid email format',
+                    'data': normalized_row,
+                })
+                continue
+            domain_parts = email_domain.split('.')
             if any(
                 '.'.join(domain_parts[i:]) in blocked_domains
                 for i in range(len(domain_parts) - 1)

@@ -245,6 +245,162 @@ class LeadImportTests(APITestCase):
         self.assertEqual(job.failed_count, 2)
         self.assertEqual([entry['error'] for entry in job.error_log], ['Blocked domain', 'Blocked domain'])
 
+    def test_blocked_punycode_domain_rejects_unicode_email_domain(self):
+        self._block_domain('xn--bcher-kva.de')
+        job = self._make_job('blocked-punycode-unicode.csv')
+        csv_data = (
+            'email,first_name\n'
+            'user@bücher.de,Unicode\n'
+        )
+
+        import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+        self.assertFalse(
+            Lead.objects.filter(organization=self.organization, email__iexact='user@bücher.de').exists()
+        )
+        job.refresh_from_db()
+        self.assertEqual(job.total_rows, 1)
+        self.assertEqual(job.imported_count, 0)
+        self.assertEqual(job.failed_count, 1)
+        self.assertEqual(len(job.error_log), 1)
+        self.assertEqual(job.error_log[0]['email'], 'user@bücher.de')
+        self.assertEqual(job.error_log[0]['error'], 'Blocked domain')
+
+    def test_blocked_punycode_domain_rejects_unicode_subdomains(self):
+        self._block_domain('xn--bcher-kva.de')
+        job = self._make_job('blocked-punycode-unicode-subdomains.csv')
+        csv_data = (
+            'email,first_name\n'
+            'user@mail.bücher.de,Sub\n'
+            'user@deep.nested.bücher.de,Nested\n'
+        )
+
+        import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+        self.assertEqual(Lead.objects.filter(organization=self.organization).count(), 0)
+        job.refresh_from_db()
+        self.assertEqual(job.total_rows, 2)
+        self.assertEqual(job.imported_count, 0)
+        self.assertEqual(job.failed_count, 2)
+        self.assertEqual([entry['error'] for entry in job.error_log], ['Blocked domain', 'Blocked domain'])
+
+    def test_unicode_and_punycode_domains_block_consistently_and_allow_unrelated_domains(self):
+        self._block_domain('xn--bcher-kva.de')
+        job = self._make_job('blocked-punycode-consistency.csv')
+        csv_data = (
+            'email,first_name\n'
+            'unicode@bücher.de,Unicode\n'
+            'punycode@xn--bcher-kva.de,Punycode\n'
+            'unicode-sub@shop.bücher.de,Unicode Sub\n'
+            'punycode-sub@shop.xn--bcher-kva.de,Punycode Sub\n'
+            'unicode-boundary@notbücher.de,Unicode Boundary\n'
+            'ascii-boundary@notxn--bcher-kva.de,Ascii Boundary\n'
+        )
+
+        import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+        allowed = Lead.objects.filter(organization=self.organization).order_by('email')
+        self.assertEqual(
+            list(allowed.values_list('email', 'first_name')),
+            [
+                ('ascii-boundary@notxn--bcher-kva.de', 'Ascii Boundary'),
+                ('unicode-boundary@notbücher.de', 'Unicode Boundary'),
+            ],
+        )
+        job.refresh_from_db()
+        self.assertEqual(job.total_rows, 6)
+        self.assertEqual(job.imported_count, 2)
+        self.assertEqual(job.failed_count, 4)
+        self.assertEqual(
+            [entry['email'] for entry in job.error_log],
+            [
+                'unicode@bücher.de',
+                'punycode@xn--bcher-kva.de',
+                'unicode-sub@shop.bücher.de',
+                'punycode-sub@shop.xn--bcher-kva.de',
+            ],
+        )
+        self.assertEqual([entry['error'] for entry in job.error_log], ['Blocked domain'] * 4)
+
+    def test_blocked_idna2008_domain_distinguishes_sharp_s_from_ss(self):
+        self._block_domain('xn--strae-oqa.de')
+        job = self._make_job('blocked-idna2008.csv')
+        csv_data = (
+            'email,first_name\n'
+            'user@straße.de,Blocked\n'
+            'user@strasse.de,Allowed\n'
+        )
+
+        import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+        self.assertEqual(
+            list(
+                Lead.objects.filter(organization=self.organization)
+                .values_list('email', 'first_name')
+            ),
+            [('user@strasse.de', 'Allowed')],
+        )
+        job.refresh_from_db()
+        self.assertEqual(job.total_rows, 2)
+        self.assertEqual(job.imported_count, 1)
+        self.assertEqual(job.failed_count, 1)
+        self.assertEqual(len(job.error_log), 1)
+        self.assertEqual(job.error_log[0]['email'], 'user@straße.de')
+        self.assertEqual(job.error_log[0]['error'], 'Blocked domain')
+
+    def test_address_literals_remain_importable_with_blocked_domains(self):
+        self._block_domain('example.com')
+        job = self._make_job('address-literals.csv')
+        csv_data = (
+            'email,first_name\n'
+            'literal4@[127.0.0.1],IPv4\n'
+            'literal6@[2001:db8::1],IPv6\n'
+        )
+
+        import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+        self.assertEqual(
+            list(
+                Lead.objects.filter(organization=self.organization)
+                .order_by('email')
+                .values_list('email', 'first_name')
+            ),
+            [
+                ('literal4@[127.0.0.1]', 'IPv4'),
+                ('literal6@[2001:db8::1]', 'IPv6'),
+            ],
+        )
+        job.refresh_from_db()
+        self.assertEqual(job.total_rows, 2)
+        self.assertEqual(job.imported_count, 2)
+        self.assertEqual(job.failed_count, 0)
+        self.assertEqual(job.error_log, [])
+
+    def test_invalid_idna_domain_is_rejected_without_aborting_import(self):
+        self._block_domain('example.com')
+        job = self._make_job('invalid-idna.csv')
+        invalid_email = f"user@{'a' * 60}ü.de"
+        csv_data = (
+            'email,first_name\n'
+            f'{invalid_email},Invalid\n'
+            'allowed@safe.test,Allowed\n'
+        )
+
+        import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+        allowed = Lead.objects.filter(organization=self.organization)
+        self.assertEqual(
+            list(allowed.values_list('email', 'first_name')),
+            [('allowed@safe.test', 'Allowed')],
+        )
+        job.refresh_from_db()
+        self.assertEqual(job.total_rows, 2)
+        self.assertEqual(job.imported_count, 1)
+        self.assertEqual(job.failed_count, 1)
+        self.assertEqual(len(job.error_log), 1)
+        self.assertEqual(job.error_log[0]['email'], invalid_email)
+        self.assertEqual(job.error_log[0]['error'], 'Invalid email format')
+
     def test_blocked_domain_does_not_match_partial_domain_suffix(self):
         self._block_domain('example.com')
         job = self._make_job('blocked-boundary.csv')
