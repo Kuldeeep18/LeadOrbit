@@ -18,7 +18,7 @@ from django.db import transaction
 from django.db.models import Exists, F, OuterRef, Q
 from django.utils import timezone
 
-from .ai import analyze_reply, classify_reply, personalize_email
+from .ai import analyze_reply, _fallback_classify_reply, personalize_email
 from .email_rendering import plain_text_to_html
 from .gmail_service import (
     build_unsubscribe_url,
@@ -641,8 +641,9 @@ def _handle_detected_campaign_reply(clead, now=None, reply_text=''):
         return
 
     if reply_text:
-        org = getattr(clead, 'organization', None)
-        reply_label = classify_reply(reply_text, organization=org)
+        from .ai import VALID_REPLY_CLASSIFICATIONS, _fallback_classify_reply
+        category = classification.get('category')
+        reply_label = category if category in VALID_REPLY_CLASSIFICATIONS else _fallback_classify_reply(reply_text)
         clead.reply_classification = reply_label
         update_fields.append('reply_classification')
         if reply_label == 'UNSUBSCRIBE' and not clead.lead.global_unsubscribe:
@@ -1230,6 +1231,7 @@ def poll_gmail_for_replies():
         Q(last_sent_message_id__isnull=False) | ~Q(sent_message_ids=[]),
         status__in=['ACTIVE', 'ENROLLED', 'FINISHED'],
         campaign__connected_account__provider='GOOGLE',
+        last_replied_at__isnull=True,
     ).select_related('campaign__connected_account', 'lead')
 
     account_map = {}
@@ -1256,11 +1258,17 @@ def poll_gmail_for_replies():
             matched = next((mid for mid in reversed(clead.message_ids()) if mid in replies), None)
             if matched is not None:
                 detected_at = timezone.now()
-                _handle_detected_campaign_reply(
-                    clead,
-                    now=detected_at,
-                    reply_text=replies[matched],
-                )
+                with transaction.atomic():
+                    # Recheck under a row lock: overlapping polls may have fetched the same reply.
+                    current = CampaignLead.objects.select_for_update().filter(
+                        pk=clead.pk, last_replied_at__isnull=True,
+                        status__in=['ACTIVE', 'ENROLLED', 'FINISHED'],
+                    ).first()
+                    if current is None:
+                        continue
+                    _handle_detected_campaign_reply(
+                        current, now=detected_at, reply_text=replies[matched],
+                    )
                 total_replies += 1
                 logger.info(
                     "Reply detected for %s in campaign %s",

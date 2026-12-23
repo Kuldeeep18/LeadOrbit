@@ -1916,6 +1916,18 @@ class CampaignWorkflowTests(APITestCase):
         self.assertEqual(campaign_lead.next_execution_time, scheduled_at)
         self.assertIsNotNone(campaign_lead.last_replied_at)
 
+        original_reply = campaign_lead.last_replied_at
+        with patch('campaigns.tasks.check_for_replies', return_value={message_id: 'replied'}) as check, patch(
+            'campaigns.tasks.analyze_reply',
+        ) as classify:
+            self.assertEqual(poll_gmail_for_replies(), 'Detected 0 new replies.')
+        check.assert_not_called()
+        classify.assert_not_called()
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.last_replied_at, original_reply)
+        self.assertEqual(campaign_lead.next_execution_time, scheduled_at)
+
+
     def test_email_webhook_respects_stop_on_reply_true(self):
         campaign_lead, _, _ = self._create_reply_setting_case(
             'Webhook stops on reply',

@@ -98,3 +98,35 @@ class OutOfOfficeReplyTests(TestCase):
         self.assertEqual(self.campaign_lead.status, "REPLIED")
         self.assertIsNone(self.campaign_lead.ooo_resume_at)
         schedule.assert_not_called()
+
+
+    @override_settings(ENABLE_AUTO_REPLY_DETECTION=True)
+    @patch("campaigns.tasks.analyze_reply", return_value={"category": "OUT_OF_OFFICE"})
+    @patch("campaigns.tasks.resume_ooo_paused_lead.apply_async")
+    def test_resumed_ooo_reply_is_not_processed_again(self, schedule, classifier):
+        from campaigns.models import ConnectedEmailAccount
+        from campaigns.tasks import poll_gmail_for_replies
+
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization, email_address="sender@example.test",
+            provider="GOOGLE",
+        )
+        self.campaign.connected_account = account
+        self.campaign.save(update_fields=["connected_account"])
+        self.campaign_lead.last_sent_message_id = "original-message"
+        self.campaign_lead.save(update_fields=["last_sent_message_id"])
+        with patch("campaigns.tasks.check_for_replies", return_value={"original-message": "Away"}) as check:
+            self.assertEqual(poll_gmail_for_replies(), "Detected 1 new replies.")
+            self.campaign_lead.refresh_from_db()
+            original_reply = self.campaign_lead.last_replied_at
+            resume_ooo_paused_lead.run(
+                str(self.campaign_lead.pk), self.campaign_lead.ooo_resume_at.isoformat(),
+            )
+            self.assertEqual(poll_gmail_for_replies(), "Detected 0 new replies.")
+        self.campaign_lead.refresh_from_db()
+        self.assertEqual(self.campaign_lead.status, "ACTIVE")
+        self.assertEqual(self.campaign_lead.last_replied_at, original_reply)
+        self.assertIsNone(self.campaign_lead.ooo_resume_at)
+        schedule.assert_called_once()
+        classifier.assert_called_once()
+        check.assert_called_once()
