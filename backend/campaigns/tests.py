@@ -4252,6 +4252,87 @@ class EmailTemplateUseEndpointTests(APITestCase):
         self.assertEqual(self.template.usage_count, 3)
 
 
+class EmailTemplateRBACTests(APITestCase):
+    def setUp(self):
+        from campaigns.models import EmailTemplate
+
+        self.org = Organization.objects.create(name='Template RBAC Org')
+        self.member = User.objects.create_user(
+            email='member@tplrbac.test', password='testpass123',
+            organization=self.org, role='MEMBER', is_email_verified=True,
+        )
+        self.manager = User.objects.create_user(
+            email='manager@tplrbac.test', password='testpass123',
+            organization=self.org, role='MANAGER', is_email_verified=True,
+        )
+        self.admin = User.objects.create_user(
+            email='admin@tplrbac.test', password='testpass123',
+            organization=self.org, role='ADMIN', is_email_verified=True,
+        )
+        self.template = EmailTemplate.objects.create(
+            organization=self.org, name='Shared Intro', subject='Hi', body='Body', usage_count=1,
+        )
+        self.EmailTemplate = EmailTemplate
+
+    def test_member_can_read_and_use_but_cannot_write(self):
+        self.client.force_authenticate(user=self.member)
+        self.assertEqual(self.client.get('/api/v1/email-templates/').status_code, 200)
+        self.assertEqual(
+            self.client.get(f'/api/v1/email-templates/{self.template.id}/').status_code, 200
+        )
+        self.assertEqual(
+            self.client.post(f'/api/v1/email-templates/{self.template.id}/use/').status_code, 200
+        )
+
+        create_res = self.client.post(
+            '/api/v1/email-templates/',
+            {'name': 'Sneaky', 'subject': 'S', 'body': 'B'},
+            format='json',
+        )
+        self.assertEqual(create_res.status_code, 403)
+        put_res = self.client.put(
+            f'/api/v1/email-templates/{self.template.id}/',
+            {'name': 'Edited', 'subject': 'S', 'body': 'B'},
+            format='json',
+        )
+        self.assertEqual(put_res.status_code, 403)
+        patch_res = self.client.patch(
+            f'/api/v1/email-templates/{self.template.id}/',
+            {'name': 'Patched'},
+            format='json',
+        )
+        self.assertEqual(patch_res.status_code, 403)
+        delete_res = self.client.delete(f'/api/v1/email-templates/{self.template.id}/')
+        self.assertEqual(delete_res.status_code, 403)
+        self.assertTrue(self.EmailTemplate.objects.filter(pk=self.template.pk).exists())
+
+    def test_manager_and_admin_can_manage_templates(self):
+        for role_name, user in (('manager', self.manager), ('admin', self.admin)):
+            with self.subTest(role=role_name):
+                self.client.force_authenticate(user=user)
+                create_res = self.client.post(
+                    '/api/v1/email-templates/',
+                    {'name': f'{role_name} tpl', 'subject': 'S', 'body': 'B'},
+                    format='json',
+                )
+                self.assertEqual(create_res.status_code, 201)
+                tpl_id = create_res.data['id']
+                put_res = self.client.put(
+                    f'/api/v1/email-templates/{tpl_id}/',
+                    {'name': f'{role_name} put', 'subject': 'S2', 'body': 'B2'},
+                    format='json',
+                )
+                self.assertEqual(put_res.status_code, 200)
+                patch_res = self.client.patch(
+                    f'/api/v1/email-templates/{tpl_id}/',
+                    {'name': f'{role_name} patched'},
+                    format='json',
+                )
+                self.assertEqual(patch_res.status_code, 200)
+                delete_res = self.client.delete(f'/api/v1/email-templates/{tpl_id}/')
+                self.assertEqual(delete_res.status_code, 204)
+
+
 class SequenceStepCreateTests(APITestCase):
     def setUp(self):
         self.organization = Organization.objects.create(name='Sequence Org')
