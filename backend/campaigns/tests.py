@@ -3614,8 +3614,9 @@ class ReplyAnalyzerTests(APITestCase):
     def test_handle_detected_reply_persists_classification_and_unsubscribes(self):
         from unittest.mock import patch
         from campaigns.tasks import _handle_detected_campaign_reply
-        with patch('campaigns.tasks.classify_reply', return_value='UNSUBSCRIBE'):
+        with patch('campaigns.tasks.analyze_reply', return_value={'category': 'UNSUBSCRIBE'}) as analyze:
             _handle_detected_campaign_reply(self.clead, reply_text='Please unsubscribe me immediately.')
+        analyze.assert_called_once_with('Please unsubscribe me immediately.', self.clead.organization)
         self.clead.refresh_from_db()
         self.lead.refresh_from_db()
         self.assertEqual(self.clead.reply_classification, 'UNSUBSCRIBE')
