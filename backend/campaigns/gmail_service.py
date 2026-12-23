@@ -5,6 +5,7 @@ Handles: token refresh, message composition (MIME), sending via Gmail API,
 and inbox polling for reply detection.
 """
 import base64
+from datetime import timezone as dt_timezone
 import logging
 import re
 from email import policy
@@ -19,7 +20,7 @@ from googleapiclient.discovery import build
 
 from .email_rendering import (
     TEST_HEADER, TEST_MESSAGE_ID_MARKER, build_email_bodies,
-    is_test_message_id, is_test_subject,
+    is_test_message_id, is_test_subject, sanitize_header_value,
 )
 
 logger = logging.getLogger(__name__)
@@ -80,7 +81,10 @@ def _get_credentials(account):
         account.access_token = creds.token
         if creds.expiry:
             from django.utils import timezone
-            account.token_expiry = creds.expiry
+            expiry = creds.expiry
+            if timezone.is_naive(expiry):
+                expiry = timezone.make_aware(expiry, dt_timezone.utc)
+            account.token_expiry = expiry
         account.save(update_fields=['access_token', 'token_expiry'])
     return creds
 
@@ -216,10 +220,13 @@ def send_gmail(account, to_email, subject, body_html, unsubscribe_url=None, thre
     html_body, text_body = build_email_bodies(body_html, unsubscribe_url)
     service = _build_service(account)
 
+    safe_to_email = sanitize_header_value(to_email)
+    safe_subject = sanitize_header_value(subject)
+
     message = MIMEMultipart('alternative')
-    message['to'] = to_email
-    message['from'] = account.email_address
-    message['subject'] = subject
+    message['to'] = safe_to_email
+    message['from'] = sanitize_header_value(account.email_address)
+    message['subject'] = safe_subject
     message['Message-ID'] = make_msgid(
         domain=account.email_address.rsplit('@', 1)[-1],
         idstring=TEST_MESSAGE_ID_MARKER if is_test else None,
@@ -240,7 +247,7 @@ def send_gmail(account, to_email, subject, body_html, unsubscribe_url=None, thre
         body['threadId'] = thread_id
 
     sent = service.users().messages().send(userId='me', body=body).execute()
-    logger.info(f"Gmail sent → {to_email} | messageId={sent.get('id')}")
+    logger.info(f"Gmail sent → {safe_to_email} | messageId={sent.get('id')}")
     if return_metadata:
         return {
             'id': sent['id'],

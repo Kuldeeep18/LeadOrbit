@@ -1038,37 +1038,28 @@ class ClickTrackingView(APIView):
         return HttpResponse(html, content_type='text/html')
 
 
-def _validate_public_mail_host(host, port):
+def _validate_public_mail_host(host, port, *, require_resolution=True):
     """Reject loopback, private, link-local, and non-global hosts to prevent SSRF."""
-    import ipaddress
-    import socket
+    from .email_rendering import validate_public_mail_host
 
-    cleaned = (host or '').strip().lower().rstrip('.')
-    if not cleaned or cleaned in ('localhost', 'ip6-localhost') or cleaned.endswith(('.localhost', '.local', '.internal')):
-        raise ValueError('Unsafe or private mail host is not allowed.')
+    validate_public_mail_host(host, port, require_resolution=require_resolution)
 
-    try:
-        ip_obj = ipaddress.ip_address(cleaned.strip('[]'))
-        if not ip_obj.is_global:
-            raise ValueError('Unsafe or private mail host is not allowed.')
-        return
-    except ValueError as exc:
-        if 'Unsafe or private' in str(exc):
-            raise
 
-    try:
-        addr_info = socket.getaddrinfo(cleaned, port, type=socket.SOCK_STREAM)
-    except OSError:
-        raise ValueError('Could not resolve mail host.')
-
-    if not addr_info:
-        raise ValueError('Could not resolve mail host.')
-
-    for _, _, _, _, sockaddr in addr_info:
-        ip_str = sockaddr[0].split('%')[0]
-        ip_obj = ipaddress.ip_address(ip_str)
-        if not ip_obj.is_global:
-            raise ValueError('Unsafe or private mail host is not allowed.')
+def _parse_strict_bool(value, default):
+    """Parse boolean request parameters strictly without treating 'false' as truthy."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in ('true', '1', 'yes', 'on'):
+            return True
+        if normalized in ('false', '0', 'no', 'off'):
+            return False
+    raise ValueError('Invalid boolean flag value.')
 
 
 class ConnectedAccountTestConnectionView(APIView):
@@ -1087,8 +1078,21 @@ class ConnectedAccountTestConnectionView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        smtp_use_tls = bool(data.get('smtp_use_tls', True))
-        smtp_use_ssl = bool(data.get('smtp_use_ssl', False))
+        try:
+            smtp_use_tls = _parse_strict_bool(data.get('smtp_use_tls'), True)
+            smtp_use_ssl = _parse_strict_bool(data.get('smtp_use_ssl'), False)
+            imap_use_ssl = _parse_strict_bool(data.get('imap_use_ssl'), True)
+        except ValueError as exc:
+            return Response(
+                {'ok': False, 'detail': str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if smtp_use_tls and smtp_use_ssl:
+            return Response(
+                {'ok': False, 'detail': 'Choose either SMTP SSL or STARTTLS, not both.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         if not smtp_use_tls and not smtp_use_ssl:
             return Response(
                 {'ok': False, 'detail': 'SMTP must use TLS or SSL.'},
@@ -1132,7 +1136,7 @@ class ConnectedAccountTestConnectionView(APIView):
             imap_port=imap_port,
             imap_username=str(data.get('imap_username') or '').strip(),
             imap_password=str(data.get('imap_password') or ''),
-            imap_use_ssl=bool(data.get('imap_use_ssl', True)),
+            imap_use_ssl=imap_use_ssl,
         )
 
         try:

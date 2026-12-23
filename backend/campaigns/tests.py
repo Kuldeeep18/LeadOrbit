@@ -4434,3 +4434,166 @@ class ConnectedAccountRoleTests(APITestCase):
                 self.assertFalse(response.data['ok'])
                 self.assertNotIn(secret, str(response.data))
                 self.assertNotIn(secret, '\n'.join(logs.output))
+
+
+class MailboxCredentialAndTransportSecurityTests(APITestCase):
+    def setUp(self):
+        self.org = Organization.objects.create(name='Security Test Org')
+        self.user = User.objects.create_user(
+            email='sec-owner@example.test',
+            password='StrongPassword123!',
+            organization=self.org,
+            role=User.ROLE_MANAGER,
+            is_email_verified=True,
+        )
+        self.client.force_authenticate(self.user)
+
+    def test_invalid_token_logs_warning_and_never_double_encrypts(self):
+        from cryptography.fernet import Fernet
+        from campaigns.fields import decrypt_mailbox_credential, encrypt_mailbox_credential
+
+        other_fernet = Fernet(Fernet.generate_key())
+        foreign_token = other_fernet.encrypt(b'super-secret-mailbox-pass').decode('utf-8')
+        foreign_ciphertext = f'enc::{foreign_token}'
+        with self.assertLogs('campaigns.fields', level='WARNING') as logs:
+            decrypted = decrypt_mailbox_credential(foreign_ciphertext)
+            encrypted_again = encrypt_mailbox_credential(decrypted)
+
+        self.assertEqual(decrypted, foreign_ciphertext)
+        self.assertEqual(encrypted_again, foreign_ciphertext)
+        log_text = '\n'.join(logs.output)
+        self.assertIn('Failed to decrypt mailbox credential', log_text)
+        self.assertIn('Refusing to re-encrypt already-encrypted mailbox credential', log_text)
+        self.assertNotIn('super-secret-mailbox-pass', log_text)
+        self.assertNotIn(foreign_token, log_text)
+
+    def test_connected_accounts_post_rejects_private_smtp_and_imap_hosts(self):
+        base_payload = {
+            'email_address': 'mailbox@example.test',
+            'smtp_host': 'smtp.example.test',
+            'smtp_port': 587,
+            'smtp_password': 'smtp-password',
+            'imap_host': 'imap.example.test',
+            'imap_port': 993,
+            'imap_password': 'imap-password',
+        }
+        for unsafe in ('127.0.0.1', '169.254.169.254', '10.0.0.5', 'localhost', 'mail.internal'):
+            with self.subTest(field='smtp_host', host=unsafe):
+                res = self.client.post(
+                    '/api/v1/connected-accounts/',
+                    {**base_payload, 'smtp_host': unsafe},
+                    format='json',
+                )
+                self.assertEqual(res.status_code, 400)
+                self.assertIn('smtp_host', res.data)
+
+            with self.subTest(field='imap_host', host=unsafe):
+                res = self.client.post(
+                    '/api/v1/connected-accounts/',
+                    {**base_payload, 'imap_host': unsafe},
+                    format='json',
+                )
+                self.assertEqual(res.status_code, 400)
+                self.assertIn('imap_host', res.data)
+
+    def test_test_connection_parses_booleans_strictly_and_rejects_tls_ssl_conflict(self):
+        with patch('campaigns.views._validate_public_mail_host', return_value=None):
+            res_both = self.client.post(
+                '/api/v1/connected-accounts/test-connection/',
+                {
+                    'smtp_host': 'smtp.example.com',
+                    'smtp_use_tls': True,
+                    'smtp_use_ssl': True,
+                },
+                format='json',
+            )
+            self.assertEqual(res_both.status_code, 400)
+            self.assertIn('not both', res_both.data['detail'])
+
+            # String "false" for both must be treated as False, not truthy
+            res_neither = self.client.post(
+                '/api/v1/connected-accounts/test-connection/',
+                {
+                    'smtp_host': 'smtp.example.com',
+                    'smtp_use_tls': 'false',
+                    'smtp_use_ssl': 'false',
+                },
+                format='json',
+            )
+            self.assertEqual(res_neither.status_code, 400)
+            self.assertIn('TLS or SSL', res_neither.data['detail'])
+
+    def test_gmail_get_credentials_makes_naive_expiry_timezone_aware(self):
+        from unittest.mock import MagicMock
+        from campaigns.gmail_service import _get_credentials
+
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.org,
+            connected_by=self.user,
+            provider='GMAIL',
+            email_address='gmail@example.test',
+            access_token='old-tok',
+            refresh_token='ref-tok',
+        )
+        fake_creds = MagicMock()
+        fake_creds.expired = True
+        fake_creds.refresh_token = 'ref-tok'
+        fake_creds.token = 'new-tok'
+        fake_creds.expiry = datetime(2026, 12, 25, 12, 0, 0)  # naive UTC datetime
+
+        with patch('campaigns.gmail_service.Credentials', return_value=fake_creds):
+            _get_credentials(account)
+
+        account.refresh_from_db()
+        self.assertIsNotNone(account.token_expiry)
+        self.assertFalse(timezone.is_naive(account.token_expiry))
+
+    def test_send_gmail_and_send_smtp_strip_header_control_chars(self):
+        import base64
+        from email import policy
+        from email.parser import BytesParser
+        from unittest.mock import MagicMock
+
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.org,
+            connected_by=self.user,
+            provider='CUSTOM',
+            email_address='sender@example.test',
+            smtp_host='smtp.example.test',
+            smtp_port=587,
+        )
+
+        # Gmail API path
+        fake_service = MagicMock()
+        fake_service.users.return_value.messages.return_value.send.return_value.execute.return_value = {'id': 'g-1'}
+        with patch('campaigns.gmail_service._build_service', return_value=fake_service):
+            from campaigns.gmail_service import send_gmail
+            send_gmail(
+                account,
+                'victim@example.test\r\nBcc: evil@attacker.test',
+                'Hello\r\nX-Injected: bad',
+                '<p>Hi</p>',
+            )
+        sent_raw = fake_service.users.return_value.messages.return_value.send.call_args.kwargs['body']['raw']
+        parsed_gmail = BytesParser(policy=policy.default).parsebytes(base64.urlsafe_b64decode(sent_raw))
+        self.assertNotIn('\r', parsed_gmail['to'])
+        self.assertNotIn('\n', parsed_gmail['to'])
+        self.assertNotIn('\r', parsed_gmail['subject'])
+        self.assertNotIn('\n', parsed_gmail['subject'])
+
+        # SMTP path
+        fake_smtp = MagicMock()
+        with patch('campaigns.mailbox_service._connect_smtp', return_value=fake_smtp):
+            from campaigns.mailbox_service import send_smtp_email
+            send_smtp_email(
+                account,
+                'victim@example.test\nBcc: evil@attacker.test',
+                'Subject\r\nInjected: 1',
+                '<p>Hi</p>',
+            )
+        raw_smtp = fake_smtp.sendmail.call_args.args[2]
+        parsed_smtp = BytesParser(policy=policy.default).parsebytes(raw_smtp.encode('utf-8'))
+        self.assertNotIn('\r', parsed_smtp['To'])
+        self.assertNotIn('\n', parsed_smtp['To'])
+        self.assertNotIn('\r', parsed_smtp['Subject'])
+        self.assertNotIn('\n', parsed_smtp['Subject'])
