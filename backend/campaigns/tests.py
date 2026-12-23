@@ -4434,3 +4434,73 @@ class ConnectedAccountRoleTests(APITestCase):
                 self.assertFalse(response.data['ok'])
                 self.assertNotIn(secret, str(response.data))
                 self.assertNotIn(secret, '\n'.join(logs.output))
+
+
+class SequenceIdentityTests(APITestCase):
+    def setUp(self):
+        self.org = Organization.objects.create(name='Sequence identity')
+        self.user = User.objects.create_user(
+            email='sequence-owner@example.test', password='StrongPass123!',
+            organization=self.org, role='ADMIN',
+        )
+        self.client.force_authenticate(self.user)
+        self.campaign = Campaign.objects.create(
+            organization=self.org, name='Sequence', status='ACTIVE',
+        )
+        self.steps = [SequenceStep.objects.create(
+            organization=self.org, campaign=self.campaign, step_order=i,
+            channel_type='EMAIL', template_subject=f'Step {i}',
+        ) for i in (1, 2)]
+        lead = Lead.objects.create(organization=self.org, email='sequence@example.test')
+        self.enrollment = CampaignLead.objects.create(
+            organization=self.org, campaign=self.campaign, lead=lead,
+            current_step=self.steps[1], status='ACTIVE',
+            next_execution_time=timezone.now(),
+        )
+        self.url = f'/api/v1/campaigns/{self.campaign.pk}/'
+
+    def payload(self, step):
+        return {'id': str(step.pk), 'type': 'EMAIL', 'subject': 'Edited'}
+
+    def test_edit_append_and_reorder_preserve_current_step(self):
+        first, second = map(self.payload, self.steps)
+        scheduled = self.enrollment.next_execution_time
+        for steps in ([first, second], [first, second, {'id': None, 'type': 'WAIT'}]):
+            response = self.client.patch(self.url, {'steps': steps}, format='json')
+            self.assertEqual(response.status_code, 200, response.data)
+            self.enrollment.refresh_from_db()
+            self.assertEqual(self.enrollment.current_step_id, self.steps[1].pk)
+            self.assertEqual(self.enrollment.next_execution_time, scheduled)
+        third = response.data['steps'][2]
+        response = self.client.patch(self.url, {'steps': [second, first, third]}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.enrollment.refresh_from_db()
+        self.assertEqual(self.enrollment.current_step_id, self.steps[1].pk)
+        self.assertEqual(self.enrollment.current_step.step_order, 1)
+        self.assertEqual(self.enrollment.next_execution_time, scheduled)
+
+    def test_removed_current_step_does_not_restart(self):
+        response = self.client.patch(self.url, {'steps': [self.payload(self.steps[0])]}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.enrollment.refresh_from_db()
+        self.assertIsNone(self.enrollment.current_step_id)
+        self.assertEqual(self.enrollment.status, 'SKIPPED')
+        self.assertIsNone(self.enrollment.next_execution_time)
+
+    def test_legacy_payload_preserves_order_identity(self):
+        response = self.client.patch(self.url, {'steps': [{'type': 'EMAIL'}, {'type': 'EMAIL'}]}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.enrollment.refresh_from_db()
+        self.assertEqual(self.enrollment.current_step_id, self.steps[1].pk)
+
+    def test_invalid_ids_roll_back_campaign_update(self):
+        other = Campaign.objects.create(organization=self.org, name='Other')
+        foreign = SequenceStep.objects.create(
+            organization=self.org, campaign=other, step_order=1, channel_type='EMAIL',
+        )
+        for steps in ([self.payload(foreign)], [self.payload(self.steps[0])] * 2):
+            response = self.client.patch(self.url, {'name': 'Changed', 'steps': steps}, format='json')
+            self.assertEqual(response.status_code, 400, response.data)
+            self.campaign.refresh_from_db()
+            self.assertEqual(self.campaign.name, 'Sequence')
+            self.assertEqual(self.campaign.steps.count(), 2)
