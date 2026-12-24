@@ -106,7 +106,7 @@ Every eligible WOCS PR must have **`wocs`** and **exactly one** lowercase level 
 
 | Repository | Target Branch | Required CI Checks | Pre-Merge Label Gate Workflow | Community Automation |
 |---|---|---|---|---|
-| `Kuldeeep18/LeadOrbit` | `main` | `backend-tests`, `frontend-checks` | `.github/workflows/wocs-label-check.yml` | `.github/workflows/community_automation.yml` (star gate, `/assign`, 24h hold, 2/day cap, strict pre-merge label verification) |
-| `Kuldeeep18/Smart-Link-Intelligence` | `dev` | `CI` (`check (3.10)`, `check (3.13)`) | `.github/workflows/wocs-label-check.yml` | `.github/workflows/community-automation.yml` (`/assign`, 2/day cap, strict pre-merge label verification) |
+| `Kuldeeep18/LeadOrbit` | `main` | `backend-tests`, `frontend-checks` | `.github/workflows/wocs-label-check.yml` | `.github/workflows/community_automation.yml` (star gate, `/assign`, 24h hold, 2/day cap; **auto-merge disabled** — human maintainer review, labeling & merge) |
+| `Kuldeeep18/Smart-Link-Intelligence` | `dev` | `CI` (`check (3.10)`, `check (3.13)`) | `.github/workflows/wocs-label-check.yml` | `.github/workflows/community-automation.yml` (`/assign`, 2/day cap; **auto-merge disabled** — human maintainer review, labeling & merge) |
 | `Kuldeeep18/gitcompare` | `master` | `CI` (`Node 20`, `Node 22`) | `.github/workflows/wocs-label-check.yml` | Manual maintainer review & merge following this doc |
 | `Kuldeeep18/fullstack-audit-skill` | `main` | `tests` (`pytest`) | `.github/workflows/wocs-label-check.yml` | Manual maintainer review & merge following this doc |
