@@ -1,13 +1,14 @@
 import hmac
 from copy import deepcopy
 import logging
+import time
 import urllib.parse
 import uuid
 from datetime import timedelta
 from html import escape
 
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import OperationalError, connection, transaction
 from django.db.models import BooleanField, Count, ExpressionWrapper, F, Q
 from django.http import HttpResponseRedirect, HttpResponseBadRequest
 from django.shortcuts import get_object_or_404
@@ -204,32 +205,45 @@ class CampaignViewSet(viewsets.ModelViewSet):
 
         enrolled_count = 0
         if parsed_ids:
-            with transaction.atomic():
-                Campaign.objects.select_for_update().only('id').get(pk=campaign.pk)
-                leads = list(
-                    Lead.objects.filter(id__in=parsed_ids, organization=request.user.organization)
-                )
-                if leads:
-                    lead_ids_found = [lead.id for lead in leads]
-                    existing_ids = set(
-                        CampaignLead.objects.filter(
-                            campaign=campaign,
-                            lead_id__in=lead_ids_found,
-                        ).values_list('lead_id', flat=True)
-                    )
-                    new_enrollments = [
-                        CampaignLead(
-                            campaign=campaign,
-                            lead=lead,
-                            organization=request.user.organization,
+            max_attempts = 4 if connection.vendor == "sqlite" else 1
+            for attempt in range(max_attempts):
+                try:
+                    with transaction.atomic():
+                        Campaign.objects.select_for_update().only('id').get(pk=campaign.pk)
+                        leads = list(
+                            Lead.objects.filter(id__in=parsed_ids, organization=request.user.organization)
                         )
-                        for lead in leads
-                        if lead.id not in existing_ids
-                    ]
-                    if new_enrollments:
-                        CampaignLead.objects.bulk_create(new_enrollments, ignore_conflicts=True)
-                        _update_campaign_counters(campaign)
-                        enrolled_count = len(new_enrollments)
+                        if leads:
+                            lead_ids_found = [lead.id for lead in leads]
+                            existing_ids = set(
+                                CampaignLead.objects.filter(
+                                    campaign=campaign,
+                                    lead_id__in=lead_ids_found,
+                                ).values_list('lead_id', flat=True)
+                            )
+                            new_enrollments = [
+                                CampaignLead(
+                                    campaign=campaign,
+                                    lead=lead,
+                                    organization=request.user.organization,
+                                )
+                                for lead in leads
+                                if lead.id not in existing_ids
+                            ]
+                            if new_enrollments:
+                                CampaignLead.objects.bulk_create(new_enrollments, ignore_conflicts=True)
+                                _update_campaign_counters(campaign)
+                                enrolled_count = len(new_enrollments)
+                    break
+                except OperationalError as exc:
+                    if (
+                        connection.vendor == "sqlite"
+                        and "locked" in str(exc).lower()
+                        and attempt + 1 < max_attempts
+                    ):
+                        time.sleep(0.05 * (attempt + 1))
+                        continue
+                    raise
 
         campaign.refresh_from_db(fields=['leads_count'])
         return Response(
