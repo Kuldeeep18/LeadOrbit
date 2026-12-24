@@ -205,6 +205,7 @@ class CampaignViewSet(viewsets.ModelViewSet):
         enrolled_count = 0
         if parsed_ids:
             with transaction.atomic():
+                Campaign.objects.select_for_update().only('id').get(pk=campaign.pk)
                 leads = list(
                     Lead.objects.filter(id__in=parsed_ids, organization=request.user.organization)
                 )
@@ -230,6 +231,7 @@ class CampaignViewSet(viewsets.ModelViewSet):
                         _update_campaign_counters(campaign)
                         enrolled_count = len(new_enrollments)
 
+        campaign.refresh_from_db(fields=['leads_count'])
         return Response(
             {
                 "message": f"Successfully enrolled {enrolled_count} leads.",
