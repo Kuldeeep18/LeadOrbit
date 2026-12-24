@@ -106,6 +106,12 @@
             </nav>
 
             <section class="content-wrap">
+                <div id="analytics-error" class="alert alert-danger" hidden>
+                    <p role="alert" class="mb-2" id="analytics-error-message">Unable to load analytics or campaigns. Please try again.</p>
+                    <button id="analytics-retry" type="button" class="btn btn-sm btn-outline-danger">Retry</button>
+                </div>
+                <p id="analytics-loading" role="status" class="text-muted">Loading analytics…</p>
+                <div id="analytics-content" hidden>
                 <div class="kpi-grid mb-4">
                     <div class="kpi-card">
                         <div class="kpi-label">Leads Emailed</div>
@@ -136,10 +142,10 @@
                             <div class="title-meta">Pick a campaign and generate a focused analysis.</div>
                         </div>
                         <div class="d-flex flex-wrap align-items-center gap-2">
-                            <select class="form-select form-select-sm" id="campaign-select" aria-label="Select campaign">
+                            <select class="form-select form-select-sm" id="campaign-select" aria-label="Select campaign" disabled>
                                 <option value="">Loading campaigns...</option>
                             </select>
-                            <button class="btn btn-sm btn-primary" id="analyze-campaign-btn">
+                            <button class="btn btn-sm btn-primary" id="analyze-campaign-btn" disabled>
                                 Analyze Campaign
                             </button>
                         </div>
@@ -209,6 +215,7 @@
                         </div>
                     </div>
                 </div>
+                </div>
             </section>
         </main>
     </div>
@@ -219,11 +226,17 @@
         import { escapeHtml } from './main.js';
 
 
-        document.addEventListener('DOMContentLoaded', async () => {
+        document.addEventListener('DOMContentLoaded', () => {
             const timeRangeSelect = document.getElementById('time-range');
             const campaignSelect = document.getElementById('campaign-select');
             const analyzeBtn = document.getElementById('analyze-campaign-btn');
             const summaryEl = document.getElementById('campaign-analysis-summary');
+            const errorBanner = document.getElementById('analytics-error');
+            const retryButton = document.getElementById('analytics-retry');
+            const loadingStatus = document.getElementById('analytics-loading');
+            const analyticsContent = document.getElementById('analytics-content');
+            let loading = false;
+            let campaignsLoaded = false;
 
             let activityChart;
             let statusChart;
@@ -241,14 +254,12 @@
                     time_series: { labels: [], sent: [], opened: [], replied: [] },
                     campaign_stats: [], recent_activity: [],
                 };
-                try {
-                    const res = await fetchWithAuth(`/analytics/dashboard/?days=${days}`);
-                    if (res.ok) return { ...defaults, ...(await res.json()) };
-                } catch (e) { console.error(e); }
-                return defaults;
+                const res = await fetchWithAuth(`/analytics/dashboard/?days=${days}`);
+                if (!res.ok) throw new Error('Analytics request failed');
+                return { ...defaults, ...(await res.json()) };
             };
 
-            let data = await loadAnalytics(Number(timeRangeSelect.value || 30));
+            let data;
 
             // ── KPI cards (real data) ──
             const updateKPIs = () => {
@@ -260,7 +271,6 @@
                 document.getElementById('kpi-reply-rate').textContent = `${data.reply_rate || 0}% reply rate`;
                 document.getElementById('kpi-bounce-rate').textContent = `${data.bounce_rate || 0}% bounce rate`;
             };
-            updateKPIs();
 
             // ── Activity chart from real time-series ──
             const renderActivityChart = () => {
@@ -287,18 +297,13 @@
                     },
                 });
             };
-            renderActivityChart();
 
             const loadCampaigns = async () => {
-                try {
-                    const res = await fetchWithAuth('/campaigns/');
-                    if (!res.ok) return [];
-                    const payload = await res.json();
-                    return Array.isArray(payload) ? payload : [];
-                } catch (e) {
-                    console.error(e);
-                    return [];
-                }
+                const res = await fetchWithAuth('/campaigns/');
+                if (!res.ok) throw new Error('Campaigns request failed');
+                const payload = await res.json();
+                if (!Array.isArray(payload)) throw new Error('Invalid campaigns response');
+                return payload;
             };
 
             const renderStatusChart = (campaignList) => {
@@ -410,44 +415,22 @@
                 });
             };
             const renderCampaignSelector = (campaignList) => {
+                campaignSelect.replaceChildren();
+                document.getElementById('analytics-empty-state').classList.toggle('d-none', campaignList.length > 0);
+                document.querySelector('.campaign-inspector .row').classList.toggle('d-none', !campaignList.length);
 
-    campaignSelect.innerHTML = '';
+                const placeholder = document.createElement('option');
+                placeholder.value = '';
+                placeholder.textContent = campaignList.length ? 'Select a campaign' : 'No campaigns found';
+                campaignSelect.appendChild(placeholder);
 
-    if (!campaignList.length) {
-
-        const emptyState = document.getElementById('analytics-empty-state');
-        if (emptyState) {
-            emptyState.classList.remove('d-none');
-        }
-
-        const inspectorContent = document.querySelector('.campaign-inspector .row');
-        if (inspectorContent) {
-            inspectorContent.classList.add('d-none');
-        }
-
-        const opt = document.createElement('option');
-        opt.value = '';
-        opt.textContent = 'No campaigns found';
-        campaignSelect.appendChild(opt);
-
-        analyzeBtn.disabled = true;
-        return;
-    }
-
-    analyzeBtn.disabled = false;
-
-    const placeholder = document.createElement('option');
-    placeholder.value = '';
-    placeholder.textContent = 'Select a campaign';
-    campaignSelect.appendChild(placeholder);
-
-    campaignList.forEach(c => {
-        const opt = document.createElement('option');
-        opt.value = c.id;
-        opt.textContent = c.name;
-        campaignSelect.appendChild(opt);
-    });
-};
+                campaignList.forEach(c => {
+                    const opt = document.createElement('option');
+                    opt.value = c.id;
+                    opt.textContent = c.name;
+                    campaignSelect.appendChild(opt);
+                });
+            };
             const renderCampaignAnalysis = (campaign) => {
                 if (!campaign) {
                     summaryEl.textContent = 'Select a campaign to see details.';
@@ -498,19 +481,49 @@
                 });
             };
 
-            campaigns = await loadCampaigns();
-            renderStatusChart(campaigns);
-            renderCampaignPerformanceChart();
-            renderChannelChart(campaigns);
-            renderCampaignSelector(campaigns);
+            async function refreshAnalytics() {
+                if (loading) return;
+                loading = true;
+                errorBanner.hidden = true;
+                loadingStatus.hidden = false;
+                retryButton.disabled = true;
+                timeRangeSelect.disabled = true;
+                analyzeBtn.disabled = true;
+                campaignSelect.disabled = true;
+                analyticsContent.hidden = true;
 
-            timeRangeSelect.addEventListener('change', async () => {
-                const days = Number(timeRangeSelect.value || 30);
-                data = await loadAnalytics(days);
-                updateKPIs();
-                renderActivityChart();
-                renderCampaignPerformanceChart();
-            });
+                try {
+                    data = await loadAnalytics(Number(timeRangeSelect.value || 30));
+                    if (!campaignsLoaded) campaigns = await loadCampaigns();
+
+                    // Show the canvases before creating charts so Chart.js can measure them.
+                    analyticsContent.hidden = false;
+                    updateKPIs();
+                    renderActivityChart();
+                    renderCampaignPerformanceChart();
+                    if (!campaignsLoaded) {
+                        renderStatusChart(campaigns);
+                        renderChannelChart(campaigns);
+                        renderCampaignSelector(campaigns);
+                        campaignsLoaded = true;
+                    }
+                } catch (e) {
+                    console.error('Analytics load failed', e);
+                    analyticsContent.hidden = true;
+                    errorBanner.hidden = false;
+                } finally {
+                    loading = false;
+                    loadingStatus.hidden = true;
+                    retryButton.disabled = false;
+                    timeRangeSelect.disabled = false;
+                    campaignSelect.disabled = !campaignsLoaded || !campaigns.length;
+                    analyzeBtn.disabled = !campaignsLoaded || !campaigns.length;
+                }
+            }
+
+            retryButton.addEventListener('click', refreshAnalytics);
+            timeRangeSelect.addEventListener('change', refreshAnalytics);
+            void refreshAnalytics();
 
             analyzeBtn.addEventListener('click', async () => {
                 const selectedId = campaignSelect.value;

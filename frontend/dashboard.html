@@ -187,20 +187,21 @@
                             </li>
                         </ul>
                     </div>
-                    <ul class="list-group list-group-flush" id="activity-list" style="display: none;">
-                        <li class="list-group-item border-0 px-0 py-3 d-flex justify-content-between align-items-center">
-                            <div class="d-flex align-items-center">
-                                <div class="activity-icon rounded-circle d-flex align-items-center justify-content-center me-3">
+                    <ul class="list-group list-group-flush" id="activity-list" style="display: none;"></ul>
+                    <template id="activity-item-template">
+                        <li class="list-group-item border-0 px-0 py-3 d-flex flex-wrap gap-2 justify-content-between align-items-center">
+                            <div class="d-flex align-items-center flex-grow-1" style="min-width: 0;">
+                                <div class="activity-icon rounded-circle d-flex align-items-center justify-content-center me-3 flex-shrink-0">
                                     <i class="bi bi-stars" aria-hidden="true"></i>
                                 </div>
-                                <div>
-                                    <div class="fw-semibold" id="activity-title">Workspace ready</div>
-                                    <small class="text-muted" id="activity-detail">Start by importing leads and launching a sequence.</small>
+                                <div class="text-break" style="min-width: 0;">
+                                    <div class="fw-semibold activity-title"></div>
+                                    <small class="text-muted activity-detail"></small>
                                 </div>
                             </div>
-                            <small class="text-muted">Now</small>
+                            <small class="text-muted activity-time"></small>
                         </li>
-                    </ul>
+                    </template>
                 </div>
             </section>
         </main>
@@ -216,16 +217,61 @@
             const retryButton = document.getElementById('dashboard-retry');
             const skeletons = document.querySelectorAll('.skeleton-kpi, #chart-skeleton, #activity-skeletons');
             let loading = false;
+            let dashboardChart = null;
+
+            function renderActivity(data, hasData) {
+                const list = document.getElementById('activity-list');
+                const template = document.getElementById('activity-item-template');
+                const entries = Array.isArray(data.recent_activity) ? data.recent_activity : [];
+                const rows = document.createDocumentFragment();
+
+                function appendRow(title, detail, time) {
+                    const row = template.content.cloneNode(true);
+                    row.querySelector('.activity-title').textContent = title;
+                    row.querySelector('.activity-detail').textContent = detail;
+                    const timeLabel = row.querySelector('.activity-time');
+                    if (time) {
+                        const date = new Date(time);
+                        if (!Number.isNaN(date.getTime())) {
+                            const element = document.createElement('time');
+                            element.dateTime = date.toISOString();
+                            element.textContent = date.toLocaleString();
+                            timeLabel.appendChild(element);
+                        } else {
+                            timeLabel.textContent = 'Time unavailable';
+                        }
+                    }
+                    rows.appendChild(row);
+                }
+
+                if (entries.length) {
+                    entries.forEach(entry => {
+                        const type = String(entry.type || 'Activity').replace(/_/g, ' ');
+                        const title = type.charAt(0).toUpperCase() + type.slice(1);
+                        appendRow(title, entry.description || '', entry.time);
+                    });
+                } else if (hasData) {
+                    appendRow('Workspace active',
+                        `${Number(data.total_leads || 0).toLocaleString()} leads · ${Number(data.active_campaigns || 0).toLocaleString()} active campaigns · ${Number(data.emails_sent || 0).toLocaleString()} leads emailed`);
+                } else {
+                    appendRow('Workspace ready', 'Start by importing leads and launching a sequence.');
+                }
+
+                list.replaceChildren(rows);
+                list.style.display = 'block';
+            }
+
             async function loadDashboard() {
                 if (loading) return;
                 loading = true;
                 retryButton.disabled = true;
                 errorBanner.hidden = true;
                 skeletons.forEach(el => el.style.display = '');
+                document.querySelectorAll('.kpi-value-text, #chart-content, #chart-canvas-wrap, #activity-list')
+                    .forEach(el => el.style.display = 'none');
                 try {
-                const res = await fetchWithAuth('/analytics/dashboard/');
-                if (!res.ok) throw new Error('Dashboard request failed');
-                {
+                    const res = await fetchWithAuth('/analytics/dashboard/');
+                    if (!res.ok) throw new Error('Dashboard request failed');
                     const data = await res.json();
                     document.getElementById('total-leads-count').textContent = Number(data.total_leads || 0).toLocaleString();
                     document.getElementById('active-campaigns-count').textContent = Number(data.active_campaigns || 0).toLocaleString();
@@ -243,11 +289,16 @@
                         || Number(data.emails_sent || 0) > 0;
                     const ts = data.time_series || {};
 
+                    if (dashboardChart) {
+                        dashboardChart.destroy();
+                        dashboardChart = null;
+                    }
+
                     if (hasData && window.Chart && Array.isArray(ts.labels)) {
                         document.getElementById('chart-canvas-wrap').style.display = 'block';
                         const labels = ts.labels.map(iso => new Date(iso + 'T00:00:00')
                             .toLocaleDateString('en-US', { month: 'short', day: 'numeric' }));
-                        new Chart(document.getElementById('dashboard-chart'), {
+                        dashboardChart = new Chart(document.getElementById('dashboard-chart'), {
                             type: 'line',
                             data: {
                                 labels,
@@ -269,27 +320,17 @@
                         if (chartContent) chartContent.style.display = 'flex';
                     }
 
-                    if (hasData) {
-                        document.getElementById('activity-title').textContent = 'Workspace active';
-                        document.getElementById('activity-detail').textContent =
-                            `${Number(data.total_leads || 0).toLocaleString()} leads · ${Number(data.active_campaigns || 0).toLocaleString()} active campaigns · ${Number(data.emails_sent || 0).toLocaleString()} leads emailed`;
-                    }
-
-                    const actSkeletons = document.getElementById('activity-skeletons');
-                    if (actSkeletons) actSkeletons.style.display = 'none';
-                    const actList = document.getElementById('activity-list');
-                    if (actList) actList.style.display = 'block';
+                    renderActivity(data, hasData);
+                } catch (e) {
+                    console.error('Dashboard fetch error', e);
+                    document.querySelectorAll('.kpi-value-text, #chart-content, #chart-canvas-wrap, #activity-list')
+                        .forEach(el => el.style.display = 'none');
+                    errorBanner.hidden = false;
+                } finally {
+                    skeletons.forEach(el => el.style.display = 'none');
+                    loading = false;
+                    retryButton.disabled = false;
                 }
-            } catch (e) {
-                console.error('Dashboard fetch error', e);
-                document.querySelectorAll('.kpi-value-text, #chart-content, #chart-canvas-wrap, #activity-list')
-                    .forEach(el => el.style.display = 'none');
-                errorBanner.hidden = false;
-            } finally {
-                skeletons.forEach(el => el.style.display = 'none');
-                loading = false;
-                retryButton.disabled = false;
-            }
             }
             retryButton.addEventListener('click', loadDashboard);
             void loadDashboard();
