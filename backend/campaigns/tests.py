@@ -2457,8 +2457,110 @@ class CampaignWorkflowTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         campaign.refresh_from_db()
         self.assertEqual(campaign.status, 'ACTIVE')
-        mocked_process_once.assert_called_once()
+        mocked_process_once.assert_called_once_with(campaign_id=campaign.id)
         mocked_delay.assert_called_once()
+
+    def test_enroll_batch_fetches_dedups_already_enrolled_and_uses_constant_queries(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Batch enroll campaign',
+            status='DRAFT',
+        )
+        leads = [
+            Lead.objects.create(organization=self.organization, email=f'batch-{i}@acme.test')
+            for i in range(6)
+        ]
+
+        # First batch: enroll 3 leads and capture exact DB query count
+        with CaptureQueriesContext(connection) as first_ctx:
+            first_resp = self.client.post(
+                f'/api/v1/campaigns/{campaign.id}/enroll/',
+                {'lead_ids': [str(leads[0].id), str(leads[1].id), str(leads[2].id)]},
+                format='json',
+            )
+        self.assertEqual(first_resp.status_code, status.HTTP_200_OK)
+        self.assertIn('Successfully enrolled 3 leads.', first_resp.data['message'])
+        self.assertEqual(first_resp.data['total_enrolled'], 3)
+
+        # Second batch: mix already-enrolled leads, duplicates of a new lead, and remaining leads
+        with CaptureQueriesContext(connection) as second_ctx:
+            second_resp = self.client.post(
+                f'/api/v1/campaigns/{campaign.id}/enroll/',
+                {
+                    'lead_ids': [
+                        str(leads[0].id),
+                        str(leads[1].id),
+                        str(leads[3].id),
+                        str(leads[3].id),
+                        str(leads[4].id),
+                        str(leads[5].id),
+                    ]
+                },
+                format='json',
+            )
+        self.assertEqual(second_resp.status_code, status.HTTP_200_OK)
+        self.assertIn('Successfully enrolled 3 leads.', second_resp.data['message'])
+        self.assertEqual(second_resp.data['total_enrolled'], 6)
+        self.assertEqual(CampaignLead.objects.filter(campaign=campaign).count(), 6)
+
+        # Query count stays constant regardless of batch size (no N+1 per-lead queries)
+        self.assertEqual(len(first_ctx.captured_queries), len(second_ctx.captured_queries))
+
+    def test_metrics_and_signal_counter_update_use_single_aggregate_query(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from campaigns.signals import _update_campaign_counters
+
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Aggregate metrics campaign',
+            status='ACTIVE',
+        )
+        now = timezone.now()
+        statuses = ['ACTIVE', 'REPLIED', 'BOUNCED', 'FINISHED']
+        for idx, st in enumerate(statuses):
+            lead = Lead.objects.create(organization=self.organization, email=f'metric-{idx}@acme.test')
+            CampaignLead.objects.create(
+                organization=self.organization,
+                campaign=campaign,
+                lead=lead,
+                status=st,
+                last_opened_at=now if idx in (0, 1) else None,
+                last_clicked_at=now if idx == 1 else None,
+            )
+
+        with self.assertNumQueries(2):
+            _update_campaign_counters(campaign)
+
+        campaign.refresh_from_db()
+        self.assertEqual(campaign.leads_count, 4)
+        self.assertEqual(campaign.sent_count, 4)
+        self.assertEqual(campaign.open_count, 2)
+        self.assertEqual(campaign.reply_count, 1)
+        self.assertEqual(campaign.clicked_count, 1)
+        self.assertEqual(campaign.bounced_count, 1)
+
+        with CaptureQueriesContext(connection) as ctx:
+            resp = self.client.get(f'/api/v1/campaigns/{campaign.id}/metrics/')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data['total_leads'], 4)
+        self.assertEqual(resp.data['active'], 1)
+        self.assertEqual(resp.data['replied'], 1)
+        self.assertEqual(resp.data['bounced'], 1)
+        self.assertEqual(resp.data['opened'], 2)
+        self.assertEqual(resp.data['clicked'], 1)
+        self.assertEqual(resp.data['engagement_rate'], 50.0)
+        self.assertEqual(resp.data['conversion_rate'], 25.0)
+        self.assertEqual(resp.data['click_through_rate'], 25.0)
+
+        campaignlead_count_queries = [
+            q for q in ctx.captured_queries
+            if 'campaigns_campaignlead' in q['sql'].lower() and 'count(' in q['sql'].lower()
+        ]
+        self.assertEqual(len(campaignlead_count_queries), 1)
 
     def test_enroll_rejects_non_list_lead_ids(self):
         campaign = Campaign.objects.create(

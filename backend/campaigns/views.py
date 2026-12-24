@@ -1,14 +1,15 @@
 import hmac
 from copy import deepcopy
 import logging
+import time
 import urllib.parse
 import uuid
 from datetime import timedelta
 from html import escape
 
 from django.core.exceptions import ValidationError
-from django.db import transaction
-from django.db.models import BooleanField, ExpressionWrapper, F, Q
+from django.db import OperationalError, connection, transaction
+from django.db.models import BooleanField, Count, ExpressionWrapper, F, Q
 from django.http import HttpResponseRedirect, HttpResponseBadRequest
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -184,33 +185,67 @@ class CampaignViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        parsed_ids = []
+        seen_ids = set()
         try:
             for lead_id in lead_ids:
                 if not isinstance(lead_id, str):
                     raise ValueError("lead_ids must contain UUID strings.")
-                uuid.UUID(lead_id)
+                parsed = uuid.UUID(lead_id)
+                if parsed not in seen_ids:
+                    seen_ids.add(parsed)
+                    parsed_ids.append(parsed)
         except (ValueError, TypeError, AttributeError):
             return Response(
                 {"error": "lead_ids must be a list of valid UUID strings."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        from .signals import _update_campaign_counters
+
         enrolled_count = 0
-        for lead_id in lead_ids:
-            try:
-                lead = Lead.objects.get(id=lead_id, organization=request.user.organization)
-                CampaignLead.objects.get_or_create(
-                    campaign=campaign,
-                    lead=lead,
-                    defaults={'organization': request.user.organization},
-                )
-                enrolled_count += 1
-            except Lead.DoesNotExist:
-                continue
-        
-        # Refresh campaign to get updated cached counters from signals
-        campaign.refresh_from_db()
-        
+        if parsed_ids:
+            max_attempts = 4 if connection.vendor == "sqlite" else 1
+            for attempt in range(max_attempts):
+                try:
+                    with transaction.atomic():
+                        Campaign.objects.select_for_update().only('id').get(pk=campaign.pk)
+                        leads = list(
+                            Lead.objects.filter(id__in=parsed_ids, organization=request.user.organization)
+                        )
+                        if leads:
+                            lead_ids_found = [lead.id for lead in leads]
+                            existing_ids = set(
+                                CampaignLead.objects.filter(
+                                    campaign=campaign,
+                                    lead_id__in=lead_ids_found,
+                                ).values_list('lead_id', flat=True)
+                            )
+                            new_enrollments = [
+                                CampaignLead(
+                                    campaign=campaign,
+                                    lead=lead,
+                                    organization=request.user.organization,
+                                )
+                                for lead in leads
+                                if lead.id not in existing_ids
+                            ]
+                            if new_enrollments:
+                                CampaignLead.objects.bulk_create(new_enrollments, ignore_conflicts=True)
+                                _update_campaign_counters(campaign)
+                                enrolled_count = len(new_enrollments)
+                    break
+                except OperationalError as exc:
+                    if (
+                        connection.vendor == "sqlite"
+                        and "locked" in str(exc).lower()
+                        and attempt + 1 < max_attempts
+                    ):
+                        time.sleep(0.05 * (attempt + 1))
+                        continue
+                    raise
+
+        campaign.refresh_from_db(fields=['leads_count'])
         return Response(
             {
                 "message": f"Successfully enrolled {enrolled_count} leads.",
@@ -304,9 +339,9 @@ class CampaignViewSet(viewsets.ModelViewSet):
                 if processed == 0:
                     break
         else:
-            # Run one in-process pass so due steps (including SMS) can execute
-            # even when a worker queue is delayed or misconfigured.
-            immediate_processed = process_active_leads_once()
+            # Run one in-process pass for this campaign so due steps (including SMS)
+            # can execute even when a worker queue is delayed or misconfigured.
+            immediate_processed = process_active_leads_once(campaign_id=campaign.id)
             process_active_leads.delay()
 
         return Response(
@@ -376,10 +411,17 @@ class CampaignViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['get'])
     def metrics(self, request, pk=None):
-        """Get comprehensive campaign performance metrics."""
+        """Get comprehensive campaign performance metrics in a single aggregate query."""
         campaign = self.get_object()
-        enrolled_leads = campaign.enrolled_leads.all()
-        total = enrolled_leads.count()
+        stats = campaign.enrolled_leads.aggregate(
+            total=Count('id'),
+            active=Count('id', filter=Q(status='ACTIVE')),
+            replied=Count('id', filter=Q(status='REPLIED')),
+            bounced=Count('id', filter=Q(status='BOUNCED')),
+            opened=Count('id', filter=Q(last_opened_at__isnull=False)),
+            clicked=Count('id', filter=Q(last_clicked_at__isnull=False)),
+        )
+        total = stats['total']
 
         if total == 0:
             return Response({
@@ -394,11 +436,11 @@ class CampaignViewSet(viewsets.ModelViewSet):
                 'click_through_rate': 0,
             })
 
-        active = enrolled_leads.filter(status='ACTIVE').count()
-        replied = enrolled_leads.filter(status='REPLIED').count()
-        bounced = enrolled_leads.filter(status='BOUNCED').count()
-        opened = enrolled_leads.filter(last_opened_at__isnull=False).count()
-        clicked = enrolled_leads.filter(last_clicked_at__isnull=False).count()
+        active = stats['active']
+        replied = stats['replied']
+        bounced = stats['bounced']
+        opened = stats['opened']
+        clicked = stats['clicked']
 
         return Response({
             'campaign_id': str(campaign.id),
