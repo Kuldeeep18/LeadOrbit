@@ -5,7 +5,7 @@ from urllib.parse import quote
 import requests
 
 
-def generate_text(api_key, model, prompt, *, json_response=False):
+def generate_text(api_key, model, prompt, *, json_response=False, allow_blank=False):
     """Return candidate text with bounded connect/read timeouts."""
     name = model.removeprefix('models/')
     url = ('https://generativelanguage.googleapis.com/v1beta/models/'
@@ -38,7 +38,7 @@ def generate_text(api_key, model, prompt, *, json_response=False):
         parts = response.json()['candidates'][0]['content']['parts']
         text = ''.join(part.get('text', '') for part in parts
                        if not part.get('thought'))
-        if not text.strip():
+        if not text.strip() and not allow_blank:
             raise ValueError('Missing candidate text')
         return text
     except Exception:

@@ -488,3 +488,15 @@ class GeminiIsolationTests(SimpleTestCase):
                 with patch('campaigns.gemini.requests.post', return_value=response):
                     with self.assertRaisesRegex(RuntimeError, '^Gemini request failed[.]$'):
                         generate_text('key', 'model', 'prompt')
+
+    def test_blank_candidate_can_be_opted_into_for_extraction(self):
+        from campaigns.gemini import generate_text
+        for parts in ([], [{'text': '   '}], [{'thought': True, 'text': 'reasoning'}]):
+            with self.subTest(parts=parts):
+                response = Mock(status_code=200)
+                response.json.return_value = {'candidates': [{'content': {'parts': parts}}]}
+                with patch('campaigns.gemini.requests.post', return_value=response):
+                    self.assertFalse(generate_text('key', 'model', 'prompt', json_response=True, allow_blank=True).strip())
+        with patch('campaigns.gemini.requests.post', return_value=Mock(status_code=403)):
+            with self.assertRaisesRegex(RuntimeError, '^Gemini request failed[.]$'):
+                generate_text('key', 'model', 'prompt', allow_blank=True)

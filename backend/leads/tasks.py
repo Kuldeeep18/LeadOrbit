@@ -355,10 +355,12 @@ def _extract_leads_with_gemini(html_content, query, organization=None):
         f"{cleaned_text}"
     )
     try:
-        raw_text = generate_text(api_key, settings.GEMINI_MODEL, prompt, json_response=True) or '[]'
+        raw_text = generate_text(api_key, settings.GEMINI_MODEL, prompt, json_response=True, allow_blank=True) or '[]'
     except Exception:
         # Provider errors can contain credentials and are persisted in job history.
         raise RuntimeError('Gemini lead extraction failed. Check the workspace AI configuration.') from None
+    if not raw_text.strip():
+        return []
     try:
         parsed = json.loads(raw_text)
     except (json.JSONDecodeError, TypeError, ValueError):
