@@ -3,6 +3,7 @@ import logging
 import re
 
 import requests
+from campaigns.gemini import generate_text
 from django.conf import settings
 
 logger = logging.getLogger(__name__)
@@ -113,10 +114,7 @@ Reply:
         if provider == 'ollama':
             raw = _ollama_chat([{'role': 'user', 'content': prompt}], temperature=0)
         elif provider == 'gemini':
-            import google.generativeai as genai
-            genai.configure(api_key=_get_gemini_api_key(organization))
-            model = genai.GenerativeModel(getattr(settings, 'GEMINI_MODEL', 'gemini-3.8-flash'))
-            raw = model.generate_content(prompt).text
+            raw = generate_text(_get_gemini_api_key(organization), getattr(settings, 'GEMINI_MODEL', 'gemini-3.8-flash'), prompt)
         else:
             return unavailable()
         result = _parse_json_payload(raw)
@@ -255,12 +253,7 @@ Requirements:
             if provider == 'ollama':
                 text = _ollama_chat([{'role': 'user', 'content': prompt}], temperature=0.4 if attempt == 0 else 0.2)
             elif provider == 'gemini':
-                import google.generativeai as genai
-                # A tenant-level key takes precedence over the global one.
-                genai.configure(api_key=_get_gemini_api_key(organization))
-                # Model is configurable because Google retires model versions (gemini-2.0-flash now 404s)
-                model = genai.GenerativeModel(getattr(settings, 'GEMINI_MODEL', 'gemini-3.8-flash'))
-                text = model.generate_content(prompt).text
+                text = generate_text(_get_gemini_api_key(organization), getattr(settings, 'GEMINI_MODEL', 'gemini-3.8-flash'), prompt)
             else:
                 return merged_subject, merged_body
 
@@ -341,18 +334,14 @@ def classify_reply(reply_body, api_key=None, organization=None):
         return _fallback_classify_reply(text)
 
     try:
-        import google.generativeai as genai
-        genai.configure(api_key=resolved_key)
         model_name = getattr(settings, 'GEMINI_MODEL', 'gemini-3.8-flash')
-        model = genai.GenerativeModel(model_name)
         prompt = (
             "Classify the following email reply into exactly one of these categories: "
             "INTERESTED, NOT_INTERESTED, UNSUBSCRIBE, MEETING_BOOKED. "
             "Return only the category name.\n\n"
             f"Reply:\n{text[:4000]}"
         )
-        response = model.generate_content(prompt)
-        label = (getattr(response, 'text', '') or '').strip().upper()
+        label = generate_text(resolved_key, model_name, prompt).strip().upper()
         if label in VALID_REPLY_CLASSIFICATIONS:
             return label
         for valid in ('NOT_INTERESTED', 'UNSUBSCRIBE', 'MEETING_BOOKED', 'INTERESTED'):
