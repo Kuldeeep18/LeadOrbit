@@ -95,6 +95,7 @@ class ReplyClaimTests(TransactionTestCase):
             self.assertTrue(_process_gmail_reply(self.enrollment.pk, 'ooo', 'Away', timezone.now()))
         self.enrollment.refresh_from_db()
         self.assertEqual(self.enrollment.status, 'REPLIED')
+        self.assertIsNone(self.enrollment.reply_classification)
         resume.assert_not_called()
 
     def test_failed_reply_is_retried_without_gmail_returning_it(self):

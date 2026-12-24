@@ -167,3 +167,30 @@ class OutOfOfficeReplyTests(TestCase):
             self.assertEqual(poll_gmail_for_replies(), "Detected 1 new replies.")
         self.lead.refresh_from_db()
         self.assertTrue(self.lead.global_unsubscribe)
+
+    @override_settings(ENABLE_AUTO_REPLY_DETECTION=True)
+    def test_poll_collects_new_reply_before_retrying_pending_reply(self):
+        from campaigns.models import ConnectedEmailAccount
+        from campaigns.tasks import poll_gmail_for_replies
+
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization, email_address="sender@example.test", provider="GOOGLE",
+        )
+        self.campaign.connected_account = account
+        self.campaign.save(update_fields=["connected_account"])
+        self.campaign_lead.last_sent_message_id = "sent"
+        self.campaign_lead.pending_reply_queue = [
+            {"id": "old", "text": "Hello", "at": timezone.now().isoformat()},
+        ]
+        self.campaign_lead.save(update_fields=["last_sent_message_id", "pending_reply_queue"])
+        with patch("campaigns.tasks.check_for_replies", return_value={
+            "sent": {"id": "new", "text": "Unsubscribe"},
+        }), patch("campaigns.tasks.analyze_reply", side_effect=[
+            {"category": "OTHER"}, {"category": "UNSUBSCRIBE"},
+        ]):
+            poll_gmail_for_replies()
+        self.campaign_lead.refresh_from_db()
+        self.lead.refresh_from_db()
+        self.assertEqual(self.campaign_lead.processed_reply_ids, ["old", "new"])
+        self.assertEqual(self.campaign_lead.pending_reply_queue, [])
+        self.assertTrue(self.lead.global_unsubscribe)

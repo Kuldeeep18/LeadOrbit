@@ -631,7 +631,7 @@ def _handle_detected_campaign_reply(clead, now=None, reply_text='', classificati
     # Persist the reply and opt-out without restarting the sequence.
     if clead.status == 'REPLIED':
         category = classification.get('category')
-        if reply_text:
+        if reply_text and category != 'OUT_OF_OFFICE':
             clead.reply_classification = category if category in VALID_REPLY_CLASSIFICATIONS else _fallback_classify_reply(reply_text)
             update_fields.append('reply_classification')
             if clead.reply_classification == 'UNSUBSCRIBE' and not clead.lead.global_unsubscribe:
@@ -1320,14 +1320,6 @@ def poll_gmail_for_replies():
     if not getattr(django_settings, 'ENABLE_AUTO_REPLY_DETECTION', False):
         return "Reply polling disabled"
 
-    # Retry durable pending replies even if Gmail now returns a newer message.
-    pending_ids = CampaignLead.objects.exclude(pending_reply_queue=[]).values_list('pk', flat=True)
-    for lead_id in list(pending_ids):
-        try:
-            _process_gmail_reply(lead_id)
-        except Exception:
-            logger.exception('Failed to retry pending reply for enrollment %s', lead_id)
-
     active_leads = CampaignLead.objects.filter(
         Q(last_sent_message_id__isnull=False) | ~Q(sent_message_ids=[]),
         status__in=['ACTIVE', 'ENROLLED', 'FINISHED'],
@@ -1382,6 +1374,14 @@ def poll_gmail_for_replies():
                     clead.lead.email,
                     clead.campaign.name,
                 )
+
+    # Retry durable pending replies even if Gmail now returns a newer message.
+    pending_ids = CampaignLead.objects.exclude(pending_reply_queue=[]).values_list('pk', flat=True)
+    for lead_id in list(pending_ids):
+        try:
+            _process_gmail_reply(lead_id)
+        except Exception:
+            logger.exception('Failed to retry pending reply for enrollment %s', lead_id)
 
     return f"Detected {total_replies} new replies."
 
