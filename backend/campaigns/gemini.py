@@ -35,7 +35,20 @@ def generate_text(api_key, model, prompt, *, json_response=False, allow_blank=Fa
             sleep(delay)
         if response.status_code != 200:
             raise ValueError('Unexpected provider status')
-        parts = response.json()['candidates'][0]['content']['parts']
+        body = response.json()
+        candidates = body.get('candidates', [])
+        if not isinstance(candidates, list):
+            raise ValueError('Invalid candidates')
+        if not candidates:
+            if allow_blank:
+                return ''
+            raise ValueError('Missing candidates')
+        content = candidates[0].get('content')
+        if content is None and allow_blank:
+            return ''
+        parts = content.get('parts', []) if allow_blank else content['parts']
+        if not isinstance(parts, list):
+            raise ValueError('Invalid candidate parts')
         text = ''.join(part.get('text', '') for part in parts
                        if not part.get('thought'))
         if not text.strip() and not allow_blank:

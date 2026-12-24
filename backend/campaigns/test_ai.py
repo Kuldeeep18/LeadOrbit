@@ -500,3 +500,29 @@ class GeminiIsolationTests(SimpleTestCase):
         with patch('campaigns.gemini.requests.post', return_value=Mock(status_code=403)):
             with self.assertRaisesRegex(RuntimeError, '^Gemini request failed[.]$'):
                 generate_text('key', 'model', 'prompt', allow_blank=True)
+
+    def test_blocked_or_missing_candidates_are_empty_only_for_extraction(self):
+        from campaigns.gemini import generate_text
+        for body in (
+            {'promptFeedback': {'blockReason': 'SAFETY'}},
+            {'candidates': []},
+            {'candidates': [{'finishReason': 'SAFETY'}]},
+            {'candidates': [{'content': {}}]},
+        ):
+            with self.subTest(body=body):
+                response = Mock(status_code=200)
+                response.json.return_value = body
+                with patch('campaigns.gemini.requests.post', return_value=response):
+                    self.assertEqual(generate_text('key', 'model', 'prompt', allow_blank=True), '')
+                    with self.assertRaisesRegex(RuntimeError, '^Gemini request failed[.]$'):
+                        generate_text('key', 'model', 'prompt')
+
+    def test_malformed_candidate_structure_remains_failure(self):
+        from campaigns.gemini import generate_text
+        for body in ({'candidates': 'invalid'}, {'candidates': [{'content': {'parts': 'invalid'}}]}):
+            with self.subTest(body=body):
+                response = Mock(status_code=200)
+                response.json.return_value = body
+                with patch('campaigns.gemini.requests.post', return_value=response):
+                    with self.assertRaisesRegex(RuntimeError, '^Gemini request failed[.]$'):
+                        generate_text('key', 'model', 'prompt', allow_blank=True)
