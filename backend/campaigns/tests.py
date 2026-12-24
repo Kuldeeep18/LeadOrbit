@@ -4839,6 +4839,8 @@ class MailboxCredentialAndTransportSecurityTests(APITestCase):
         from unittest.mock import MagicMock
         from campaigns.gmail_service import _get_credentials
 
+        from datetime import timezone as dt_timezone
+        aware_past = datetime(2020, 1, 1, 0, 0, 0, tzinfo=dt_timezone.utc)
         account = ConnectedEmailAccount.objects.create(
             organization=self.org,
             connected_by=self.user,
@@ -4846,6 +4848,7 @@ class MailboxCredentialAndTransportSecurityTests(APITestCase):
             email_address='gmail@example.test',
             access_token='old-tok',
             refresh_token='ref-tok',
+            token_expiry=aware_past,
         )
         fake_creds = MagicMock()
         fake_creds.expired = True
@@ -4853,8 +4856,12 @@ class MailboxCredentialAndTransportSecurityTests(APITestCase):
         fake_creds.token = 'new-tok'
         fake_creds.expiry = datetime(2026, 12, 25, 12, 0, 0)  # naive UTC datetime
 
-        with patch('campaigns.gmail_service.Credentials', return_value=fake_creds):
+        with patch('campaigns.gmail_service.Credentials', return_value=fake_creds) as creds_cls:
             _get_credentials(account)
+
+        passed_expiry = creds_cls.call_args.kwargs['expiry']
+        self.assertEqual(passed_expiry, datetime(2020, 1, 1, 0, 0, 0))
+        self.assertIsNone(passed_expiry.tzinfo)
 
         self.assertIsNotNone(account.token_expiry)
         self.assertFalse(timezone.is_naive(account.token_expiry))

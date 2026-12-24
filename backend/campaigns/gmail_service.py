@@ -15,6 +15,7 @@ from email.parser import BytesParser
 from email.utils import make_msgid, parseaddr
 
 from django.conf import settings
+from django.utils import timezone
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
@@ -66,6 +67,9 @@ def _get_credentials(account):
     Build google.oauth2.credentials.Credentials from a ConnectedEmailAccount.
     Auto-refreshes the token if expired.
     """
+    stored_expiry = getattr(account, 'token_expiry', None)
+    if stored_expiry is not None and timezone.is_aware(stored_expiry):
+        stored_expiry = timezone.make_naive(stored_expiry, dt_timezone.utc)
     creds = Credentials(
         token=account.access_token,
         refresh_token=account.refresh_token,
@@ -73,6 +77,7 @@ def _get_credentials(account):
         client_id=settings.GOOGLE_CLIENT_ID,
         client_secret=settings.GOOGLE_CLIENT_SECRET,
         scopes=settings.GOOGLE_SCOPES,
+        expiry=stored_expiry,
     )
     if creds.expired and creds.refresh_token:
         from google.auth.transport.requests import Request
@@ -80,7 +85,6 @@ def _get_credentials(account):
         # Persist the refreshed token back to the database
         account.access_token = creds.token
         if creds.expiry:
-            from django.utils import timezone
             expiry = creds.expiry
             if timezone.is_naive(expiry):
                 expiry = timezone.make_aware(expiry, dt_timezone.utc)
