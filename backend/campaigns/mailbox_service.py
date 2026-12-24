@@ -1,6 +1,7 @@
 import imaplib
 import logging
 import smtplib
+import ssl
 from email import policy
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -49,13 +50,16 @@ def _imap_login_parts(account):
 def _connect_smtp(account):
     """Open and authenticate an SMTP client using the account settings."""
     validate_public_mail_host(account.smtp_host, account.smtp_port, require_resolution=True)
+    context = ssl.create_default_context()
     if account.smtp_use_ssl:
-        client = smtplib.SMTP_SSL(account.smtp_host, account.smtp_port, timeout=20)
+        client = smtplib.SMTP_SSL(
+            account.smtp_host, account.smtp_port, timeout=20, context=context,
+        )
     else:
         client = smtplib.SMTP(account.smtp_host, account.smtp_port, timeout=20)
         client.ehlo()
         if account.smtp_use_tls:
-            client.starttls()
+            client.starttls(context=context)
             client.ehlo()
 
     username, password = _smtp_login_parts(account)
@@ -111,13 +115,29 @@ def send_smtp_email(account, to_email, subject, body_html, unsubscribe_url=None,
 def _connect_imap(account):
     """Open and authenticate an IMAP client using the account settings."""
     validate_public_mail_host(account.imap_host, account.imap_port, require_resolution=True)
+    context = ssl.create_default_context()
     if account.imap_use_ssl:
-        client = imaplib.IMAP4_SSL(account.imap_host, account.imap_port, timeout=IMAP_TIMEOUT_SECONDS)
-    else:
-        client = imaplib.IMAP4(account.imap_host, account.imap_port, timeout=IMAP_TIMEOUT_SECONDS)
+        client = imaplib.IMAP4_SSL(
+            account.imap_host,
+            account.imap_port,
+            ssl_context=context,
+            timeout=IMAP_TIMEOUT_SECONDS,
+        )
+        username, password = _imap_login_parts(account)
+        client.login(username, password)
+        return client
 
-    username, password = _imap_login_parts(account)
-    client.login(username, password)
+    client = imaplib.IMAP4(account.imap_host, account.imap_port, timeout=IMAP_TIMEOUT_SECONDS)
+    try:
+        client.starttls(ssl_context=context)
+        username, password = _imap_login_parts(account)
+        client.login(username, password)
+    except Exception:
+        try:
+            client.shutdown()
+        except Exception:
+            pass
+        raise
     return client
 
 
