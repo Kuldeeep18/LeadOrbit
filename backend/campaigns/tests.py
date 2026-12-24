@@ -3616,7 +3616,9 @@ class ReplyAnalyzerTests(APITestCase):
         from campaigns.tasks import _handle_detected_campaign_reply
         with patch('campaigns.tasks.analyze_reply', return_value={'category': 'UNSUBSCRIBE'}) as analyze:
             _handle_detected_campaign_reply(self.clead, reply_text='Please unsubscribe me immediately.')
-        analyze.assert_called_once_with('Please unsubscribe me immediately.', self.clead.organization)
+        analyze.assert_called_once_with(
+            'Please unsubscribe me immediately.', self.clead.organization, fallback_on_unavailable=True,
+        )
         self.clead.refresh_from_db()
         self.lead.refresh_from_db()
         self.assertEqual(self.clead.reply_classification, 'UNSUBSCRIBE')

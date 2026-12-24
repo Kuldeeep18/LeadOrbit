@@ -159,6 +159,7 @@ class CampaignLead(TenantModel):
     last_sent_message_id = models.CharField(max_length=255, null=True, blank=True)
     sent_message_ids = models.JSONField(default=list, blank=True)
     processed_reply_ids = models.JSONField(default=list, blank=True)
+    reply_processing_claim = models.JSONField(default=dict, blank=True)
     gmail_thread_id = models.CharField(max_length=255, blank=True, default='')
     gmail_references = models.JSONField(default=list, blank=True)
     gmail_thread_subject = models.TextField(blank=True, default='')
@@ -174,6 +175,7 @@ class CampaignLead(TenantModel):
         ('NOT_INTERESTED', 'Not Interested'),
         ('UNSUBSCRIBE', 'Unsubscribe'),
         ('MEETING_BOOKED', 'Meeting Booked'),
+        ('OTHER', 'Other'),
     )
     reply_classification = models.CharField(
         max_length=20,
