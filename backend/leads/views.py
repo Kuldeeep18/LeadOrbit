@@ -1,5 +1,6 @@
 import csv
 import json
+import os
 import uuid
 
 from django.db.models import CharField, Q, Value
@@ -21,8 +22,20 @@ from .serializers import BlockedDomainSerializer, LeadImportJobSerializer, LeadS
 
 
 MAX_CSV_IMPORT_BYTES = 10 * 1024 * 1024
+MAX_IMPORT_FILENAME_LENGTH = 255
+DEFAULT_IMPORT_FILENAME = 'lead-import.csv'
 LEAD_ORDERING_FIELDS = frozenset({'created_at', 'score', 'email', 'first_name', 'company'})
+VALID_LEAD_STATUS_FILTERS = frozenset({'active', 'unsubscribed'})
 CSV_FORMULA_PREFIXES = ('=', '+', '-', '@', '\t', '\r')
+
+
+def _normalize_import_filename(raw_name):
+    """Strip directory components and bound length to LeadImportJob.filename max_length."""
+    text = str(raw_name or '').replace('\\', '/').strip()
+    base = os.path.basename(text).strip()
+    if not base:
+        return DEFAULT_IMPORT_FILENAME
+    return base[:MAX_IMPORT_FILENAME_LENGTH]
 
 
 def sanitize_csv_cell(value):
@@ -126,6 +139,10 @@ class LeadViewSet(viewsets.ModelViewSet):
             qs = qs.filter(global_unsubscribe=False)
         elif status_param == 'unsubscribed':
             qs = qs.filter(global_unsubscribe=True)
+        elif status_param:
+            raise ValidationError(
+                {'status': f"Invalid status filter '{status_param}'. Must be 'active' or 'unsubscribed'."}
+            )
 
         # ── Text search ──────────────────────────────────────────────────────
         search = params.get('search', '').strip()
@@ -255,9 +272,10 @@ class LeadViewSet(viewsets.ModelViewSet):
         except ValueError as exc:
             return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
+        safe_filename = _normalize_import_filename(getattr(file_obj, 'name', ''))
         job = LeadImportJob.objects.create(
             organization=request.user.organization,
-            filename=file_obj.name or 'lead-import.csv',
+            filename=safe_filename,
         )
         # Trigger async celery task
         from .tasks import import_leads_from_csv
@@ -266,7 +284,7 @@ class LeadViewSet(viewsets.ModelViewSet):
         return Response(
             {
                 "message": "File received. Processing in background.",
-                "filename": file_obj.name,
+                "filename": safe_filename,
                 "job_id": str(job.id),
             },
             status=status.HTTP_202_ACCEPTED,
