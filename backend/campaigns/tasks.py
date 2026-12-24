@@ -472,7 +472,8 @@ def _detect_reply_for_campaign_lead(clead):
     if matched is None:
         return False
     reply_id, reply_text = _gmail_reply_identity(replies[matched])
-    _claim_gmail_reply(clead.pk, reply_id, reply_text, timezone.now(), enqueue_only=True)
+    if getattr(django_settings, 'ENABLE_AUTO_REPLY_DETECTION', False):
+        _claim_gmail_reply(clead.pk, reply_id, reply_text, timezone.now(), enqueue_only=True)
     return True
 
 
@@ -1256,8 +1257,8 @@ def _claim_gmail_reply(lead_id, reply_id=None, reply_text=None, detected_at=None
         if current is None:
             return None
         queue = list(current.pending_reply_queue)
-        eligible = current.status in ['ACTIVE', 'ENROLLED', 'FINISHED', 'REPLIED']
-        if reply_id is not None and eligible and reply_id not in current.processed_reply_ids:
+        # A fetched reply remains actionable even if enrollment stopped concurrently.
+        if reply_id is not None and reply_id not in current.processed_reply_ids:
             if not any(item['id'] == reply_id for item in queue):
                 queue.append({'id': reply_id, 'text': reply_text, 'at': detected_at.isoformat()})
         if queue != current.pending_reply_queue:
