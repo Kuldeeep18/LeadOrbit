@@ -164,8 +164,8 @@ test.describe('3. Dashboard', () => {
     await expect(page.locator('#active-campaigns-count')).toHaveText('2');
     await expect(page.locator('#emails-sent-count')).toHaveText('80');
     await expect(page.locator('#reply-rate')).toContainText('10');
-    await expect(page.locator('#activity-list')).toContainText('Workspace active');
-    await expect(page.locator('#activity-detail')).toContainText('12 leads');
+    await expect(page.locator('#activity-list')).toContainText(DASHBOARD.recent_activity[0].description);
+    await expect(page.locator('#activity-list')).not.toContainText('Workspace active');
   });
 
   test('performance chart canvas is present', async ({ page }) => {

@@ -3498,6 +3498,7 @@ class GoogleOAuthStateTests(APITestCase):
                 'refresh_token': 'refresh-token',
                 'expires_in': 3600,
             }
+            mock_get.return_value.status_code = 200
             mock_get.return_value.json.return_value = {'email': 'sender@example.test'}
 
             signed_state = signing.dumps(
@@ -4252,6 +4253,87 @@ class EmailTemplateUseEndpointTests(APITestCase):
         self.assertEqual(self.template.usage_count, 3)
 
 
+class EmailTemplateRBACTests(APITestCase):
+    def setUp(self):
+        from campaigns.models import EmailTemplate
+
+        self.org = Organization.objects.create(name='Template RBAC Org')
+        self.member = User.objects.create_user(
+            email='member@tplrbac.test', password='testpass123',
+            organization=self.org, role='MEMBER', is_email_verified=True,
+        )
+        self.manager = User.objects.create_user(
+            email='manager@tplrbac.test', password='testpass123',
+            organization=self.org, role='MANAGER', is_email_verified=True,
+        )
+        self.admin = User.objects.create_user(
+            email='admin@tplrbac.test', password='testpass123',
+            organization=self.org, role='ADMIN', is_email_verified=True,
+        )
+        self.template = EmailTemplate.objects.create(
+            organization=self.org, name='Shared Intro', subject='Hi', body='Body', usage_count=1,
+        )
+        self.EmailTemplate = EmailTemplate
+
+    def test_member_can_read_and_use_but_cannot_write(self):
+        self.client.force_authenticate(user=self.member)
+        self.assertEqual(self.client.get('/api/v1/email-templates/').status_code, 200)
+        self.assertEqual(
+            self.client.get(f'/api/v1/email-templates/{self.template.id}/').status_code, 200
+        )
+        self.assertEqual(
+            self.client.post(f'/api/v1/email-templates/{self.template.id}/use/').status_code, 200
+        )
+
+        create_res = self.client.post(
+            '/api/v1/email-templates/',
+            {'name': 'Sneaky', 'subject': 'S', 'body': 'B'},
+            format='json',
+        )
+        self.assertEqual(create_res.status_code, 403)
+        put_res = self.client.put(
+            f'/api/v1/email-templates/{self.template.id}/',
+            {'name': 'Edited', 'subject': 'S', 'body': 'B'},
+            format='json',
+        )
+        self.assertEqual(put_res.status_code, 403)
+        patch_res = self.client.patch(
+            f'/api/v1/email-templates/{self.template.id}/',
+            {'name': 'Patched'},
+            format='json',
+        )
+        self.assertEqual(patch_res.status_code, 403)
+        delete_res = self.client.delete(f'/api/v1/email-templates/{self.template.id}/')
+        self.assertEqual(delete_res.status_code, 403)
+        self.assertTrue(self.EmailTemplate.objects.filter(pk=self.template.pk).exists())
+
+    def test_manager_and_admin_can_manage_templates(self):
+        for role_name, user in (('manager', self.manager), ('admin', self.admin)):
+            with self.subTest(role=role_name):
+                self.client.force_authenticate(user=user)
+                create_res = self.client.post(
+                    '/api/v1/email-templates/',
+                    {'name': f'{role_name} tpl', 'subject': 'S', 'body': 'B'},
+                    format='json',
+                )
+                self.assertEqual(create_res.status_code, 201)
+                tpl_id = create_res.data['id']
+                put_res = self.client.put(
+                    f'/api/v1/email-templates/{tpl_id}/',
+                    {'name': f'{role_name} put', 'subject': 'S2', 'body': 'B2'},
+                    format='json',
+                )
+                self.assertEqual(put_res.status_code, 200)
+                patch_res = self.client.patch(
+                    f'/api/v1/email-templates/{tpl_id}/',
+                    {'name': f'{role_name} patched'},
+                    format='json',
+                )
+                self.assertEqual(patch_res.status_code, 200)
+                delete_res = self.client.delete(f'/api/v1/email-templates/{tpl_id}/')
+                self.assertEqual(delete_res.status_code, 204)
+
+
 class SequenceStepCreateTests(APITestCase):
     def setUp(self):
         self.organization = Organization.objects.create(name='Sequence Org')
@@ -4434,6 +4516,236 @@ class ConnectedAccountRoleTests(APITestCase):
                 self.assertFalse(response.data['ok'])
                 self.assertNotIn(secret, str(response.data))
                 self.assertNotIn(secret, '\n'.join(logs.output))
+
+
+class SequenceIdentityTests(APITestCase):
+    def setUp(self):
+        self.org = Organization.objects.create(name='Sequence identity')
+        self.user = User.objects.create_user(
+            email='sequence-owner@example.test', password='StrongPass123!',
+            organization=self.org, role='ADMIN',
+        )
+        self.client.force_authenticate(self.user)
+        self.campaign = Campaign.objects.create(
+            organization=self.org, name='Sequence', status='ACTIVE',
+        )
+        self.steps = [SequenceStep.objects.create(
+            organization=self.org, campaign=self.campaign, step_order=i,
+            channel_type='EMAIL', template_subject=f'Step {i}',
+        ) for i in (1, 2)]
+        lead = Lead.objects.create(organization=self.org, email='sequence@example.test')
+        self.enrollment = CampaignLead.objects.create(
+            organization=self.org, campaign=self.campaign, lead=lead,
+            current_step=self.steps[1], status='ACTIVE',
+            next_execution_time=timezone.now(),
+        )
+        self.url = f'/api/v1/campaigns/{self.campaign.pk}/'
+
+    def payload(self, step):
+        return {'id': str(step.pk), 'type': 'EMAIL', 'subject': 'Edited'}
+
+    def test_edit_append_and_reorder_preserve_current_step(self):
+        first, second = map(self.payload, self.steps)
+        scheduled = self.enrollment.next_execution_time
+        for steps in ([first, second], [first, second, {'id': None, 'type': 'WAIT'}]):
+            response = self.client.patch(self.url, {'steps': steps}, format='json')
+            self.assertEqual(response.status_code, 200, response.data)
+            self.enrollment.refresh_from_db()
+            self.assertEqual(self.enrollment.current_step_id, self.steps[1].pk)
+            self.assertEqual(self.enrollment.next_execution_time, scheduled)
+        third = response.data['steps'][2]
+        response = self.client.patch(self.url, {'steps': [second, first, third]}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.enrollment.refresh_from_db()
+        self.assertEqual(self.enrollment.current_step_id, self.steps[1].pk)
+        self.assertEqual(self.enrollment.current_step.step_order, 1)
+        self.assertEqual(self.enrollment.next_execution_time, scheduled)
+
+    def test_removed_current_step_does_not_restart(self):
+        response = self.client.patch(self.url, {'steps': [self.payload(self.steps[0])]}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.enrollment.refresh_from_db()
+        self.assertIsNone(self.enrollment.current_step_id)
+        self.assertEqual(self.enrollment.status, 'SKIPPED')
+        self.assertIsNone(self.enrollment.next_execution_time)
+
+    def test_legacy_payload_preserves_order_identity(self):
+        response = self.client.patch(self.url, {'steps': [{'type': 'EMAIL'}, {'type': 'EMAIL'}]}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.enrollment.refresh_from_db()
+        self.assertEqual(self.enrollment.current_step_id, self.steps[1].pk)
+
+    def test_invalid_ids_roll_back_campaign_update(self):
+        other = Campaign.objects.create(organization=self.org, name='Other')
+        foreign = SequenceStep.objects.create(
+            organization=self.org, campaign=other, step_order=1, channel_type='EMAIL',
+        )
+        for steps in ([self.payload(foreign)], [self.payload(self.steps[0])] * 2):
+            response = self.client.patch(self.url, {'name': 'Changed', 'steps': steps}, format='json')
+            self.assertEqual(response.status_code, 400, response.data)
+            self.campaign.refresh_from_db()
+            self.assertEqual(self.campaign.name, 'Sequence')
+            self.assertEqual(self.campaign.steps.count(), 2)
+
+
+class OAuthAndConnectedAccountEmailVerificationTests(APITestCase):
+    def setUp(self):
+        self.org = Organization.objects.create(name='Verified Org')
+        self.other_org = Organization.objects.create(name='Other Verified Org')
+        self.unverified_user = User.objects.create_user(
+            email='unverified@acme.test',
+            password='StrongPass123!',
+            organization=self.org,
+            role=User.ROLE_MANAGER,
+            is_email_verified=False,
+        )
+        self.verified_user = User.objects.create_user(
+            email='verified@acme.test',
+            password='StrongPass123!',
+            organization=self.org,
+            role=User.ROLE_MANAGER,
+            is_email_verified=True,
+        )
+        self.account = ConnectedEmailAccount._default_manager.create(
+            organization=self.org,
+            connected_by=self.unverified_user,
+            email_address='mailbox@acme.test',
+            provider='CUSTOM',
+            access_token='synthetic-access',
+        )
+
+    def _signed_state(self, user, org):
+        return signing.dumps(
+            {
+                'user_id': str(user.id),
+                'org_id': str(org.id),
+                'frontend_origin': 'https://app.example.test',
+            },
+            salt='leadorbit-google-oauth-state',
+        )
+
+    def test_unverified_user_receives_403_across_oauth_and_connected_account_views(self):
+        self.client.force_authenticate(self.unverified_user)
+
+        start_res = self.client.post('/api/v1/auth/google/start/', {}, format='json')
+        self.assertEqual(start_res.status_code, 403)
+
+        list_res = self.client.get('/api/v1/connected-accounts/')
+        self.assertEqual(list_res.status_code, 403)
+
+        create_res = self.client.post(
+            '/api/v1/connected-accounts/',
+            {'email_address': 'new@acme.test'},
+            format='json',
+        )
+        self.assertEqual(create_res.status_code, 403)
+
+        delete_res = self.client.delete(f'/api/v1/connected-accounts/{self.account.pk}/')
+        self.assertEqual(delete_res.status_code, 403)
+        self.assertTrue(
+            ConnectedEmailAccount._default_manager.filter(pk=self.account.pk).exists()
+        )
+
+    def test_callback_rejects_inactive_unverified_and_mismatched_org_users(self):
+        inactive_user = User.objects.create_user(
+            email='inactive@acme.test',
+            password='StrongPass123!',
+            organization=self.org,
+            role=User.ROLE_MEMBER,
+            is_active=False,
+            is_email_verified=True,
+        )
+        cases = (
+            (inactive_user, self.org, 'inactive user'),
+            (self.unverified_user, self.org, 'unverified user'),
+            (self.verified_user, self.other_org, 'mismatched org'),
+        )
+        for user, org, label in cases:
+            with self.subTest(case=label), patch('campaigns.google_auth_views.requests.post') as mock_post:
+                response = self.client.get(
+                    '/api/v1/auth/google/callback',
+                    {'code': 'auth-code', 'state': self._signed_state(user, org)},
+                )
+                self.assertEqual(response.status_code, 302)
+                self.assertIn('google_auth=error', response['Location'])
+                self.assertIn('reason=no_user', response['Location'])
+                mock_post.assert_not_called()
+
+    def test_callback_handles_non_200_and_invalid_json_userinfo_response(self):
+        state = self._signed_state(self.verified_user, self.org)
+
+        for status_code, json_side_effect, label in (
+            (502, {'email': 'sender@acme.test'}, 'non-200 status'),
+            (200, ValueError('invalid json'), 'invalid json'),
+        ):
+            with self.subTest(case=label), patch(
+                'campaigns.google_auth_views.requests.post'
+            ) as mock_post, patch(
+                'campaigns.google_auth_views.requests.get'
+            ) as mock_get:
+                mock_post.return_value.status_code = 200
+                mock_post.return_value.json.return_value = {
+                    'access_token': 'access-token',
+                    'refresh_token': 'refresh-token',
+                    'expires_in': 3600,
+                }
+                mock_get.return_value.status_code = status_code
+                if isinstance(json_side_effect, Exception):
+                    mock_get.return_value.json.side_effect = json_side_effect
+                else:
+                    mock_get.return_value.json.return_value = json_side_effect
+
+                response = self.client.get(
+                    '/api/v1/auth/google/callback',
+                    {'code': 'auth-code', 'state': state},
+                )
+                self.assertEqual(response.status_code, 302)
+                self.assertIn('google_auth=error', response['Location'])
+                self.assertIn('reason=userinfo_failed', response['Location'])
+                self.assertFalse(
+                    ConnectedEmailAccount._default_manager.filter(
+                        organization=self.org,
+                        provider='GOOGLE',
+                    ).exists()
+                )
+
+    def test_callback_handles_invalid_token_json_and_non_string_userinfo_email(self):
+        state = self._signed_state(self.verified_user, self.org)
+
+        for token_payload, label in (
+            (ValueError('invalid json'), 'invalid token json'),
+            (['unexpected-list'], 'non-dict token json'),
+        ):
+            with self.subTest(case=label), patch('campaigns.google_auth_views.requests.post') as mock_post:
+                mock_post.return_value.status_code = 200
+                if isinstance(token_payload, Exception):
+                    mock_post.return_value.json.side_effect = token_payload
+                else:
+                    mock_post.return_value.json.return_value = token_payload
+
+                response = self.client.get(
+                    '/api/v1/auth/google/callback',
+                    {'code': 'auth-code', 'state': state},
+                )
+                self.assertEqual(response.status_code, 302)
+                self.assertIn('google_auth=error', response['Location'])
+                self.assertIn('reason=token_exchange_failed', response['Location'])
+
+        with patch('campaigns.google_auth_views.requests.post') as mock_post, patch(
+            'campaigns.google_auth_views.requests.get'
+        ) as mock_get:
+            mock_post.return_value.status_code = 200
+            mock_post.return_value.json.return_value = {'access_token': 'access-token'}
+            mock_get.return_value.status_code = 200
+            mock_get.return_value.json.return_value = {'email': ['sender@acme.test']}
+
+            response = self.client.get(
+                '/api/v1/auth/google/callback',
+                {'code': 'auth-code', 'state': state},
+            )
+            self.assertEqual(response.status_code, 302)
+            self.assertIn('google_auth=error', response['Location'])
+            self.assertIn('reason=no_email', response['Location'])
 
 
 class MailboxCredentialAndTransportSecurityTests(APITestCase):

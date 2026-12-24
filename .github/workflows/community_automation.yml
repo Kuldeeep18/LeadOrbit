@@ -10,7 +10,7 @@ on:
     workflows: ["CI"]
     types: [requested, completed]
   schedule:
-    # Periodic sweep catches any missed stars and merges PRs queued by the 2 PRs/day cap.
+    # Periodic sweep catches any missed stars, releases stale holds, and flags PRs ready for maintainer review.
     - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
@@ -85,13 +85,14 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Evaluate PRs and merge eligible stargazer PRs
+      - name: Evaluate PRs and notify when ready for maintainer review
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           LEADORBIT_ACTIVE_EPOCH: "2026-11-01T00:00:00Z"
           LEADORBIT_WORKFLOW_CUTOFF: "2026-11-27T14:35:00Z"
           LEADORBIT_MAX_PRS_PER_DAY: "2"
+          LEADORBIT_AUTO_MERGE: "false"
           LEADORBIT_ISSUE_HOLD_HOURS: "24"
           LEADORBIT_REQUIRED_CHECKS: "backend-tests,frontend-checks"
           STARRED_USER: ${{ (github.event_name == 'watch' && github.event.action == 'started') && github.event.sender.login || '' }}

@@ -361,6 +361,22 @@
                     </div>
                 </div>
 
+                <div class="d-flex flex-wrap align-items-center justify-content-end gap-2 mb-2">
+                    <label for="lead-ordering" class="small text-muted">Sort leads by</label>
+                    <select id="lead-ordering" class="form-select form-select-sm w-auto">
+                        <option value="">Default order</option>
+                        <option value="-created_at">Newest first</option>
+                        <option value="created_at">Oldest first</option>
+                        <option value="-score">Score (high to low)</option>
+                        <option value="score">Score (low to high)</option>
+                        <option value="first_name">First name (A–Z)</option>
+                        <option value="-first_name">First name (Z–A)</option>
+                        <option value="email">Email (A–Z)</option>
+                        <option value="-email">Email (Z–A)</option>
+                        <option value="company">Company (A–Z)</option>
+                        <option value="-company">Company (Z–A)</option>
+                    </select>
+                </div>
                 <div class="table-shell">
                     <div class="table-responsive">
                         <table class="table table-hover mb-0 align-middle">
@@ -1245,8 +1261,17 @@
             }
         }
 
-        async function fetchLeadsWithFilters(params = {}) {
-            const qs = new URLSearchParams(params).toString();
+        const leadOrdering = document.getElementById('lead-ordering');
+        let appliedOrdering = '';
+
+        function leadQuery(params, ordering) {
+            const query = new URLSearchParams(params);
+            if (ordering) query.set('ordering', ordering);
+            return query;
+        }
+
+        async function fetchLeadsWithFilters(params = {}, ordering = appliedOrdering) {
+            const qs = leadQuery(params, ordering).toString();
             const endpoint = qs ? `/leads/?${qs}` : '/leads/';
             const res = await fetchWithAuth(endpoint);
             if (!res.ok) throw new Error('Failed to fetch leads');
@@ -1263,7 +1288,7 @@
             button.innerHTML = '<span class="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true"></span> Exporting...';
 
             try {
-                const params = new URLSearchParams(activeFilters || {});
+                const params = leadQuery(activeFilters, appliedOrdering);
                 const searchQuery = (document.getElementById('lead-search')?.value || '').trim();
                 if (searchQuery) {
                     params.set('search', searchQuery);
@@ -1307,14 +1332,16 @@
 
         async function refreshFilteredLeads(params, loadingMessage = 'Applying filters…') {
             const request = ++filterRequest;
+            const ordering = leadOrdering.value;
             const status = document.getElementById('leads-results-status');
             const table = document.getElementById('leads-table-body');
             table.setAttribute('aria-busy', 'true');
             status.textContent = loadingMessage;
             try {
-                const leads = await fetchLeadsWithFilters(params);
+                const leads = await fetchLeadsWithFilters(params, ordering);
                 if (request !== filterRequest) return;
                 activeFilters = params;
+                appliedOrdering = ordering;
                 leadsLoaded = true;
                 updateFilterIndicator(params);
                 allLeads = leads;
@@ -1322,6 +1349,7 @@
                 applySearch();
             } catch (error) {
                 if (request !== filterRequest) return;
+                leadOrdering.value = appliedOrdering;
                 status.textContent = leadsLoaded
                     ? 'Could not refresh leads. Previous results are still shown. Please retry.'
                     : 'Could not load leads. Please retry.';
@@ -1358,12 +1386,33 @@
             await refreshFilteredLeads(activeFilters, 'Loading leads…');
         }
 
+        let historyRequest = 0;
         async function loadImportHistory() {
-            const res = await fetchWithAuth('/lead-import-jobs/');
-            if (!res.ok) return;
-            const payload = await res.json();
-            allImportJobs = Array.isArray(payload) ? payload : (payload.results || []);
-            renderImportHistory(allImportJobs);
+            const request = ++historyRequest;
+            const body = document.getElementById('import-history-body');
+            body.setAttribute('aria-busy', 'true');
+            try {
+                const res = await fetchWithAuth('/lead-import-jobs/');
+                if (!res.ok) throw new Error('Failed to fetch import history');
+                const payload = await res.json();
+                if (request !== historyRequest) return;
+                allImportJobs = Array.isArray(payload) ? payload : (payload.results || []);
+                renderImportHistory(allImportJobs);
+            } catch (error) {
+                if (request !== historyRequest) return;
+                body.innerHTML = `
+                    <tr><td colspan="6" class="text-center py-4">
+                        <span role="alert" class="text-danger">Could not load import history.</span>
+                        <button type="button" class="btn btn-sm btn-outline-secondary ms-2">Retry</button>
+                    </td></tr>
+                `;
+                body.querySelector('button').addEventListener('click', event => {
+                    event.currentTarget.disabled = true;
+                    loadImportHistory();
+                });
+            } finally {
+                if (request === historyRequest) body.removeAttribute('aria-busy');
+            }
         }
 
         // A successful upload is only queued (202). Poll the detail endpoint
@@ -1435,6 +1484,7 @@
 
             await loadTags();
 
+            leadOrdering.addEventListener('change', () => refreshFilteredLeads(activeFilters, 'Sorting leads…'));
             document.getElementById('lead-search').addEventListener('input', applySearch);
             document.getElementById('refresh-history-btn').addEventListener('click', loadImportHistory);
 
@@ -1724,6 +1774,11 @@
                     rerun.addEventListener('click', () => {
                         document.getElementById('scrape-query').value = rerun.dataset.query;
                         document.getElementById('scrape-limit').value = rerun.dataset.limit;
+                        if (Array.isArray(job.sources)) {
+                            document.querySelectorAll('.scrape-source-cb').forEach(checkbox => {
+                                checkbox.checked = job.sources.includes(checkbox.value);
+                            });
+                        }
                         document.getElementById('scrape-new-tab').click();
                     });
 

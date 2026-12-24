@@ -1,5 +1,7 @@
 from rest_framework import serializers
 from django.db.models import Q
+from django.db import transaction
+from uuid import UUID
 
 from .models import Campaign, CampaignLead, ConnectedEmailAccount, SequenceStep, EmailTemplate
 
@@ -89,6 +91,7 @@ class CampaignSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Connected account not found for the current user.")
         return value
 
+    @transaction.atomic
     def create(self, validated_data):
         connected_account_id = validated_data.pop('connected_account_id', None)
         steps_payload = self._extract_steps_payload()
@@ -110,7 +113,9 @@ class CampaignSerializer(serializers.ModelSerializer):
 
         return campaign
 
+    @transaction.atomic
     def update(self, instance, validated_data):
+        instance = Campaign.objects.select_for_update().get(pk=instance.pk)
         steps_payload = self._extract_steps_payload()
         has_connected_account = 'connected_account_id' in self.initial_data
         connected_account_id = validated_data.pop('connected_account_id', None)
@@ -152,26 +157,65 @@ class CampaignSerializer(serializers.ModelSerializer):
         value['steps'] = steps_payload
         return value
 
+    @transaction.atomic
     def _sync_sequence_steps(self, campaign, raw_steps):
-        SequenceStep.objects.filter(campaign=campaign).delete()
+        Campaign.objects.select_for_update().get(pk=campaign.pk)
+        existing = list(SequenceStep.objects.select_for_update().filter(campaign=campaign))
+        by_id = {step.pk: step for step in existing}
+        by_order = {}
+        for step in existing:
+            by_order.setdefault(step.step_order, []).append(step)
 
-        step_objects = []
-        for index, raw_step in enumerate(raw_steps):
-            normalized = self._normalize_step(raw_step, index)
-            step_objects.append(
-                SequenceStep(
-                    organization=campaign.organization,
-                    campaign=campaign,
-                    step_order=index + 1,
-                    channel_type=normalized['channel_type'],
-                    delay_minutes=normalized['delay_minutes'],
-                    template_subject=normalized['template_subject'],
-                    template_body=normalized['template_body'],
+        # Reserve explicit identities before resolving legacy positional payloads.
+        reserved = set()
+        matches = {}
+        for index, raw in enumerate(raw_steps):
+            if not isinstance(raw, dict):
+                raise serializers.ValidationError({'steps': 'Each step must be an object.'})
+            if raw.get('id') is None:
+                continue
+            try:
+                step_id = UUID(str(raw['id']))
+            except (ValueError, TypeError, AttributeError):
+                raise serializers.ValidationError({'steps': 'Invalid step ID.'})
+            if step_id not in by_id or step_id in reserved:
+                raise serializers.ValidationError({'steps': 'Unknown or duplicate campaign step ID.'})
+            reserved.add(step_id)
+            matches[index] = by_id[step_id]
+
+        retained = set(reserved)
+        for index, raw in enumerate(raw_steps):
+            step = matches.get(index)
+            # Explicit null identifies a new step; omitted ID supports legacy clients.
+            if step is None and 'id' not in raw:
+                candidates = [item for item in by_order.get(index + 1, [])
+                              if item.pk not in retained]
+                if len(candidates) == 1:
+                    step = candidates[0]
+            normalized = self._normalize_step(raw, index)
+            if step is None:
+                step = SequenceStep.objects.create(
+                    organization=campaign.organization, campaign=campaign, **normalized,
                 )
-            )
+            else:
+                for field, value in normalized.items():
+                    setattr(step, field, value)
+                step.save(update_fields=list(normalized))
+            retained.add(step.pk)
 
-        if step_objects:
-            SequenceStep.objects.bulk_create(step_objects)
+        removed = set(by_id) - retained
+        if removed:
+            # A null current_step on a runnable lead restarts the sequence.
+            # Stop only leads whose current step was explicitly removed.
+            CampaignLead.objects.filter(
+                campaign=campaign, current_step_id__in=removed,
+                status__in=['ENROLLED', 'ACTIVE', 'PAUSED'],
+            ).update(status='SKIPPED', next_execution_time=None, ooo_resume_at=None)
+            SequenceStep.objects.filter(campaign=campaign, pk__in=removed).delete()
+
+        # Settings hold builder-only metadata; relational rows own identities.
+        if getattr(campaign, '_prefetched_objects_cache', None):
+            campaign._prefetched_objects_cache.pop('steps', None)
 
     def _normalize_step(self, raw_step, index):
         if not isinstance(raw_step, dict):

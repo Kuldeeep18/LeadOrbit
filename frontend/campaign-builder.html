@@ -1480,6 +1480,7 @@
 
         const params = new URLSearchParams(window.location.search);
         const editId = params.get('id');
+        let campaignLoadBlocked = params.has('id');
         // Display Campaign ID
 function updateCampaignIdDisplay() {
     const wrapper = document.getElementById('campaign-id-wrap');
@@ -2055,10 +2056,9 @@ ${rows || `
 
         function previewSelectedEmail(step) {
             const saved = savedSequenceSteps.find(item =>
-                item.step_order === selectedNodeIndex + 1 && item.channel_type === 'EMAIL'
+                item.id === step.id && item.channel_type === 'EMAIL'
             );
-            // A save can recreate SequenceStep IDs. Do not assume a local index
-            // or unsaved draft has the same identity as the stored email.
+            // Preview only the persisted identity and matching saved content.
             const matches = saved?.id && (saved.template_subject || '') === (step.subject || '') &&
                 (saved.template_body || '') === (step.body || '');
             openStepPreview({
@@ -2083,10 +2083,11 @@ ${rows || `
         }
 
         async function persistCampaign() {
+            if (campaignLoadBlocked) throw new Error('Existing campaign could not be loaded. Reload before saving.');
             const name = document.getElementById('campaign-name').value;
-            // const settings = { steps: steps.map((s, i) => ({ ...s, step_order: i + 1 })) };
+            // const settings = { steps: steps.map((s, i) => ({ ...s, id: s.id ?? null, step_order: i + 1 })) };
             const settings = {
-    steps: steps.map((s, i) => ({ ...s, step_order: i + 1 })),
+    steps: steps.map((s, i) => ({ ...s, id: s.id ?? null, step_order: i + 1 })),
 
     stop_on_reply:
         document.getElementById('setting-stop-reply').checked,
@@ -2132,6 +2133,7 @@ ${rows || `
             const data = await res.json();
 campaignId = data.id;
             rememberSavedSequence(data);
+            steps = steps.map((step, index) => ({ ...step, id: savedSequenceSteps.find(saved => saved.step_order === index + 1)?.id ?? null }));
 
 updateCampaignIdDisplay();
             announceSave('Campaign saved.');
@@ -3082,7 +3084,7 @@ return data;
                 announceSave('Campaign operation failed: ' + e.message);
                 showToast('Error: ' + e.message, true);
             } finally {
-                btn.disabled = false;
+                btn.disabled = campaignLoadBlocked;
                 setNextButtonLabel();
             }
         });
@@ -3109,12 +3111,13 @@ return data;
             } catch (e) {
                 showToast(e.message || 'Unable to save campaign.', true);
             } finally {
-                nextBtn.disabled = false;
+                nextBtn.disabled = campaignLoadBlocked;
             }
         });
 
         // ─── INIT ───────────────────────────
         document.addEventListener('DOMContentLoaded', async () => {
+            document.getElementById('next-step-btn').disabled = campaignLoadBlocked;
             document.getElementById('copy-campaign-id-btn')
     .addEventListener('click', copyCampaignId);
 
@@ -3154,11 +3157,13 @@ updateCampaignIdDisplay();
             } catch (e) { console.warn('No connected accounts'); }
 
             // Load existing campaign
-            if (editId) {
+            if (campaignLoadBlocked) {
                 try {
                     const res = await fetchWithAuth(`/campaigns/${encodeURIComponent(editId)}/`);
-                    if (res.ok) {
+                    if (!res.ok) throw new Error(`Campaign load failed (${res.status}).`);
+                    {
                         const data = await res.json();
+                        if (String(data.id) !== String(editId)) throw new Error('Unexpected campaign response.');
                        campaignId = data.id;
             rememberSavedSequence(data);
 
@@ -3178,9 +3183,10 @@ document.getElementById('campaign-name').value = data.name;
                         }
                         // Restore steps from settings
                         if (Array.isArray(data.settings?.steps)) {
-                            steps = data.settings.steps;
+                            steps = data.settings.steps.map((step, index) => ({ ...step, id: savedSequenceSteps.find(saved => saved.step_order === index + 1)?.id ?? null }));
                         } else if (Array.isArray(data.steps)) {
                             steps = data.steps.map(saved => ({
+                                id: saved.id,
                                 type: saved.channel_type,
                                 subject: saved.template_subject || '',
                                 body: saved.template_body || '',
@@ -3201,11 +3207,21 @@ document.getElementById('setting-track-clicks').checked =
 
 document.getElementById('setting-daily-limit').value =
     settings.daily_limit ?? 100;
+                        campaignLoadBlocked = false;
                     }
-                } catch (e) { console.error(e); }
+                } catch (e) {
+                    campaignLoadBlocked = true;
+                    const error = document.createElement('div');
+                    error.className = 'alert alert-danger m-3';
+                    error.setAttribute('role', 'alert');
+                    error.textContent = 'Unable to load this campaign. Reload the page or return to Campaigns. Saving is disabled.';
+                    document.body.prepend(error);
+                    showToast(error.textContent, true);
+                }
             }
 
             switchTab('sequence');
+            document.getElementById('next-step-btn').disabled = campaignLoadBlocked;
         });
     </script>
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
