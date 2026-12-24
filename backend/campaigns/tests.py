@@ -3498,6 +3498,7 @@ class GoogleOAuthStateTests(APITestCase):
                 'refresh_token': 'refresh-token',
                 'expires_in': 3600,
             }
+            mock_get.return_value.status_code = 200
             mock_get.return_value.json.return_value = {'email': 'sender@example.test'}
 
             signed_state = signing.dumps(
@@ -4504,3 +4505,125 @@ class SequenceIdentityTests(APITestCase):
             self.campaign.refresh_from_db()
             self.assertEqual(self.campaign.name, 'Sequence')
             self.assertEqual(self.campaign.steps.count(), 2)
+
+
+class OAuthAndConnectedAccountEmailVerificationTests(APITestCase):
+    def setUp(self):
+        self.org = Organization.objects.create(name='Verified Org')
+        self.other_org = Organization.objects.create(name='Other Verified Org')
+        self.unverified_user = User.objects.create_user(
+            email='unverified@acme.test',
+            password='StrongPass123!',
+            organization=self.org,
+            role=User.ROLE_MANAGER,
+            is_email_verified=False,
+        )
+        self.verified_user = User.objects.create_user(
+            email='verified@acme.test',
+            password='StrongPass123!',
+            organization=self.org,
+            role=User.ROLE_MANAGER,
+            is_email_verified=True,
+        )
+        self.account = ConnectedEmailAccount._default_manager.create(
+            organization=self.org,
+            connected_by=self.unverified_user,
+            email_address='mailbox@acme.test',
+            provider='CUSTOM',
+            access_token='synthetic-access',
+        )
+
+    def _signed_state(self, user, org):
+        return signing.dumps(
+            {
+                'user_id': str(user.id),
+                'org_id': str(org.id),
+                'frontend_origin': 'https://app.example.test',
+            },
+            salt='leadorbit-google-oauth-state',
+        )
+
+    def test_unverified_user_receives_403_across_oauth_and_connected_account_views(self):
+        self.client.force_authenticate(self.unverified_user)
+
+        start_res = self.client.post('/api/v1/auth/google/start/', {}, format='json')
+        self.assertEqual(start_res.status_code, 403)
+
+        list_res = self.client.get('/api/v1/connected-accounts/')
+        self.assertEqual(list_res.status_code, 403)
+
+        create_res = self.client.post(
+            '/api/v1/connected-accounts/',
+            {'email_address': 'new@acme.test'},
+            format='json',
+        )
+        self.assertEqual(create_res.status_code, 403)
+
+        delete_res = self.client.delete(f'/api/v1/connected-accounts/{self.account.pk}/')
+        self.assertEqual(delete_res.status_code, 403)
+        self.assertTrue(
+            ConnectedEmailAccount._default_manager.filter(pk=self.account.pk).exists()
+        )
+
+    def test_callback_rejects_inactive_unverified_and_mismatched_org_users(self):
+        inactive_user = User.objects.create_user(
+            email='inactive@acme.test',
+            password='StrongPass123!',
+            organization=self.org,
+            role=User.ROLE_MEMBER,
+            is_active=False,
+            is_email_verified=True,
+        )
+        cases = (
+            (inactive_user, self.org, 'inactive user'),
+            (self.unverified_user, self.org, 'unverified user'),
+            (self.verified_user, self.other_org, 'mismatched org'),
+        )
+        for user, org, label in cases:
+            with self.subTest(case=label), patch('campaigns.google_auth_views.requests.post') as mock_post:
+                response = self.client.get(
+                    '/api/v1/auth/google/callback',
+                    {'code': 'auth-code', 'state': self._signed_state(user, org)},
+                )
+                self.assertEqual(response.status_code, 302)
+                self.assertIn('google_auth=error', response['Location'])
+                self.assertIn('reason=no_user', response['Location'])
+                mock_post.assert_not_called()
+
+    def test_callback_handles_non_200_and_invalid_json_userinfo_response(self):
+        state = self._signed_state(self.verified_user, self.org)
+
+        for status_code, json_side_effect, label in (
+            (502, {'email': 'sender@acme.test'}, 'non-200 status'),
+            (200, ValueError('invalid json'), 'invalid json'),
+        ):
+            with self.subTest(case=label), patch(
+                'campaigns.google_auth_views.requests.post'
+            ) as mock_post, patch(
+                'campaigns.google_auth_views.requests.get'
+            ) as mock_get:
+                mock_post.return_value.status_code = 200
+                mock_post.return_value.json.return_value = {
+                    'access_token': 'access-token',
+                    'refresh_token': 'refresh-token',
+                    'expires_in': 3600,
+                }
+                mock_get.return_value.status_code = status_code
+                if isinstance(json_side_effect, Exception):
+                    mock_get.return_value.json.side_effect = json_side_effect
+                else:
+                    mock_get.return_value.json.return_value = json_side_effect
+
+                response = self.client.get(
+                    '/api/v1/auth/google/callback',
+                    {'code': 'auth-code', 'state': state},
+                )
+                self.assertEqual(response.status_code, 302)
+                self.assertIn('google_auth=error', response['Location'])
+                self.assertIn('reason=userinfo_failed', response['Location'])
+                self.assertFalse(
+                    ConnectedEmailAccount._default_manager.filter(
+                        organization=self.org,
+                        provider='GOOGLE',
+                    ).exists()
+                )
