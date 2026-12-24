@@ -261,12 +261,13 @@ def send_gmail(account, to_email, subject, body_html, unsubscribe_url=None, thre
     return sent.get('id')
 
 
-def check_for_replies(account, sent_message_ids):
+def check_for_replies(account, sent_message_ids, *, include_identity=False):
     """
     Poll the Gmail inbox for replies to any of the given message IDs.
 
     Returns a dict: { sent_message_id: reply_snippet, ... }
     Only includes IDs that actually received a reply.
+    With include_identity, values are dictionaries containing the inbound ID and snippet.
     """
     service = _build_service(account)
     replies = {}
@@ -293,7 +294,13 @@ def check_for_replies(account, sent_message_ids):
             # The newest message from someone else in the thread is the reply.
             for m in reversed(thread.get('messages', [])):
                 if m.get('id') != msg_id and _is_reply_from_recipient(m, account.email_address):
-                    replies[msg_id] = m.get('snippet', '(reply detected)')
+                    snippet = m.get('snippet', '(reply detected)')
+                    if include_identity:
+                        if not m.get('id'):
+                            continue
+                        replies[msg_id] = {'id': m['id'], 'text': snippet, 'internal_date': m.get('internalDate')}
+                    else:
+                        replies[msg_id] = snippet
                     break
         except Exception as e:
             logger.warning(f"Error checking reply for {msg_id}: {e}")

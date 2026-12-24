@@ -6,6 +6,7 @@ import logging
 import socket
 import time
 import urllib.parse
+import uuid
 
 import requests
 from datetime import timedelta
@@ -18,7 +19,7 @@ from django.db import transaction
 from django.db.models import Exists, F, OuterRef, Q
 from django.utils import timezone
 
-from .ai import analyze_reply, classify_reply, personalize_email
+from .ai import analyze_reply, _fallback_classify_reply, personalize_email, VALID_REPLY_CLASSIFICATIONS
 from .email_rendering import plain_text_to_html
 from .gmail_service import (
     build_unsubscribe_url,
@@ -462,12 +463,18 @@ def _detect_reply_for_campaign_lead(clead):
         return False
 
     try:
-        replies = check_for_replies(account, message_ids)
+        replies = check_for_replies(account, message_ids, include_identity=True)
     except Exception as err:
         logger.warning(f"Reply lookup failed for {clead.lead.email}: {err}")
         return False
 
-    return any(mid in replies for mid in message_ids)
+    matched = next((mid for mid in reversed(message_ids) if mid in replies), None)
+    if matched is None:
+        return False
+    reply_id, reply_text = _gmail_reply_identity(replies[matched])
+    if getattr(django_settings, 'ENABLE_AUTO_REPLY_DETECTION', False):
+        _claim_gmail_reply(clead.pk, reply_id, reply_text, timezone.now(), enqueue_only=True)
+    return True
 
 
 def _execute_condition_event_step(clead, step, event_detected, now=None):
@@ -609,7 +616,7 @@ def _execute_condition_reply_step(clead, step, now=None):
     return
 
 
-def _handle_detected_campaign_reply(clead, now=None, reply_text=''):
+def _handle_detected_campaign_reply(clead, now=None, reply_text='', classification=None):
     """
     Persist a detected reply and apply the campaign stop/branching policy.
 
@@ -622,7 +629,23 @@ def _handle_detected_campaign_reply(clead, now=None, reply_text=''):
     clead.last_replied_at = now
     update_fields = ['last_replied_at']
 
-    classification = analyze_reply(reply_text, getattr(clead, 'organization', None))
+    if classification is None:
+        classification = analyze_reply(
+            reply_text, getattr(clead, 'organization', None), fallback_on_unavailable=True,
+        )
+    # A scheduler may have stopped the enrollment while classification ran.
+    # Persist the reply and opt-out without restarting the sequence.
+    if clead.status == 'REPLIED':
+        category = classification.get('category')
+        if reply_text and category != 'OUT_OF_OFFICE':
+            clead.reply_classification = category if category in VALID_REPLY_CLASSIFICATIONS else _fallback_classify_reply(reply_text)
+            update_fields.append('reply_classification')
+            if clead.reply_classification == 'UNSUBSCRIBE' and not clead.lead.global_unsubscribe:
+                clead.lead.global_unsubscribe = True
+                clead.lead.save(update_fields=['global_unsubscribe'])
+        clead.save(update_fields=update_fields)
+        return
+
     if classification.get('category') == 'OUT_OF_OFFICE':
         resume_at = now + timedelta(days=7)
         clead.status = 'PAUSED'
@@ -641,8 +664,8 @@ def _handle_detected_campaign_reply(clead, now=None, reply_text=''):
         return
 
     if reply_text:
-        org = getattr(clead, 'organization', None)
-        reply_label = classify_reply(reply_text, organization=org)
+        category = classification.get('category')
+        reply_label = category if category in VALID_REPLY_CLASSIFICATIONS else _fallback_classify_reply(reply_text)
         clead.reply_classification = reply_label
         update_fields.append('reply_classification')
         if reply_label == 'UNSUBSCRIBE' and not clead.lead.global_unsubscribe:
@@ -1217,6 +1240,89 @@ def resume_ooo_paused_lead(campaign_lead_id, expected_resume_at):
     return {'status': 'resumed', 'campaign_lead_id': str(clead.pk)}
 
 
+REPLY_CLAIM_SECONDS = 15 * 60
+MAX_PROCESSED_REPLY_IDS = 200
+
+
+def _gmail_reply_identity(reply):
+    if isinstance(reply, dict):
+        return reply['id'], reply['text']
+    return 'legacy:' + hashlib.sha256(reply.encode()).hexdigest(), reply
+
+
+def _claim_gmail_reply(lead_id, reply_id=None, reply_text=None, detected_at=None, *, enqueue_only=False):
+    """Persist arrivals before leasing the oldest pending reply."""
+    with transaction.atomic():
+        current = CampaignLead.objects.select_for_update().filter(pk=lead_id).first()
+        if current is None:
+            return None
+        queue = list(current.pending_reply_queue)
+        # A fetched reply remains actionable even if enrollment stopped concurrently.
+        if reply_id is not None and reply_id not in current.processed_reply_ids:
+            if not any(item['id'] == reply_id for item in queue):
+                queue.append({'id': reply_id, 'text': reply_text, 'at': detected_at.isoformat()})
+        if queue != current.pending_reply_queue:
+            current.pending_reply_queue = queue
+            current.save(update_fields=['pending_reply_queue'])
+        if enqueue_only or not queue:
+            return None
+        claim = current.reply_processing_claim or {}
+        now = timezone.now().timestamp()
+        if claim.get('expires_at', 0) > now:
+            return None
+        token = str(uuid.uuid4())
+        item = queue[0]
+        current.reply_processing_claim = {
+            'token': token, 'reply_id': item['id'], 'expires_at': now + REPLY_CLAIM_SECONDS,
+        }
+        current.save(update_fields=['reply_processing_claim'])
+        return token, current.organization, item
+
+
+def _release_gmail_reply_claim(lead_id, token):
+    with transaction.atomic():
+        current = CampaignLead.objects.select_for_update().filter(pk=lead_id).first()
+        if current and (current.reply_processing_claim or {}).get('token') == token:
+            current.reply_processing_claim = {}
+            current.save(update_fields=['reply_processing_claim'])
+
+
+def _process_gmail_reply(lead_id, reply_id=None, reply_text=None, detected_at=None):
+    from django.utils.dateparse import parse_datetime
+
+    claimed = _claim_gmail_reply(lead_id, reply_id, reply_text, detected_at)
+    if not claimed:
+        return False
+    token, organization, item = claimed
+    try:
+        classification = analyze_reply(item['text'], organization, fallback_on_unavailable=True)
+        with transaction.atomic():
+            current = CampaignLead.objects.select_for_update().filter(pk=lead_id).first()
+            if (current is None or (current.reply_processing_claim or {}).get('token') != token
+                    or item['id'] in current.processed_reply_ids):
+                return False
+            # Other stopped states must never be resumed by a delayed reply.
+            if current.status in ['ACTIVE', 'ENROLLED', 'FINISHED', 'REPLIED']:
+                _handle_detected_campaign_reply(
+                    current, now=parse_datetime(item['at']), reply_text=item['text'], classification=classification,
+                )
+            else:
+                category = classification.get('category')
+                if category in VALID_REPLY_CLASSIFICATIONS:
+                    current.reply_classification = category
+                    current.save(update_fields=['reply_classification'])
+                    if category == 'UNSUBSCRIBE' and not current.lead.global_unsubscribe:
+                        current.lead.global_unsubscribe = True
+                        current.lead.save(update_fields=['global_unsubscribe'])
+            current.processed_reply_ids = [*current.processed_reply_ids, item['id']][-MAX_PROCESSED_REPLY_IDS:]
+            current.pending_reply_queue = [entry for entry in current.pending_reply_queue if entry['id'] != item['id']]
+            current.reply_processing_claim = {}
+            current.save(update_fields=['processed_reply_ids', 'pending_reply_queue', 'reply_processing_claim'])
+        return True
+    finally:
+        _release_gmail_reply_claim(lead_id, token)
+
+
 @shared_task
 def poll_gmail_for_replies():
     """
@@ -1246,7 +1352,7 @@ def poll_gmail_for_replies():
         msg_ids = [mid for cl in leads for mid in cl.message_ids()]
 
         try:
-            replies = check_for_replies(account, msg_ids)
+            replies = check_for_replies(account, msg_ids, include_identity=True)
         except Exception as e:
             logger.error(f"Failed to poll replies for {account.email_address}: {e}")
             continue
@@ -1256,17 +1362,41 @@ def poll_gmail_for_replies():
             matched = next((mid for mid in reversed(clead.message_ids()) if mid in replies), None)
             if matched is not None:
                 detected_at = timezone.now()
-                _handle_detected_campaign_reply(
-                    clead,
-                    now=detected_at,
-                    reply_text=replies[matched],
-                )
+                reply = replies[matched]
+                if isinstance(reply, dict):
+                    reply_id, reply_text = reply['id'], reply['text']
+                    # Legacy enrollments have a reply timestamp but no message IDs.
+                    # Ignore messages already present when that reply was detected.
+                    if clead.last_replied_at and not clead.processed_reply_ids and not clead.pending_reply_queue:
+                        try:
+                            received = int(reply.get('internal_date') or 0) / 1000
+                        except (TypeError, ValueError):
+                            received = 0
+                        if not received or received <= clead.last_replied_at.timestamp():
+                            continue
+                else:
+                    reply_id, reply_text = _gmail_reply_identity(reply)
+                try:
+                    processed = _process_gmail_reply(clead.pk, reply_id, reply_text, detected_at)
+                except Exception:
+                    logger.exception('Failed to process incoming reply for enrollment %s', clead.pk)
+                    continue
+                if not processed:
+                    continue
                 total_replies += 1
                 logger.info(
                     "Reply detected for %s in campaign %s",
                     clead.lead.email,
                     clead.campaign.name,
                 )
+
+    # Retry durable pending replies even if Gmail now returns a newer message.
+    pending_ids = CampaignLead.objects.exclude(pending_reply_queue=[]).values_list('pk', flat=True)
+    for lead_id in list(pending_ids):
+        try:
+            _process_gmail_reply(lead_id)
+        except Exception:
+            logger.exception('Failed to retry pending reply for enrollment %s', lead_id)
 
     return f"Detected {total_replies} new replies."
 

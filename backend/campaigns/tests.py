@@ -1916,6 +1916,18 @@ class CampaignWorkflowTests(APITestCase):
         self.assertEqual(campaign_lead.next_execution_time, scheduled_at)
         self.assertIsNotNone(campaign_lead.last_replied_at)
 
+        original_reply = campaign_lead.last_replied_at
+        with patch('campaigns.tasks.check_for_replies', return_value={message_id: 'replied'}) as check, patch(
+            'campaigns.tasks.analyze_reply',
+        ) as classify:
+            self.assertEqual(poll_gmail_for_replies(), 'Detected 0 new replies.')
+        check.assert_called_once()
+        classify.assert_not_called()
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.last_replied_at, original_reply)
+        self.assertEqual(campaign_lead.next_execution_time, scheduled_at)
+
+
     def test_email_webhook_respects_stop_on_reply_true(self):
         campaign_lead, _, _ = self._create_reply_setting_case(
             'Webhook stops on reply',
@@ -3202,7 +3214,7 @@ class CampaignWorkflowTests(APITestCase):
         cl.save(update_fields=['sent_message_ids'])
         with patch('campaigns.tasks.check_for_replies', return_value={'first': 'yes'}) as check:
             self.assertTrue(_detect_reply_for_campaign_lead(cl))
-            check.assert_called_once_with(cl.campaign.connected_account, cl.sent_message_ids)
+            check.assert_called_once_with(cl.campaign.connected_account, cl.sent_message_ids, include_identity=True)
             self.assertEqual(poll_gmail_for_replies(), 'Detected 1 new replies.')
         cl.refresh_from_db()
         self.assertEqual(cl.status, 'REPLIED')
@@ -3705,8 +3717,11 @@ class ReplyAnalyzerTests(APITestCase):
     def test_handle_detected_reply_persists_classification_and_unsubscribes(self):
         from unittest.mock import patch
         from campaigns.tasks import _handle_detected_campaign_reply
-        with patch('campaigns.tasks.classify_reply', return_value='UNSUBSCRIBE'):
+        with patch('campaigns.tasks.analyze_reply', return_value={'category': 'UNSUBSCRIBE'}) as analyze:
             _handle_detected_campaign_reply(self.clead, reply_text='Please unsubscribe me immediately.')
+        analyze.assert_called_once_with(
+            'Please unsubscribe me immediately.', self.clead.organization, fallback_on_unavailable=True,
+        )
         self.clead.refresh_from_db()
         self.lead.refresh_from_db()
         self.assertEqual(self.clead.reply_classification, 'UNSUBSCRIBE')
