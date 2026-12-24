@@ -1504,6 +1504,10 @@ class LeadScrapeTests(APITestCase):
             self.assertFalse(_is_allowed_by_robots('https://example.com/private/page'))
             self.assertTrue(_is_allowed_by_robots('https://example.com/public/page'))
 
+        for status_code in (401, 403):
+            with patch('requests.get', return_value=MagicMock(status_code=status_code, text='')):
+                self.assertFalse(_is_allowed_by_robots('https://example.com/public/page'))
+
     @override_settings(GEMINI_API_KEY='server-key')
     def test_extract_leads_returns_empty_on_malformed_json(self):
         from unittest.mock import MagicMock, patch

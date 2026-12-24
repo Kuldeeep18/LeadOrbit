@@ -289,6 +289,8 @@ def _is_allowed_by_robots(url, user_agent='LeadOrbitBot', timeout=5):
         parsed = urllib.parse.urlparse(url)
         robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
         resp = requests.get(robots_url, timeout=timeout, headers={'User-Agent': user_agent})
+        if resp.status_code in (401, 403):
+            return False
         if resp.status_code != 200:
             return True
         rp = urllib.robotparser.RobotFileParser()
