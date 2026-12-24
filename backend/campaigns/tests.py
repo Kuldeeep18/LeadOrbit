@@ -2711,6 +2711,9 @@ class CampaignWorkflowTests(APITestCase):
             status='PAUSED',
         )
 
+        SequenceStep.objects.create(
+            campaign=campaign, organization=self.organization, step_order=1, channel_type='EMAIL',
+        )
         with patch('campaigns.tasks.process_active_leads.delay') as mocked_delay:
             response = self.client.post(f'/api/v1/campaigns/{campaign.id}/resume/', {}, format='json')
 
@@ -2719,6 +2722,57 @@ class CampaignWorkflowTests(APITestCase):
         self.assertEqual(campaign.status, 'ACTIVE')
         self.assertEqual(response.data['status'], 'ACTIVE')
         mocked_delay.assert_called_once()
+
+    def test_campaign_and_template_counters_are_read_only(self):
+        for route, payload, fields in [
+            ('campaigns', {'name': 'Outreach'},
+             ['sent_count', 'open_count', 'reply_count', 'clicked_count', 'bounced_count']),
+            ('email-templates', {'name': 'Intro', 'subject': 'Hello', 'body': 'Hi'}, ['usage_count']),
+        ]:
+            with self.subTest(route=route):
+                url = f'/api/v1/{route}/'
+                counters = dict.fromkeys(fields, 99)
+                created = self.client.post(url, {**payload, **counters}, format='json')
+                self.assertEqual(created.status_code, 201, created.data)
+                updated = self.client.patch(f"{url}{created.data['id']}/", counters, format='json')
+                self.assertEqual(updated.status_code, 200, updated.data)
+                for field in fields:
+                    self.assertEqual(created.data[field], 0)
+                    self.assertEqual(updated.data[field], 0)
+
+    @patch('campaigns.tasks.process_active_leads.delay')
+    def test_resume_requires_steps_and_a_valid_sender(self, enqueue):
+        campaign = Campaign.objects.create(organization=self.organization, name='Paused', status='PAUSED')
+        url = f'/api/v1/campaigns/{campaign.id}/'
+        self.assertEqual(self.client.post(url + 'resume/').status_code, 400)
+        SequenceStep.objects.create(
+            campaign=campaign, organization=self.organization, step_order=1, channel_type='EMAIL',
+        )
+        teammate = User.objects.create_user(email='other@acme.test', organization=self.organization)
+        for org, owner in [(self.organization, teammate), (Organization.objects.create(name='Other'), self.user)]:
+            account = ConnectedEmailAccount.objects.create(
+                organization=org, connected_by=owner, email_address=owner.email,
+            )
+            campaign.connected_account = account
+            campaign.save(update_fields=['connected_account'])
+            self.assertEqual(self.client.post(url + 'resume/').status_code, 400)
+            clone = self.client.post(url + 'duplicate/')
+            self.assertEqual(clone.status_code, 201, clone.data)
+            self.assertIsNone(Campaign.objects.get(pk=clone.data['id']).connected_account_id)
+
+        account.delete()
+        self.assertEqual(self.client.post(url + 'resume/').status_code, 400)
+        campaign.refresh_from_db()
+        self.assertEqual(campaign.status, 'PAUSED')
+        enqueue.assert_not_called()
+
+        replacement = ConnectedEmailAccount.objects.create(
+            organization=self.organization, connected_by=self.user, email_address=self.user.email,
+        )
+        updated = self.client.patch(url, {'connected_account_id': str(replacement.pk)}, format='json')
+        self.assertEqual(updated.status_code, 200, updated.data)
+        self.assertEqual(self.client.post(url + 'resume/').status_code, 200)
+        enqueue.assert_called_once()
 
     def test_resume_rejects_non_paused_campaign(self):
         campaign = Campaign.objects.create(

@@ -86,6 +86,8 @@ class Campaign(TenantModel):
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='DRAFT')
     settings = models.JSONField(default=dict, blank=True)
     connected_account = models.ForeignKey(ConnectedEmailAccount, on_delete=models.SET_NULL, null=True, blank=True, related_name='campaigns')
+    # SET_NULL alone cannot distinguish a disconnected sender from an optional one.
+    sender_disconnected = models.BooleanField(default=False, editable=False)
     last_sent_at = models.DateTimeField(
         null=True,
         blank=True,

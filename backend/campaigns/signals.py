@@ -3,9 +3,16 @@ Django signals to automatically maintain cached counters on Campaign model.
 This ensures real-time consistency when CampaignLead records are modified.
 """
 
-from django.db.models.signals import post_save, post_delete, pre_save
+from django.db.models.signals import post_save, post_delete, pre_delete, pre_save
 from django.dispatch import receiver
-from .models import CampaignLead, Campaign
+from .models import CampaignLead, Campaign, ConnectedEmailAccount
+
+
+@receiver(pre_delete, sender=ConnectedEmailAccount)
+def mark_disconnected_sender(sender, instance, using, **kwargs):
+    Campaign._base_manager.using(using).filter(connected_account_id=instance.pk).update(
+        sender_disconnected=True,
+    )
 
 
 def _update_campaign_counters(campaign):
