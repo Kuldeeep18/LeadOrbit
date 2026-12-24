@@ -1,5 +1,5 @@
 """Request-local Gemini transport; never mutate SDK global credentials."""
-from time import sleep
+from time import monotonic, sleep
 from urllib.parse import quote
 
 import requests
@@ -16,19 +16,31 @@ def generate_text(api_key, model, prompt, *, json_response=False):
     try:
         # Retry explicit service-unavailable responses only, matching the old SDK.
         # Three attempts maximum; avoid replaying ambiguous network timeouts.
+        deadline = monotonic() + 75
         for attempt in range(3):
+            remaining = deadline - monotonic()
+            if remaining <= 1:
+                raise ValueError('Retry budget exhausted')
+            connect = min(5, remaining / 2)
+            read = min(60, remaining - connect)
             response = requests.post(
                 url, headers={'x-goog-api-key': api_key}, json=payload,
-                timeout=(5, 60), allow_redirects=False,
+                timeout=(connect, read), allow_redirects=False,
             )
             if response.status_code != 503 or attempt == 2:
                 break
-            sleep(2 ** attempt)
+            delay = 2 ** attempt
+            if deadline - monotonic() <= delay + 1:
+                raise ValueError('Retry budget exhausted')
+            sleep(delay)
         if response.status_code != 200:
             raise ValueError('Unexpected provider status')
         parts = response.json()['candidates'][0]['content']['parts']
-        return ''.join(part.get('text', '') for part in parts
+        text = ''.join(part.get('text', '') for part in parts
                        if not part.get('thought'))
+        if not text.strip():
+            raise ValueError('Missing candidate text')
+        return text
     except Exception:
         # Never propagate provider bodies, request objects or credentials.
         raise RuntimeError('Gemini request failed.') from None
