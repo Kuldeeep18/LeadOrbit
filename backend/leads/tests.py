@@ -989,6 +989,16 @@ class LeadCsvMappingTests(APITestCase):
             enqueue.assert_not_called()
         self.assertFalse(LeadImportJob.objects.exists())
 
+    def test_csv_task_arguments_are_json_serializable(self):
+        with patch('leads.tasks.import_leads_from_csv.delay') as enqueue:
+            self.client.post(self.import_url, {
+                'file': self.upload(b'email\nfirst@example.com\n'),
+            }, format='multipart')
+        enqueue.assert_called_once()
+        args, kwargs = enqueue.call_args
+        self.assertEqual(args[1], str(self.user.organization_id))
+        json.dumps([args, kwargs])
+
     def test_header_only_and_empty_csv_are_rejected_without_enqueueing(self):
         cases = [
             b'Email,Name\n',
@@ -2305,6 +2315,9 @@ class LeadScrapeTests(APITestCase):
         # Simulate a legacy row that predates model normalization.
         BlockedDomain.objects.filter(pk=blocked.pk).update(domain='BLOCKED.Com')
         BlockedDomain.objects.create(organization=self.org, domain='xn--strae-oqa.de')
+        legacy = BlockedDomain.objects.create(organization=self.org, domain='xn--bcher-kva.example')
+        BlockedDomain.objects.filter(pk=legacy.pk).update(domain='bücher.example')
+        BlockedDomain.objects.create(organization=self.org, domain='xn--caf-dma.example')
         BlockedDomain.objects.create(organization=self.other_org, domain='valid.com')
         job = LeadScrapeJob.objects.create(
             organization=self.org,
@@ -2317,6 +2330,8 @@ class LeadScrapeTests(APITestCase):
         extracted_payload = [
             {'first_name': 'bad', 'last_name': 'email', 'email': 'not-an-email', 'company': 'X'},
             {'email': 'user@mail.straße.de'},
+            {'first_name': 'Bob', 'email': 'bob@shop.xn--bcher-kva.example'},
+            {'first_name': 'Jane', 'email': 'jane@café.example'},
             {'first_name': 'sub', 'last_name': 'blocked', 'email': 'user@mail.blocked.com', 'company': 'Blocked'},
             {
                 'first_name': '  alice ',
