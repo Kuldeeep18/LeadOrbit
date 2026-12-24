@@ -3,6 +3,7 @@ import re
 from celery import shared_task
 from django.conf import settings
 from campaigns.ai import _get_gemini_api_key
+from campaigns.gemini import generate_text
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from .csv_mapping import STANDARD_FIELD_ALIASES, normalize_header, read_csv
@@ -346,8 +347,6 @@ def _extract_leads_with_gemini(html_content, query, organization=None):
     if not cleaned_text:
         return []
 
-    import google.generativeai as genai
-
     prompt = (
         f"Extract business/contact leads matching the query '{query}' from the following "
         "directory page text. Return ONLY a JSON array of objects, each with keys: "
@@ -356,13 +355,7 @@ def _extract_leads_with_gemini(html_content, query, organization=None):
         f"{cleaned_text}"
     )
     try:
-        genai.configure(api_key=api_key)
-        model = genai.GenerativeModel(settings.GEMINI_MODEL)
-        response = model.generate_content(
-            prompt,
-            generation_config={'response_mime_type': 'application/json'},
-        )
-        raw_text = getattr(response, 'text', '') or '[]'
+        raw_text = generate_text(api_key, settings.GEMINI_MODEL, prompt, json_response=True) or '[]'
     except Exception:
         # Provider errors can contain credentials and are persisted in job history.
         raise RuntimeError('Gemini lead extraction failed. Check the workspace AI configuration.') from None
