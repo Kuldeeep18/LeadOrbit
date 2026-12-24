@@ -1,4 +1,5 @@
 """Request-local Gemini transport; never mutate SDK global credentials."""
+from time import sleep
 from urllib.parse import quote
 
 import requests
@@ -13,10 +14,16 @@ def generate_text(api_key, model, prompt, *, json_response=False):
     if json_response:
         payload['generationConfig'] = {'responseMimeType': 'application/json'}
     try:
-        response = requests.post(
-            url, headers={'x-goog-api-key': api_key}, json=payload,
-            timeout=(5, 60), allow_redirects=False,
-        )
+        # Retry explicit service-unavailable responses only, matching the old SDK.
+        # Three attempts maximum; avoid replaying ambiguous network timeouts.
+        for attempt in range(3):
+            response = requests.post(
+                url, headers={'x-goog-api-key': api_key}, json=payload,
+                timeout=(5, 60), allow_redirects=False,
+            )
+            if response.status_code != 503 or attempt == 2:
+                break
+            sleep(2 ** attempt)
         if response.status_code != 200:
             raise ValueError('Unexpected provider status')
         parts = response.json()['candidates'][0]['content']['parts']
