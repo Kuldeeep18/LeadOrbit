@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+    <meta name="referrer" content="no-referrer">
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Email Verification - LeadOrbit</title>
@@ -22,6 +23,11 @@
             const loginLink = document.getElementById('login-link');
             const params = new URLSearchParams(window.location.search);
             const token = params.get('token');
+            if (params.has('token')) {
+                params.delete('token');
+                const query = params.toString();
+                history.replaceState(null, '', location.pathname + (query ? '?' + query : '') + location.hash);
+            }
             const apiBase = API_BASE;
 
             if (!token) {
