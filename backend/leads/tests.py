@@ -1513,11 +1513,7 @@ class LeadScrapeTests(APITestCase):
         from unittest.mock import MagicMock, patch
         from leads.tasks import _extract_leads_with_gemini
 
-        fake_genai = MagicMock()
-        fake_genai.GenerativeModel.return_value.generate_content.return_value = MagicMock(
-            text='not-valid-json {{{'
-        )
-        with patch.dict('sys.modules', {'google.generativeai': fake_genai, 'google': MagicMock(generativeai=fake_genai)}):
+        with patch('leads.tasks.generate_text', return_value='not-valid-json {{{'):
             result = _extract_leads_with_gemini('<p>Hello world</p>', 'dentists', organization=self.org)
         self.assertEqual(result, [])
 
@@ -1558,14 +1554,11 @@ class LeadScrapeTests(APITestCase):
         ]:
             with self.subTest(workspace=workspace, server=server), self.settings(
                 GEMINI_API_KEY=server, GEMINI_MODEL='test-model',
-            ), patch('google.generativeai.configure') as configure, patch(
-                'google.generativeai.GenerativeModel',
-            ) as model:
+            ), patch('leads.tasks.generate_text', return_value='[{"email":"a@example.org"}]') as generate:
                 self.org.gemini_api_key = workspace
-                model.return_value.generate_content.return_value.text = '[{"email":"a@example.org"}]'
                 result = _extract_leads_with_gemini('<p>Acme</p>', 'Acme', self.org)
-                configure.assert_called_once_with(api_key=expected)
-                model.assert_called_once_with('test-model')
+                self.assertEqual(generate.call_args.args[:2], (expected, 'test-model'))
+                self.assertTrue(generate.call_args.kwargs['json_response'])
                 self.assertEqual(result, [{'email': 'a@example.org'}])
 
     @override_settings(GEMINI_API_KEY='')
@@ -1575,7 +1568,7 @@ class LeadScrapeTests(APITestCase):
 
         for enabled, key, detail in [(True, ' ', 'Gemini API key'), (False, 'tenant-key', 'disabled')]:
             with self.subTest(enabled=enabled), patch('leads.tasks.scrape_leads_task.delay') as delay, patch(
-                'google.generativeai.configure',
+                'leads.tasks.generate_text',
             ) as configure:
                 self.org.enable_ai_personalization = enabled
                 self.org.gemini_api_key = key
@@ -1609,7 +1602,7 @@ class LeadScrapeTests(APITestCase):
     def test_scrape_provider_error_does_not_expose_credentials(self):
         from leads.tasks import _extract_leads_with_gemini
 
-        with patch('google.generativeai.configure', side_effect=ValueError('server-secret')):
+        with patch('leads.tasks.generate_text', side_effect=ValueError('server-secret')):
             with self.assertRaises(RuntimeError) as error:
                 _extract_leads_with_gemini('<p>Acme</p>', 'Acme', self.org)
         self.assertNotIn('server-secret', str(error.exception))
@@ -1915,3 +1908,32 @@ class LeadExportCsvTests(APITestCase):
     def test_unauthenticated_user_cannot_export_csv(self):
         response = self.client.get(self.export_url)
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+ 
+class GeminiExtractionIsolationTests(__import__('django.test', fromlist=['SimpleTestCase']).SimpleTestCase):
+    @override_settings(GEMINI_MODEL='test-model')
+    def test_concurrent_extraction(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from leads.tasks import _extract_leads_with_gemini
+        import json
+        barrier = Barrier(2)
+
+        def post(url, **kwargs):
+            barrier.wait(timeout=5)
+            key = kwargs['headers']['x-goog-api-key']
+            self.assertEqual(kwargs['timeout'], (5, 60))
+            response = Mock(status_code=200)
+            response.json.return_value = {'candidates': [{'content': {'parts': [{'text': json.dumps([{'email': key + '@example.test'}])}]}}]}
+            return response
+
+        def extract(key):
+            org = SimpleNamespace(gemini_api_key=key, enable_ai_personalization=True)
+            return _extract_leads_with_gemini('<p>Acme</p>', 'Acme', org)
+
+        with patch('campaigns.gemini.requests.post', side_effect=post):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(extract, ['key-a', 'key-b']))
+        self.assertEqual(results, [[{'email': 'key-a@example.test'}], [{'email': 'key-b@example.test'}]])
