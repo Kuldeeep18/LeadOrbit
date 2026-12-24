@@ -110,3 +110,39 @@ class ReplyClaimTests(TransactionTestCase):
         self.enrollment.lead.refresh_from_db()
         self.assertTrue(self.enrollment.lead.global_unsubscribe)
         self.assertEqual(self.enrollment.pending_reply_queue, [])
+
+    def test_fetched_reply_is_retained_after_concurrent_stop(self):
+        CampaignLead.objects.filter(pk=self.enrollment.pk).update(status='REPLIED')
+        with patch('campaigns.tasks.analyze_reply', return_value={'category': 'UNSUBSCRIBE'}):
+            self.assertTrue(_process_gmail_reply(self.enrollment.pk, 'late', 'Unsubscribe', timezone.now()))
+        self.enrollment.refresh_from_db()
+        self.enrollment.lead.refresh_from_db()
+        self.assertEqual(self.enrollment.status, 'REPLIED')
+        self.assertTrue(self.enrollment.lead.global_unsubscribe)
+        self.assertEqual(self.enrollment.processed_reply_ids, ['late'])
+
+    def test_condition_step_queues_reply_before_timestamp(self):
+        from campaigns.models import ConnectedEmailAccount, SequenceStep
+        from campaigns.tasks import _execute_condition_reply_step, poll_gmail_for_replies
+        from django.test import override_settings
+
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.enrollment.organization, email_address='sender@example.test', provider='GOOGLE',
+        )
+        self.enrollment.campaign.connected_account = account
+        self.enrollment.campaign.save(update_fields=['connected_account'])
+        self.enrollment.last_sent_message_id = 'sent'
+        self.enrollment.save(update_fields=['last_sent_message_id'])
+        step = SequenceStep.objects.create(organization=self.enrollment.organization, campaign=self.enrollment.campaign, step_order=1, channel_type='CONDITION_REPLY')
+        reply = {'sent': {'id': 'optout', 'text': 'Unsubscribe', 'internal_date': '1'}}
+        with override_settings(ENABLE_AUTO_REPLY_DETECTION=True), patch(
+            'campaigns.tasks.check_for_replies', return_value=reply,
+        ), patch('campaigns.tasks.analyze_reply', return_value={'category': 'UNSUBSCRIBE'}):
+            _execute_condition_reply_step(self.enrollment, step)
+            self.enrollment.refresh_from_db()
+            self.assertIsNotNone(self.enrollment.last_replied_at)
+            self.assertEqual(self.enrollment.pending_reply_queue[0]['id'], 'optout')
+            poll_gmail_for_replies()
+        self.enrollment.lead.refresh_from_db()
+        self.assertTrue(self.enrollment.lead.global_unsubscribe)
+

@@ -463,12 +463,17 @@ def _detect_reply_for_campaign_lead(clead):
         return False
 
     try:
-        replies = check_for_replies(account, message_ids)
+        replies = check_for_replies(account, message_ids, include_identity=True)
     except Exception as err:
         logger.warning(f"Reply lookup failed for {clead.lead.email}: {err}")
         return False
 
-    return any(mid in replies for mid in message_ids)
+    matched = next((mid for mid in reversed(message_ids) if mid in replies), None)
+    if matched is None:
+        return False
+    reply_id, reply_text = _gmail_reply_identity(replies[matched])
+    _claim_gmail_reply(clead.pk, reply_id, reply_text, timezone.now(), enqueue_only=True)
+    return True
 
 
 def _execute_condition_event_step(clead, step, event_detected, now=None):
@@ -1238,21 +1243,27 @@ REPLY_CLAIM_SECONDS = 15 * 60
 MAX_PROCESSED_REPLY_IDS = 200
 
 
-def _claim_gmail_reply(lead_id, reply_id=None, reply_text=None, detected_at=None):
+def _gmail_reply_identity(reply):
+    if isinstance(reply, dict):
+        return reply['id'], reply['text']
+    return 'legacy:' + hashlib.sha256(reply.encode()).hexdigest(), reply
+
+
+def _claim_gmail_reply(lead_id, reply_id=None, reply_text=None, detected_at=None, *, enqueue_only=False):
     """Persist arrivals before leasing the oldest pending reply."""
     with transaction.atomic():
         current = CampaignLead.objects.select_for_update().filter(pk=lead_id).first()
         if current is None:
             return None
         queue = list(current.pending_reply_queue)
-        eligible = current.status in ['ACTIVE', 'ENROLLED', 'FINISHED']
+        eligible = current.status in ['ACTIVE', 'ENROLLED', 'FINISHED', 'REPLIED']
         if reply_id is not None and eligible and reply_id not in current.processed_reply_ids:
             if not any(item['id'] == reply_id for item in queue):
                 queue.append({'id': reply_id, 'text': reply_text, 'at': detected_at.isoformat()})
         if queue != current.pending_reply_queue:
             current.pending_reply_queue = queue
             current.save(update_fields=['pending_reply_queue'])
-        if not queue:
+        if enqueue_only or not queue:
             return None
         claim = current.reply_processing_claim or {}
         now = timezone.now().timestamp()
@@ -1355,7 +1366,7 @@ def poll_gmail_for_replies():
                     reply_id, reply_text = reply['id'], reply['text']
                     # Legacy enrollments have a reply timestamp but no message IDs.
                     # Ignore messages already present when that reply was detected.
-                    if clead.last_replied_at and not clead.processed_reply_ids:
+                    if clead.last_replied_at and not clead.processed_reply_ids and not clead.pending_reply_queue:
                         try:
                             received = int(reply.get('internal_date') or 0) / 1000
                         except (TypeError, ValueError):
@@ -1363,10 +1374,13 @@ def poll_gmail_for_replies():
                         if not received or received <= clead.last_replied_at.timestamp():
                             continue
                 else:
-                    # Compatibility for callers returning the legacy snippet shape.
-                    reply_text = reply
-                    reply_id = 'legacy:' + hashlib.sha256(reply_text.encode()).hexdigest()
-                if not _process_gmail_reply(clead.pk, reply_id, reply_text, detected_at):
+                    reply_id, reply_text = _gmail_reply_identity(reply)
+                try:
+                    processed = _process_gmail_reply(clead.pk, reply_id, reply_text, detected_at)
+                except Exception:
+                    logger.exception('Failed to process incoming reply for enrollment %s', clead.pk)
+                    continue
+                if not processed:
                     continue
                 total_replies += 1
                 logger.info(

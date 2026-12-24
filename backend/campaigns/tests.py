@@ -3112,7 +3112,7 @@ class CampaignWorkflowTests(APITestCase):
         cl.save(update_fields=['sent_message_ids'])
         with patch('campaigns.tasks.check_for_replies', return_value={'first': 'yes'}) as check:
             self.assertTrue(_detect_reply_for_campaign_lead(cl))
-            check.assert_called_once_with(cl.campaign.connected_account, cl.sent_message_ids)
+            check.assert_called_once_with(cl.campaign.connected_account, cl.sent_message_ids, include_identity=True)
             self.assertEqual(poll_gmail_for_replies(), 'Detected 1 new replies.')
         cl.refresh_from_db()
         self.assertEqual(cl.status, 'REPLIED')
