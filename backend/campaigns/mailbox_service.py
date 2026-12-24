@@ -7,7 +7,13 @@ from email.mime.text import MIMEText
 from email.parser import BytesParser
 from email.utils import formataddr, make_msgid
 
-from .email_rendering import TEST_HEADER, TEST_MESSAGE_ID_MARKER, build_email_bodies
+from .email_rendering import (
+    TEST_HEADER,
+    TEST_MESSAGE_ID_MARKER,
+    build_email_bodies,
+    sanitize_header_value,
+    validate_public_mail_host,
+)
 from .gmail_service import _extract_failed_recipients, add_reply_headers, is_test_bounce
 
 logger = logging.getLogger(__name__)
@@ -42,6 +48,7 @@ def _imap_login_parts(account):
 
 def _connect_smtp(account):
     """Open and authenticate an SMTP client using the account settings."""
+    validate_public_mail_host(account.smtp_host, account.smtp_port, require_resolution=True)
     if account.smtp_use_ssl:
         client = smtplib.SMTP_SSL(account.smtp_host, account.smtp_port, timeout=20)
     else:
@@ -61,10 +68,14 @@ def send_smtp_email(account, to_email, subject, body_html, unsubscribe_url=None,
     """
     Send an HTML email via a custom SMTP account and return the RFC Message-ID.
     """
+    safe_to_email = sanitize_header_value(to_email)
+    safe_subject = sanitize_header_value(subject)
+    safe_from_email = sanitize_header_value(account.email_address)
+
     message = MIMEMultipart('alternative')
-    message['To'] = to_email
-    message['From'] = formataddr(('LeadOrbit', account.email_address))
-    message['Subject'] = subject
+    message['To'] = safe_to_email
+    message['From'] = formataddr(('LeadOrbit', safe_from_email))
+    message['Subject'] = safe_subject
 
     message_id = make_msgid(
         domain=(account.email_address.split('@', 1)[-1] if '@' in account.email_address else None),
@@ -86,19 +97,20 @@ def send_smtp_email(account, to_email, subject, body_html, unsubscribe_url=None,
 
     client = _connect_smtp(account)
     try:
-        client.sendmail(account.email_address, [to_email], message.as_string())
+        client.sendmail(safe_from_email, [safe_to_email], message.as_string())
     finally:
         try:
             client.quit()
         except Exception:
             client.close()
 
-    logger.info(f"SMTP sent to {to_email} | messageId={message_id}")
+    logger.info(f"SMTP sent to {safe_to_email} | messageId={message_id}")
     return message_id.strip('<>')
 
 
 def _connect_imap(account):
     """Open and authenticate an IMAP client using the account settings."""
+    validate_public_mail_host(account.imap_host, account.imap_port, require_resolution=True)
     if account.imap_use_ssl:
         client = imaplib.IMAP4_SSL(account.imap_host, account.imap_port, timeout=IMAP_TIMEOUT_SECONDS)
     else:

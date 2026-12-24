@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import logging
 
 from cryptography.fernet import Fernet, InvalidToken
 from django.conf import settings
@@ -8,6 +9,7 @@ from django.db import models
 
 
 ENCRYPTED_VALUE_PREFIX = "enc::"
+logger = logging.getLogger(__name__)
 
 
 def _get_mailbox_credentials_fernet():
@@ -44,12 +46,35 @@ def _is_encrypted_mailbox_credential(value):
         return False
 
 
+def _looks_like_fernet_token(token):
+    """Return True when ``token`` matches Fernet binary framing (version 0x80 and >= 73 bytes)."""
+    try:
+        raw = base64.urlsafe_b64decode(token.encode("ascii"))
+    except Exception:
+        return False
+    return len(raw) >= 73 and raw[0] == 0x80
+
+
+class _PreservedEncryptedCredential(str):
+    """Marker for stored ciphertext preserved after a key-mismatch decryption failure."""
+
+
 def encrypt_mailbox_credential(value):
     """Encrypt a mailbox credential for at-rest storage."""
     if value in (None, ""):
         return value
 
     if _is_encrypted_mailbox_credential(value):
+        return value
+
+    if (
+        isinstance(value, _PreservedEncryptedCredential)
+        and value.startswith(ENCRYPTED_VALUE_PREFIX)
+        and _looks_like_fernet_token(value[len(ENCRYPTED_VALUE_PREFIX) :])
+    ):
+        logger.warning(
+            "Refusing to re-encrypt already-encrypted mailbox credential after decryption key mismatch."
+        )
         return value
 
     token = _get_mailbox_credentials_fernet().encrypt(str(value).encode("utf-8"))
@@ -73,7 +98,10 @@ def decrypt_mailbox_credential(value):
     try:
         return _get_mailbox_credentials_fernet().decrypt(token.encode("utf-8")).decode("utf-8")
     except InvalidToken:
-        return value
+        logger.warning(
+            "Failed to decrypt mailbox credential with current encryption key; returning stored ciphertext."
+        )
+        return _PreservedEncryptedCredential(value)
 
 
 class EncryptedTextField(models.TextField):

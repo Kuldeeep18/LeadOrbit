@@ -28,6 +28,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from users.permissions import IsEmailVerified, IsOrgManager
 
 from .models import ConnectedEmailAccount
+from .email_rendering import validate_public_mail_host
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +107,17 @@ class CustomMailboxAccountSerializer(serializers.Serializer):
             raise serializers.ValidationError(
                 {'smtp_use_tls': 'Enable SMTP SSL or STARTTLS to protect credentials in transit.'}
             )
+
+        smtp_host = (attrs.get('smtp_host') or '').strip()
+        imap_host = (attrs.get('imap_host') or '').strip()
+        try:
+            validate_public_mail_host(smtp_host, attrs.get('smtp_port'), require_resolution=False)
+        except ValueError as exc:
+            raise serializers.ValidationError({'smtp_host': str(exc)})
+        try:
+            validate_public_mail_host(imap_host, attrs.get('imap_port'), require_resolution=False)
+        except ValueError as exc:
+            raise serializers.ValidationError({'imap_host': str(exc)})
 
         email_address = attrs.get('email_address')
         attrs['smtp_username'] = (attrs.get('smtp_username') or email_address).strip()
