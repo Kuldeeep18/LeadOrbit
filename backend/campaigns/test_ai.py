@@ -1,8 +1,7 @@
 """Offline regression tests for campaigns.ai. No real LLM or HTTP calls."""
 import json
 import os
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import requests
@@ -362,21 +361,19 @@ class GeminiTests(SimpleTestCase):
 
     @override_settings(AI_PROVIDER='ollama', GEMINI_API_KEY='')
     def test_classify_reply_ollama_uses_local_fallback_without_network(self):
-        modules, _, model = fake_gemini('INTERESTED')
-        with patch.dict(sys.modules, modules), patch(
+        with fake_gemini('INTERESTED') as post, patch(
             'campaigns.ai._ollama_chat',
         ) as chat:
             self.assertEqual(classify_reply('Stop emailing me', api_key='key'),
                              'UNSUBSCRIBE')
         chat.assert_not_called()
-        model.generate_content.assert_not_called()
+        post.assert_not_called()
 
     @override_settings(AI_PROVIDER='ollama', GEMINI_API_KEY='')
     def test_classify_reply_respects_selected_provider(self):
         with fake_gemini('INTERESTED') as post:
             self.assertEqual(classify_reply('No thanks', api_key='mock-key'), 'NOT_INTERESTED')
-        genai.configure.assert_not_called()
-        model.generate_content.assert_not_called()
+        post.assert_not_called()
 
     @override_settings(AI_PROVIDER='none', GEMINI_API_KEY='')
     def test_reply_fallback_is_only_used_when_requested(self):
@@ -393,12 +390,11 @@ class GeminiTests(SimpleTestCase):
 
     @override_settings(AI_PROVIDER='gemini', GEMINI_API_KEY='')
     def test_no_key_disables_llm_classification(self):
-        modules, _, model = fake_gemini('INTERESTED')
-        with patch.dict(sys.modules, modules), patch.dict(
+        with fake_gemini('INTERESTED') as post, patch.dict(
             os.environ, {'GEMINI_API_KEY': ''},
         ):
             self.assertEqual(classify_reply('No thanks'), 'NOT_INTERESTED')
-        model.generate_content.assert_not_called()
+        post.assert_not_called()
 
     @override_settings(AI_PROVIDER='none', GEMINI_API_KEY='')
     def test_analyze_reply_unconfigured_does_not_attempt_network(self):
