@@ -16,7 +16,7 @@
     </div>
 
     <script type="module">
-        import { API_BASE } from './api.js';
+        import { API_BASE, fetchWithTimeout } from './api.js';
         (async function () {
             const statusEl = document.getElementById('verify-status');
             const loginLink = document.getElementById('login-link');
@@ -31,8 +31,8 @@
             }
 
             try {
-                const res = await fetch(`${apiBase}/auth/verify-email/${encodeURIComponent(token)}/`);
-                const data = await res.json();
+                const res = await fetchWithTimeout(`${apiBase}/auth/verify-email/${encodeURIComponent(token)}/`);
+                const data = await res.json().catch(() => ({}));
                 if (!res.ok) {
                     throw new Error(data.detail || 'Verification failed.');
                 }
@@ -41,7 +41,7 @@
                 loginLink.classList.remove('d-none');
             } catch (err) {
                 statusEl.className = 'alert alert-danger mb-3';
-                statusEl.textContent = err.message;
+                statusEl.textContent = err.message || 'Verification failed.';
             }
         })();
     </script>
