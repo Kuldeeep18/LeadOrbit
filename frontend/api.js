@@ -82,20 +82,27 @@ const buildRequestHeaders = (options, token = getAccessToken()) => {
     return headers;
 };
 
-const sendApiRequest = async (endpoint, options = {}, token = getAccessToken()) => {
-    const headers = buildRequestHeaders(options, token);
-    const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 20000;
+export const fetchWithTimeout = async (url, options = {}) => {
+    const { timeoutMs: rawTimeoutMs, signal: externalSignal, ...fetchOptions } = options;
+    const timeoutMs = Number(rawTimeoutMs) > 0 ? Number(rawTimeoutMs) : 20000;
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    const signal = externalSignal
+        ? (typeof AbortSignal.any === 'function'
+            ? AbortSignal.any([externalSignal, controller.signal])
+            : externalSignal)
+        : controller.signal;
 
     try {
-        return await fetch(`${API_BASE}${endpoint}`, {
-            ...options,
-            headers,
-            signal: options.signal || controller.signal,
+        return await fetch(url, {
+            ...fetchOptions,
+            signal,
         });
     } catch (error) {
         if (error.name === 'AbortError') {
+            if (externalSignal?.aborted) {
+                throw error;
+            }
             throw new Error('Request timed out. Check if the backend is running on port 8000.');
         }
         if (error instanceof TypeError) {
@@ -105,6 +112,14 @@ const sendApiRequest = async (endpoint, options = {}, token = getAccessToken()) 
     } finally {
         clearTimeout(timeoutId);
     }
+};
+
+const sendApiRequest = async (endpoint, options = {}, token = getAccessToken()) => {
+    const headers = buildRequestHeaders(options, token);
+    return fetchWithTimeout(`${API_BASE}${endpoint}`, {
+        ...options,
+        headers,
+    });
 };
 
 export const fetchWithAuth = async (endpoint, options = {}) => {
@@ -154,7 +169,7 @@ const getApiErrorMessage = async (response, fallback) => {
 };
 
 export const login = async (email, password) => {
-    const res = await fetch(`${API_BASE}/token/`, {
+    const res = await fetchWithTimeout(`${API_BASE}/token/`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password })
@@ -170,7 +185,7 @@ export const login = async (email, password) => {
 };
 
 export const register = async (userData) => {
-    const res = await fetch(`${API_BASE}/auth/register/`, {
+    const res = await fetchWithTimeout(`${API_BASE}/auth/register/`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(userData)
