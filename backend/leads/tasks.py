@@ -279,17 +279,22 @@ CAPTCHA_MARKERS = (
 )
 
 
-def _is_allowed_by_robots(url, user_agent='LeadOrbitBot'):
-    """Check robots.txt for the target URL; fail open on network errors."""
+def _is_allowed_by_robots(url, user_agent='LeadOrbitBot', timeout=5):
+    """Check robots.txt for the target URL with a bounded timeout; fail open on errors."""
     import urllib.parse
     import urllib.robotparser
+    import requests
 
     try:
         parsed = urllib.parse.urlparse(url)
         robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
+        resp = requests.get(robots_url, timeout=timeout, headers={'User-Agent': user_agent})
+        if resp.status_code in (401, 403):
+            return False
+        if resp.status_code != 200:
+            return True
         rp = urllib.robotparser.RobotFileParser()
-        rp.set_url(robots_url)
-        rp.read()
+        rp.parse(resp.text.splitlines())
         return rp.can_fetch(user_agent, url)
     except Exception:
         return True
@@ -361,7 +366,11 @@ def _extract_leads_with_gemini(html_content, query, organization=None):
     except Exception:
         # Provider errors can contain credentials and are persisted in job history.
         raise RuntimeError('Gemini lead extraction failed. Check the workspace AI configuration.') from None
-    parsed = json.loads(raw_text)
+    try:
+        parsed = json.loads(raw_text)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        logger.warning("Gemini lead extraction returned invalid JSON; returning empty lead list.")
+        return []
     if not isinstance(parsed, list):
         return []
     return [item for item in parsed if isinstance(item, dict)]
@@ -481,12 +490,25 @@ def scrape_leads_task(self, job_id):
                 else:
                     linkedin_url = None
 
+                raw_first = str(item.get('first_name') or '').strip()
+                raw_last = str(item.get('last_name') or '').strip()
+                first_name = (
+                    capitalize_name(raw_first)
+                    if raw_first and raw_first == raw_first.lower()
+                    else raw_first
+                )[:100]
+                last_name = (
+                    capitalize_name(raw_last)
+                    if raw_last and raw_last == raw_last.lower()
+                    else raw_last
+                )[:100]
+
                 seen_in_job.add(email)
                 new_leads.append(
                     Lead(
                         organization=job.organization,
-                        first_name=capitalize_name(str(item.get('first_name') or '').strip())[:100],
-                        last_name=capitalize_name(str(item.get('last_name') or '').strip())[:100],
+                        first_name=first_name,
+                        last_name=last_name,
                         email=email,
                         company=str(item.get('company') or '').strip()[:255],
                         phone=str(item.get('phone') or '').strip()[:50],

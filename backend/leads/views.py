@@ -11,9 +11,10 @@ from rest_framework.views import APIView
 from rest_framework.exceptions import ValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.decorators import action
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from tenants.throttles import TenantAIThrottle, TenantRateThrottle
-from users.permissions import IsOrgManager
+from users.permissions import IsEmailVerified, IsOrgManager
 from .csv_mapping import STANDARD_FIELD_ALIASES, has_data_rows, read_headers, suggest_fields, validate_fields
 from .models import BlockedDomain, Lead, LeadImportJob, Tag, LeadTag
 from .serializers import BlockedDomainSerializer, LeadImportJobSerializer, LeadSerializer, TagSerializer
@@ -356,6 +357,7 @@ class BlockedDomainViewSet(viewsets.ModelViewSet):
 class LeadScrapeStartView(APIView):
     """POST /api/v1/leads/scrape/ — Start an AI browser lead-scraping job."""
 
+    permission_classes = (IsAuthenticated, IsEmailVerified, IsOrgManager)
     throttle_classes = (TenantRateThrottle, TenantAIThrottle)
     COOLDOWN_SECONDS = 300  # 5 minutes between scrape jobs per organization
 

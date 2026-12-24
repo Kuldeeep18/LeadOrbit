@@ -1468,8 +1468,84 @@ class LeadScrapeTests(APITestCase):
             email='scraper@example.com',
             password='password123',
             organization=self.org,
+            role='MANAGER',
+            is_email_verified=True,
+        )
+        self.member = User.objects.create_user(
+            email='scraper-member@example.com',
+            password='password123',
+            organization=self.org,
+            role='MEMBER',
+            is_email_verified=True,
         )
         self.client.force_authenticate(user=self.user)
+
+    def test_scrape_start_requires_org_manager(self):
+        self.client.force_authenticate(user=self.member)
+        res = self.client.post(
+            '/api/v1/leads/scrape/',
+            {'query': 'Dentists', 'limit': 10},
+            format='json',
+        )
+        self.assertEqual(res.status_code, 403)
+
+    def test_robots_check_uses_timeout_and_fails_open(self):
+        from unittest.mock import MagicMock, patch
+        import requests
+        from leads.tasks import _is_allowed_by_robots
+
+        with patch('requests.get', side_effect=requests.Timeout('timed out')) as mock_get:
+            self.assertTrue(_is_allowed_by_robots('https://example.com/search'))
+            mock_get.assert_called_once()
+            self.assertEqual(mock_get.call_args.kwargs.get('timeout'), 5)
+
+        resp = MagicMock(status_code=200, text='User-agent: *\nDisallow: /private\n')
+        with patch('requests.get', return_value=resp):
+            self.assertFalse(_is_allowed_by_robots('https://example.com/private/page'))
+            self.assertTrue(_is_allowed_by_robots('https://example.com/public/page'))
+
+        for status_code in (401, 403):
+            with patch('requests.get', return_value=MagicMock(status_code=status_code, text='')):
+                self.assertFalse(_is_allowed_by_robots('https://example.com/public/page'))
+
+    @override_settings(GEMINI_API_KEY='server-key')
+    def test_extract_leads_returns_empty_on_malformed_json(self):
+        from unittest.mock import MagicMock, patch
+        from leads.tasks import _extract_leads_with_gemini
+
+        fake_genai = MagicMock()
+        fake_genai.GenerativeModel.return_value.generate_content.return_value = MagicMock(
+            text='not-valid-json {{{'
+        )
+        with patch.dict('sys.modules', {'google.generativeai': fake_genai, 'google': MagicMock(generativeai=fake_genai)}):
+            result = _extract_leads_with_gemini('<p>Hello world</p>', 'dentists', organization=self.org)
+        self.assertEqual(result, [])
+
+    @override_settings(GEMINI_API_KEY='server-key')
+    def test_scrape_leads_task_preserves_mixed_case_names(self):
+        from unittest.mock import patch
+        from leads.models import Lead, LeadScrapeJob
+        from leads.tasks import scrape_leads_task
+
+        job = LeadScrapeJob.objects.create(
+            organization=self.org,
+            query='mixed case test',
+            sources=['yellowpages'],
+            limit=10,
+        )
+        extracted = [
+            {'first_name': 'john', 'last_name': 'doe', 'email': 'john@case.test', 'company': 'Acme'},
+            {'first_name': 'DeShawn', 'last_name': 'McDonald', 'email': 'deshawn@case.test', 'company': 'Beta'},
+        ]
+        with patch('leads.tasks._is_allowed_by_robots', return_value=True), \
+             patch('leads.tasks._fetch_page_html', return_value='<html>ok</html>'), \
+             patch('leads.tasks._extract_leads_with_gemini', return_value=extracted):
+            count = scrape_leads_task(job.id)
+        self.assertEqual(count, 2)
+        john = Lead.objects.get(organization=self.org, email='john@case.test')
+        deshawn = Lead.objects.get(organization=self.org, email='deshawn@case.test')
+        self.assertEqual((john.first_name, john.last_name), ('John', 'Doe'))
+        self.assertEqual((deshawn.first_name, deshawn.last_name), ('DeShawn', 'McDonald'))
 
     def test_scrape_gemini_key_precedence(self):
         from leads.tasks import _extract_leads_with_gemini
