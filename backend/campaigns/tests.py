@@ -4627,3 +4627,41 @@ class OAuthAndConnectedAccountEmailVerificationTests(APITestCase):
                         provider='GOOGLE',
                     ).exists()
                 )
+
+    def test_callback_handles_invalid_token_json_and_non_string_userinfo_email(self):
+        state = self._signed_state(self.verified_user, self.org)
+
+        for token_payload, label in (
+            (ValueError('invalid json'), 'invalid token json'),
+            (['unexpected-list'], 'non-dict token json'),
+        ):
+            with self.subTest(case=label), patch('campaigns.google_auth_views.requests.post') as mock_post:
+                mock_post.return_value.status_code = 200
+                if isinstance(token_payload, Exception):
+                    mock_post.return_value.json.side_effect = token_payload
+                else:
+                    mock_post.return_value.json.return_value = token_payload
+
+                response = self.client.get(
+                    '/api/v1/auth/google/callback',
+                    {'code': 'auth-code', 'state': state},
+                )
+                self.assertEqual(response.status_code, 302)
+                self.assertIn('google_auth=error', response['Location'])
+                self.assertIn('reason=token_exchange_failed', response['Location'])
+
+        with patch('campaigns.google_auth_views.requests.post') as mock_post, patch(
+            'campaigns.google_auth_views.requests.get'
+        ) as mock_get:
+            mock_post.return_value.status_code = 200
+            mock_post.return_value.json.return_value = {'access_token': 'access-token'}
+            mock_get.return_value.status_code = 200
+            mock_get.return_value.json.return_value = {'email': ['sender@acme.test']}
+
+            response = self.client.get(
+                '/api/v1/auth/google/callback',
+                {'code': 'auth-code', 'state': state},
+            )
+            self.assertEqual(response.status_code, 302)
+            self.assertIn('google_auth=error', response['Location'])
+            self.assertIn('reason=no_email', response['Location'])

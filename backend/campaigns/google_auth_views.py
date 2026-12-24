@@ -324,7 +324,18 @@ class GoogleOAuthCallbackView(APIView):
                 reason='token_exchange_failed',
             )
 
-        tokens = token_response.json()
+        try:
+            tokens = token_response.json()
+            if not isinstance(tokens, dict):
+                raise TypeError('token response is not a JSON object')
+        except (ValueError, TypeError) as e:
+            logger.error(f"[OAuth Callback] Invalid token response body: {e}")
+            return _frontend_settings_redirect(
+                request,
+                preferred_frontend_base=frontend_origin,
+                google_auth='error',
+                reason='token_exchange_failed',
+            )
         access_token = tokens.get('access_token')
         refresh_token = tokens.get('refresh_token')
 
@@ -346,7 +357,8 @@ class GoogleOAuthCallbackView(APIView):
                     reason='userinfo_failed',
                 )
             userinfo_data = userinfo_response.json()
-            google_email = userinfo_data.get('email') if isinstance(userinfo_data, dict) else None
+            raw_email = userinfo_data.get('email') if isinstance(userinfo_data, dict) else None
+            google_email = raw_email.strip() if isinstance(raw_email, str) and raw_email.strip() else None
         except (requests.RequestException, ValueError, TypeError) as e:
             logger.error(f"[OAuth Callback] Userinfo request failed: {e}")
             return _frontend_settings_redirect(
