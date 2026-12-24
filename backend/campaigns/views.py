@@ -518,6 +518,13 @@ class EmailTemplateViewSet(viewsets.ModelViewSet):
     serializer_class = EmailTemplateSerializer
     queryset = EmailTemplate.objects.all()
     throttle_classes = (TenantRateThrottle,)
+    manager_actions = frozenset({'create', 'update', 'partial_update', 'destroy'})
+
+    def get_permissions(self):
+        permissions = super().get_permissions()
+        if self.action in self.manager_actions:
+            permissions.append(IsOrgManager())
+        return permissions
 
     def get_queryset(self):
         return EmailTemplate.objects.filter(organization=self.request.user.organization)
