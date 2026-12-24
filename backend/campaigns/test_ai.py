@@ -429,3 +429,32 @@ class GeminiIsolationTests(SimpleTestCase):
         with patch('campaigns.gemini.requests.post', side_effect=requests.Timeout('key-a')):
             with self.assertRaisesRegex(RuntimeError, '^Gemini request failed[.]$'):
                 generate_text('key-a', 'test-model', 'prompt')
+
+    def test_service_unavailable_retries_with_same_request(self):
+        from campaigns.gemini import generate_text
+        unavailable = Mock(status_code=503)
+        success = Mock(status_code=200)
+        success.json.return_value = {
+            'candidates': [{'content': {'parts': [{'text': '[]'}]}}],
+        }
+        with patch('campaigns.gemini.requests.post', side_effect=[unavailable, success]) as post, patch('campaigns.gemini.sleep') as sleep:
+            self.assertEqual(generate_text('tenant-key', 'test-model', 'prompt', json_response=True), '[]')
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(post.call_args_list[0], post.call_args_list[1])
+        for call in post.call_args_list:
+            self.assertEqual(call.kwargs['headers'], {'x-goog-api-key': 'tenant-key'})
+            self.assertEqual(call.kwargs['timeout'], (5, 60))
+            self.assertFalse(call.kwargs['allow_redirects'])
+            self.assertEqual(call.kwargs['json']['generationConfig'], {'responseMimeType': 'application/json'})
+        sleep.assert_called_once_with(1)
+
+    def test_service_unavailable_retry_limit_and_permanent_errors(self):
+        from campaigns.gemini import generate_text
+        for status, attempts in ((503, 3), (401, 1), (403, 1), (302, 1)):
+            with self.subTest(status=status):
+                response = Mock(status_code=status, text='tenant-secret')
+                with patch('campaigns.gemini.requests.post', return_value=response) as post, patch('campaigns.gemini.sleep') as sleep:
+                    with self.assertRaisesRegex(RuntimeError, '^Gemini request failed[.]$'):
+                        generate_text('tenant-secret', 'test-model', 'prompt')
+                self.assertEqual(post.call_count, attempts)
+                self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2] if status == 503 else [])
