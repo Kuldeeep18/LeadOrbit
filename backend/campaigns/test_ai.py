@@ -458,3 +458,33 @@ class GeminiIsolationTests(SimpleTestCase):
                         generate_text('tenant-secret', 'test-model', 'prompt')
                 self.assertEqual(post.call_count, attempts)
                 self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2] if status == 503 else [])
+
+    def test_slow_unavailable_response_reduces_next_timeout(self):
+        from campaigns.gemini import generate_text
+        unavailable = Mock(status_code=503)
+        success = Mock(status_code=200)
+        success.json.return_value = {
+            'candidates': [{'content': {'parts': [{'text': '[]'}]}}],
+        }
+        with patch('campaigns.gemini.monotonic', side_effect=[0, 0, 64, 65]), patch('campaigns.gemini.sleep'), patch('campaigns.gemini.requests.post', side_effect=[unavailable, success]) as post:
+            self.assertEqual(generate_text('key', 'model', 'prompt'), '[]')
+        self.assertEqual(post.call_args_list[0].kwargs['timeout'], (5, 60))
+        self.assertEqual(post.call_args_list[1].kwargs['timeout'], (5, 5))
+
+    def test_retry_budget_exhausted(self):
+        from campaigns.gemini import generate_text
+        with patch('campaigns.gemini.monotonic', side_effect=[0, 0, 74]), patch('campaigns.gemini.sleep') as sleep, patch('campaigns.gemini.requests.post', return_value=Mock(status_code=503)) as post:
+            with self.assertRaisesRegex(RuntimeError, '^Gemini request failed[.]$'):
+                generate_text('key', 'model', 'prompt')
+        post.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_empty_candidate_text_is_failure(self):
+        from campaigns.gemini import generate_text
+        for parts in ([], [{'text': '   '}], [{'thought': True, 'text': 'reasoning'}]):
+            with self.subTest(parts=parts):
+                response = Mock(status_code=200)
+                response.json.return_value = {'candidates': [{'content': {'parts': parts}}]}
+                with patch('campaigns.gemini.requests.post', return_value=response):
+                    with self.assertRaisesRegex(RuntimeError, '^Gemini request failed[.]$'):
+                        generate_text('key', 'model', 'prompt')
