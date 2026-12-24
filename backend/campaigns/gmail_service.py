@@ -287,7 +287,7 @@ def check_for_replies(account, sent_message_ids, *, include_identity=False):
                     if include_identity:
                         if not m.get('id'):
                             continue
-                        replies[msg_id] = {'id': m['id'], 'text': snippet}
+                        replies[msg_id] = {'id': m['id'], 'text': snippet, 'internal_date': m.get('internalDate')}
                     else:
                         replies[msg_id] = snippet
                     break

@@ -51,3 +51,61 @@ class ReplyClaimTests(TransactionTestCase):
         self.enrollment.refresh_from_db()
         self.assertEqual(len(self.enrollment.processed_reply_ids), MAX_PROCESSED_REPLY_IDS)
         self.assertEqual(self.enrollment.processed_reply_ids[-1], 'new')
+
+    def test_expired_claim_preserves_old_reply_before_new_arrival(self):
+        now = timezone.now()
+        self.enrollment.pending_reply_queue = [{'id': 'old', 'text': 'Unsubscribe', 'at': now.isoformat()}]
+        self.enrollment.reply_processing_claim = {'token': 'stale', 'reply_id': 'old', 'expires_at': 0}
+        self.enrollment.save(update_fields=['pending_reply_queue', 'reply_processing_claim'])
+        with patch('campaigns.tasks.analyze_reply', return_value={'category': 'UNSUBSCRIBE'}):
+            self.assertTrue(_process_gmail_reply(self.enrollment.pk, 'new', 'Hello', now))
+        self.enrollment.refresh_from_db()
+        self.enrollment.lead.refresh_from_db()
+        self.assertTrue(self.enrollment.lead.global_unsubscribe)
+        self.assertEqual(self.enrollment.processed_reply_ids, ['old'])
+        self.assertEqual([item['id'] for item in self.enrollment.pending_reply_queue], ['new'])
+        with patch('campaigns.tasks.analyze_reply', return_value={'category': 'OTHER'}):
+            self.assertTrue(_process_gmail_reply(self.enrollment.pk))
+        self.enrollment.refresh_from_db()
+        self.assertEqual(self.enrollment.processed_reply_ids, ['old', 'new'])
+
+    def test_replied_during_classification_keeps_opt_out_without_resuming(self):
+        def classify(*args, **kwargs):
+            CampaignLead.objects.filter(pk=self.enrollment.pk).update(status='REPLIED', next_execution_time=None)
+            return {'category': 'UNSUBSCRIBE'}
+
+        with patch('campaigns.tasks.analyze_reply', side_effect=classify):
+            self.assertTrue(_process_gmail_reply(self.enrollment.pk, 'optout', 'Unsubscribe', timezone.now()))
+        self.enrollment.refresh_from_db()
+        self.enrollment.lead.refresh_from_db()
+        self.assertEqual(self.enrollment.status, 'REPLIED')
+        self.assertIsNone(self.enrollment.next_execution_time)
+        self.assertTrue(self.enrollment.lead.global_unsubscribe)
+        self.assertEqual(self.enrollment.reply_classification, 'UNSUBSCRIBE')
+        self.assertEqual(self.enrollment.processed_reply_ids, ['optout'])
+
+    def test_replied_during_ooo_classification_does_not_schedule_resume(self):
+        def classify(*args, **kwargs):
+            CampaignLead.objects.filter(pk=self.enrollment.pk).update(status='REPLIED')
+            return {'category': 'OUT_OF_OFFICE'}
+
+        with patch('campaigns.tasks.analyze_reply', side_effect=classify), patch(
+            'campaigns.tasks.resume_ooo_paused_lead.apply_async'
+        ) as resume:
+            self.assertTrue(_process_gmail_reply(self.enrollment.pk, 'ooo', 'Away', timezone.now()))
+        self.enrollment.refresh_from_db()
+        self.assertEqual(self.enrollment.status, 'REPLIED')
+        resume.assert_not_called()
+
+    def test_failed_reply_is_retried_without_gmail_returning_it(self):
+        with patch('campaigns.tasks.analyze_reply', side_effect=RuntimeError('temporary failure')):
+            with self.assertRaises(RuntimeError):
+                _process_gmail_reply(self.enrollment.pk, 'old', 'Unsubscribe', timezone.now())
+        self.enrollment.refresh_from_db()
+        self.assertEqual(self.enrollment.pending_reply_queue[0]['id'], 'old')
+        with patch('campaigns.tasks.analyze_reply', return_value={'category': 'UNSUBSCRIBE'}):
+            self.assertTrue(_process_gmail_reply(self.enrollment.pk))
+        self.enrollment.refresh_from_db()
+        self.enrollment.lead.refresh_from_db()
+        self.assertTrue(self.enrollment.lead.global_unsubscribe)
+        self.assertEqual(self.enrollment.pending_reply_queue, [])

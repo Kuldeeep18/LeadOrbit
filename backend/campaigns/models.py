@@ -160,6 +160,7 @@ class CampaignLead(TenantModel):
     sent_message_ids = models.JSONField(default=list, blank=True)
     processed_reply_ids = models.JSONField(default=list, blank=True)
     reply_processing_claim = models.JSONField(default=dict, blank=True)
+    pending_reply_queue = models.JSONField(default=list, blank=True)
     gmail_thread_id = models.CharField(max_length=255, blank=True, default='')
     gmail_references = models.JSONField(default=list, blank=True)
     gmail_thread_subject = models.TextField(blank=True, default='')

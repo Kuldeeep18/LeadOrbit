@@ -141,3 +141,29 @@ class OutOfOfficeReplyTests(TestCase):
         self.campaign_lead.refresh_from_db()
         self.assertEqual(self.campaign_lead.processed_reply_ids, ['ooo-1', 'reply-2'])
         schedule.assert_called_once()
+
+    @override_settings(ENABLE_AUTO_REPLY_DETECTION=True)
+    def test_legacy_timestamp_skips_old_reply_but_accepts_new_message(self):
+        from campaigns.models import ConnectedEmailAccount
+        from campaigns.tasks import poll_gmail_for_replies
+
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization, email_address="sender@example.test", provider="GOOGLE",
+        )
+        self.campaign.connected_account = account
+        self.campaign.save(update_fields=["connected_account"])
+        now = timezone.now()
+        self.campaign_lead.last_sent_message_id = "sent"
+        self.campaign_lead.last_replied_at = now
+        self.campaign_lead.save(update_fields=["last_sent_message_id", "last_replied_at"])
+        old = {"sent": {"id": "old", "text": "Away", "internal_date": str(int(now.timestamp() * 1000) - 1000)}}
+        new = {"sent": {"id": "new", "text": "Unsubscribe", "internal_date": str(int(now.timestamp() * 1000) + 1000)}}
+        with patch("campaigns.tasks.check_for_replies", return_value=old), patch("campaigns.tasks.analyze_reply") as classify:
+            self.assertEqual(poll_gmail_for_replies(), "Detected 0 new replies.")
+            classify.assert_not_called()
+        with patch("campaigns.tasks.check_for_replies", return_value=new), patch(
+            "campaigns.tasks.analyze_reply", return_value={"category": "UNSUBSCRIBE"}
+        ):
+            self.assertEqual(poll_gmail_for_replies(), "Detected 1 new replies.")
+        self.lead.refresh_from_db()
+        self.assertTrue(self.lead.global_unsubscribe)
