@@ -1,6 +1,6 @@
 import uuid
 from django.db import models
-from tenants.middleware import get_current_tenant
+from tenants.middleware import get_current_tenant, in_tenant_request
 
 class Organization(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -60,7 +60,12 @@ class TenantManager(models.Manager):
         tenant = get_current_tenant()
         if tenant:
             return super().get_queryset().filter(organization=tenant)
-        # If no tenant context is set (e.g. CLI operations without threading), return all
+        if in_tenant_request():
+            return super().get_queryset().none()
+        # Preserve existing worker and management command behavior pending explicit migration.
+        return self.all_tenants()
+
+    def all_tenants(self):
         return super().get_queryset()
 
 class TenantModel(models.Model):

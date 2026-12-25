@@ -5,7 +5,7 @@ import threading
 from django.apps import apps
 from django.conf import settings
 from django.core.exceptions import DisallowedHost
-from django.db import connection, models
+from django.db import connection
 from django.utils.deprecation import MiddlewareMixin
 
 logger = logging.getLogger(__name__)
@@ -69,6 +69,14 @@ def get_current_tenant():
     return getattr(_thread_locals, 'tenant', None)
 
 
+def set_current_tenant(tenant):
+    _thread_locals.tenant = tenant
+
+
+def in_tenant_request():
+    return getattr(_thread_locals, 'in_request', False)
+
+
 class CustomDomainMiddleware(MiddlewareMixin):
     """
     Resolve verified custom tracking domains to their Organization and
@@ -110,6 +118,7 @@ class TenantMiddleware(MiddlewareMixin):
     and sets it globally for the request thread so TenantModels can auto-filter.
     """
     def process_request(self, request):
+        _thread_locals.in_request = True
         _thread_locals.tenant = None
         if hasattr(request, 'user') and request.user.is_authenticated:
             _thread_locals.tenant = request.user.organization
@@ -117,6 +126,7 @@ class TenantMiddleware(MiddlewareMixin):
     def process_response(self, request, response):
         if hasattr(_thread_locals, 'tenant'):
             del _thread_locals.tenant
+        _thread_locals.in_request = False
         return response
 
 class TenantIsolationMiddleware(MiddlewareMixin):
@@ -143,12 +153,3 @@ class TenantIsolationMiddleware(MiddlewareMixin):
         return None
 
 
-class TenantManagerMixin(models.Manager):
-    """
-    Custom manager that automatically filters all queries by the active tenant.
-    """
-    def get_queryset(self):
-        tenant = get_current_tenant()
-        if tenant:
-            return super().get_queryset().filter(organization=tenant)
-        return super().get_queryset()

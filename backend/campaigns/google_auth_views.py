@@ -400,7 +400,7 @@ class GoogleOAuthCallbackView(APIView):
         # the callback is unauthenticated (no tenant in thread-local).
         # Use the unscoped queryset via ._default_manager or explicit all().
         try:
-            unscoped_qs = ConnectedEmailAccount._default_manager.all()
+            unscoped_qs = ConnectedEmailAccount.objects.all_tenants()
 
             # Primary ownership key: current user + organization.
             existing = unscoped_qs.filter(
@@ -497,7 +497,7 @@ class ConnectedAccountsListView(APIView):
             logger.warning(f"[ConnectedAccounts] User {request.user.email} has no organization")
             return Response([], status=status.HTTP_200_OK)
 
-        accounts = ConnectedEmailAccount._default_manager.filter(organization=org)
+        accounts = ConnectedEmailAccount.objects.all_tenants().filter(organization=org)
         if not IsOrgManager().has_permission(request, self):
             accounts = accounts.filter(_owned_connected_accounts(request.user))
         accounts = accounts.order_by('-updated_at', '-created_at')
@@ -548,7 +548,7 @@ class ConnectedAccountsListView(APIView):
             # existing mailbox up case-insensitively; an exact lookup would miss
             # it and the insert would hit an IntegrityError.
             email_address = payload['email_address']
-            account, created = ConnectedEmailAccount._default_manager.update_or_create(
+            account, created = ConnectedEmailAccount.objects.all_tenants().update_or_create(
                 organization=org,
                 connected_by=request.user,
                 provider='CUSTOM',
@@ -579,7 +579,7 @@ class ConnectedAccountDetailView(APIView):
             return Response({'detail': 'Connected account not found.'}, status=status.HTTP_404_NOT_FOUND)
 
         with transaction.atomic():
-            accounts = ConnectedEmailAccount._default_manager.filter(
+            accounts = ConnectedEmailAccount.objects.all_tenants().filter(
                 id=account_id,
                 organization_id=request.user.organization_id,
             ).select_for_update()

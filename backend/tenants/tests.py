@@ -474,3 +474,28 @@ class SecurityHeadersMiddlewareTests(SimpleTestCase):
                 self.assertEqual(result.status_code, status_code)
                 self.assertEqual(result['X-Content-Type-Options'], 'nosniff')
                 self.assertEqual(result['X-Frame-Options'], 'DENY')
+
+
+class JWTIsolationTests(APITestCase):
+    def test_real_bearer_token_scopes_manager_and_rejects_foreign_lead(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+        from tenants.middleware import get_current_tenant
+        org_a = Organization.objects.create(name='JWT A')
+        org_b = Organization.objects.create(name='JWT B')
+        user = User.objects.create_user(email='jwt-a@example.com', password='StrongPass123!', organization=org_a, role=User.ROLE_ADMIN)
+        own = Lead.objects.create(organization=org_a, email='own@example.com')
+        foreign = Lead.objects.create(organization=org_b, email='foreign@example.com')
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + str(RefreshToken.for_user(user).access_token))
+        self.assertEqual(self.client.get(f'/api/v1/leads/{own.pk}/').status_code, 200)
+        self.assertEqual(self.client.get(f'/api/v1/leads/{foreign.pk}/').status_code, 404)
+        self.assertIsNone(get_current_tenant())
+
+    def test_manager_fails_closed_inside_anonymous_request(self):
+        from tenants.middleware import TenantMiddleware
+        org = Organization.objects.create(name='Anonymous scope')
+        Lead.objects.create(organization=org, email='private@example.com')
+        def view(request):
+            self.assertFalse(Lead.objects.exists())
+            self.assertTrue(Lead.objects.all_tenants().exists())
+            return HttpResponse('ok')
+        TenantMiddleware(view)(RequestFactory().get('/'))
