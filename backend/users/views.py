@@ -127,8 +127,7 @@ class AuthViewSet(viewsets.GenericViewSet):
             try:
                 send_verification_email(user)
             except Exception as exc:
-                import logging
-                logging.getLogger(__name__).warning(
+                logger.warning(
                     'Failed to send verification email to %s: %s', user.email, exc
                 )
                 email_sent = False
@@ -215,6 +214,7 @@ class AuthViewSet(viewsets.GenericViewSet):
             organization_name = payload.get('organization_name')
             updates_made = False
             gemini_api_key = payload.get('gemini_api_key')
+            has_ai_personalization = 'enable_ai_personalization' in payload
             enable_ai_personalization = payload.get('enable_ai_personalization')
             webhook_url = payload.get('webhook_url')
             webhook_secret = payload.get('webhook_secret')
@@ -252,8 +252,13 @@ class AuthViewSet(viewsets.GenericViewSet):
                 # An empty string removes the saved key.
                 organization.gemini_api_key = str(gemini_api_key).strip() or None
                 org_fields.append('gemini_api_key')
-            if enable_ai_personalization is not None:
-                organization.enable_ai_personalization = bool(enable_ai_personalization)
+            if has_ai_personalization:
+                if not isinstance(enable_ai_personalization, bool):
+                    return Response(
+                        {'enable_ai_personalization': ['This field must be a boolean.']},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                organization.enable_ai_personalization = enable_ai_personalization
                 org_fields.append('enable_ai_personalization')
             if webhook_url is not None:
                 clean_webhook_url = str(webhook_url).strip()
@@ -382,7 +387,12 @@ class AuthViewSet(viewsets.GenericViewSet):
         organization.refresh_from_db()
         return Response(OrganizationSerializer(organization).data, status=status.HTTP_200_OK)
 
-    @action(detail=False, methods=['delete'], permission_classes=[IsAuthenticated, IsOrgAdmin], url_path='delete-organization')
+    @action(
+        detail=False,
+        methods=['delete'],
+        permission_classes=[IsAuthenticated, IsEmailVerified, IsOrgAdmin],
+        url_path='delete-organization',
+    )
     def delete_organization(self, request):
         request.user.organization.delete()
         return Response(
