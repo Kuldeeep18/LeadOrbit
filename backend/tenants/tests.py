@@ -486,8 +486,12 @@ class JWTIsolationTests(APITestCase):
         own = Lead.objects.create(organization=org_a, email='own@example.com')
         foreign = Lead.objects.create(organization=org_b, email='foreign@example.com')
         self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + str(RefreshToken.for_user(user).access_token))
-        self.assertEqual(self.client.get(f'/api/v1/leads/{own.pk}/').status_code, 200)
-        self.assertEqual(self.client.get(f'/api/v1/leads/{foreign.pk}/').status_code, 404)
+        from leads.views import LeadViewSet
+        # Deliberately remove view-level organization filtering to exercise
+        # the manager independently, after real JWT authentication.
+        with patch.object(LeadViewSet, 'get_queryset', lambda self: Lead.objects.all()):
+            self.assertEqual(self.client.get(f'/api/v1/leads/{own.pk}/').status_code, 200)
+            self.assertEqual(self.client.get(f'/api/v1/leads/{foreign.pk}/').status_code, 404)
         self.assertIsNone(get_current_tenant())
 
     def test_manager_fails_closed_inside_anonymous_request(self):
