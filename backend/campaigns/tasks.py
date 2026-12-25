@@ -51,57 +51,7 @@ logger = logging.getLogger(__name__)
 TRACKABLE_LINK_SCHEMES = ('http', 'https')
 
 
-def _is_global_ip_address(raw_ip):
-    """Return True only when raw_ip is a globally routable IPv4 or IPv6 address."""
-    clean_ip = str(raw_ip).split('%', 1)[0].strip()
-    if not clean_ip:
-        return False
-    try:
-        address = ipaddress.ip_address(clean_ip)
-    except ValueError:
-        return False
-    mapped = getattr(address, 'ipv4_mapped', None)
-    if mapped is not None:
-        address = mapped
-    return address.is_global
-
-
-def _is_safe_outgoing_webhook_url(url):
-    """Reject malformed URLs and destinations that resolve to local/private hosts."""
-    try:
-        parsed = urllib.parse.urlsplit(url)
-        hostname = (parsed.hostname or '').lower()
-        if (
-            parsed.scheme not in {'http', 'https'}
-            or not hostname
-            or parsed.username
-            or parsed.password
-            or hostname == 'localhost'
-            or hostname.endswith(('.localhost', '.local'))
-        ):
-            return False
-        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
-        try:
-            ipaddress.ip_address(hostname.split('%', 1)[0])
-        except ValueError:
-            try:
-                addrinfo = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
-            except (socket.gaierror, OSError):
-                return False
-            if not addrinfo:
-                return False
-            checked_any = False
-            for entry in addrinfo:
-                sockaddr = entry[4] if len(entry) > 4 else None
-                if not sockaddr:
-                    continue
-                if not _is_global_ip_address(sockaddr[0]):
-                    return False
-                checked_any = True
-            return checked_any
-        return _is_global_ip_address(hostname)
-    except (TypeError, ValueError):
-        return False
+from tenants.net_security import resolve_webhook_target, post_pinned_webhook
 
 
 @shared_task(bind=True, max_retries=3)
@@ -117,7 +67,8 @@ def dispatch_outgoing_webhook(self, org_id, event_type, payload):
     secret = organization.webhook_secret or ''
     if not webhook_url or not secret:
         return {'status': 'skipped', 'reason': 'webhook_not_configured'}
-    if not _is_safe_outgoing_webhook_url(webhook_url):
+    target = resolve_webhook_target(webhook_url)
+    if target is None:
         logger.warning("Rejected unsafe outgoing webhook URL for organization %s", org_id)
         return {'status': 'rejected', 'reason': 'unsafe_webhook_url'}
 
@@ -144,8 +95,8 @@ def dispatch_outgoing_webhook(self, org_id, event_type, payload):
     }
 
     try:
-        response = requests.post(
-            webhook_url,
+        response = post_pinned_webhook(
+            webhook_url, target,
             data=serialized_body,
             headers=headers,
             timeout=10,
