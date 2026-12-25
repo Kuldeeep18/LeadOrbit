@@ -1393,6 +1393,35 @@
   </div>
 </div>
 
+<div class="modal fade" id="saveTemplateModal" tabindex="-1" aria-labelledby="saveTemplateModalLabel" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="saveTemplateModalLabel">Save Email Template</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <form id="save-template-form" novalidate>
+        <div class="modal-body">
+          <div class="mb-2">
+            <label class="form-label" for="template-name-input">Template name</label>
+            <input type="text"
+                   class="form-control"
+                   id="template-name-input"
+                   maxlength="120"
+                   aria-describedby="template-name-error"
+                   required>
+            <div class="invalid-feedback" id="template-name-error" role="alert" aria-live="polite"></div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="save-template-confirm-btn">Save Template</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
     <dialog id="step-preview-dialog" aria-labelledby="step-preview-heading">
         <div class="step-preview-header">
             <h2 id="step-preview-heading">Preview / Send Test</h2>
@@ -1760,13 +1789,86 @@ async function copyCampaignId() {
             renderEditor();
         }
 
-        async function saveCurrentStepAsTemplate(step) {
+        function formatApiError(err, fallback) {
+            if (!err || typeof err !== 'object') return fallback;
+            if (typeof err.detail === 'string' && err.detail.trim()) return err.detail;
+            if (typeof err.error === 'string' && err.error.trim()) return err.error;
+            for (const [field, messages] of Object.entries(err)) {
+                if (Array.isArray(messages) && messages.length > 0) {
+                    const first = messages[0];
+                    if (typeof first === 'string' && first.trim()) {
+                        return field === 'non_field_errors' ? first : `${field}: ${first}`;
+                    }
+                } else if (typeof messages === 'string' && messages.trim()) {
+                    return field === 'non_field_errors' ? messages : `${field}: ${messages}`;
+                }
+            }
+            return fallback;
+        }
+
+        function promptForTemplateName(defaultName, trigger) {
+            return new Promise((resolve) => {
+                const modalEl = document.getElementById('saveTemplateModal');
+                const form = document.getElementById('save-template-form');
+                const input = document.getElementById('template-name-input');
+                const errorEl = document.getElementById('template-name-error');
+                const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
+                let resolved = false;
+
+                const clearValidation = () => {
+                    input.classList.remove('is-invalid');
+                    input.removeAttribute('aria-invalid');
+                    errorEl.textContent = '';
+                };
+
+                clearValidation();
+                input.value = defaultName;
+
+                const onInput = () => {
+                    if (input.value.trim()) clearValidation();
+                };
+
+                const onSubmit = (event) => {
+                    event.preventDefault();
+                    const trimmed = input.value.trim();
+                    if (!trimmed) {
+                        input.classList.add('is-invalid');
+                        input.setAttribute('aria-invalid', 'true');
+                        errorEl.textContent = 'Please enter a template name.';
+                        input.focus();
+                        return;
+                    }
+                    resolved = true;
+                    modal.hide();
+                    resolve(trimmed);
+                };
+
+                const onHidden = () => {
+                    form.removeEventListener('submit', onSubmit);
+                    input.removeEventListener('input', onInput);
+                    if (!resolved) resolve(null);
+                };
+
+                form.addEventListener('submit', onSubmit);
+                input.addEventListener('input', onInput);
+                modalEl.addEventListener('hidden.bs.modal', onHidden, { once: true });
+
+                showAccessibleModal(modalEl, {
+                    trigger,
+                    initialFocus: '#template-name-input',
+                    fallback: () => document.getElementById('save-template-btn'),
+                });
+            });
+        }
+
+        async function saveCurrentStepAsTemplate(step, trigger = document.activeElement) {
             if (!step || step.type !== 'EMAIL') {
                 showToast('Please select an email step to save as a template.', true);
                 return;
             }
 
-            const name = window.prompt('Template name', step.subject ? step.subject.slice(0, 40) : 'New template');
+            const defaultName = step.subject ? step.subject.slice(0, 40) : 'New template';
+            const name = await promptForTemplateName(defaultName, trigger);
             if (!name) return;
 
             const payload = {
@@ -1785,7 +1887,7 @@ async function copyCampaignId() {
                 });
                 if (!res.ok) {
                     const err = await res.json().catch(() => ({}));
-                    throw new Error(err.detail || 'Unable to save template.');
+                    throw new Error(formatApiError(err, 'Unable to save template.'));
                 }
                 const template = await res.json();
                 emailTemplates.push(template);
@@ -2127,7 +2229,7 @@ ${rows || `
 
             if (!res.ok) {
                 const err = await res.json().catch(() => ({}));
-                throw new Error(err.detail || 'Failed to save campaign.');
+                throw new Error(formatApiError(err, 'Failed to save campaign.'));
             }
 
             const data = await res.json();
@@ -2692,7 +2794,7 @@ return data;
             });
 
             document.getElementById('open-template-library-btn').addEventListener('click', openTemplateLibrary);
-            document.getElementById('save-template-btn').addEventListener('click', () => saveCurrentStepAsTemplate(step));
+            document.getElementById('save-template-btn').addEventListener('click', (event) => saveCurrentStepAsTemplate(step, event.currentTarget));
             document.getElementById('open-step-preview')?.addEventListener('click', () => previewSelectedEmail(step));
 
             // AI Generate button
