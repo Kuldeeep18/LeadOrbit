@@ -514,3 +514,32 @@ class JWTIsolationTests(APITestCase):
         self.assertEqual(self.client.delete(f'/api/v1/connected-accounts/{account.pk}/').status_code, 404)
         self.assertTrue(Campaign.objects.all_tenants().filter(pk=campaign.pk).exists())
         self.assertTrue(ConnectedEmailAccount.objects.all_tenants().filter(pk=account.pk).exists())
+
+
+class TenantContextCleanupTests(SimpleTestCase):
+    def test_nested_request_restores_context_on_exception(self):
+        from tenants.middleware import (
+            TenantMiddleware, get_current_tenant, in_tenant_request,
+            set_current_tenant,
+        )
+
+        outer = object()
+        inner = object()
+
+        def fail(request):
+            self.assertTrue(in_tenant_request())
+            self.assertIsNone(get_current_tenant())
+            set_current_tenant(inner)
+            raise RuntimeError('request failed')
+
+        def respond(request):
+            set_current_tenant(outer)
+            with self.assertRaises(RuntimeError):
+                TenantMiddleware(fail)(request)
+            self.assertIs(get_current_tenant(), outer)
+            self.assertTrue(in_tenant_request())
+            return HttpResponse('ok')
+
+        TenantMiddleware(respond)(RequestFactory().get('/'))
+        self.assertIsNone(get_current_tenant())
+        self.assertFalse(in_tenant_request())
