@@ -77,26 +77,24 @@ Execution status by step type:
 ```text
 backend/
   manage.py
-  backend/              # active Django project package used by manage.py
-  campaigns/            # campaign models, serializers, tasks, Gmail/SMTP/AI integrations
-  leads/                # lead models, CSV import task, lead/tag API
-  tenants/              # organizations, tenant middleware, security middleware
-  users/                # custom user model, registration, profile/JWT auth
-  config/               # older scaffold package; not the active settings module
+  backend/              # Django project settings, URLs and application config
+  campaigns/             # campaign models, serializers, tasks and integrations
+  leads/                 # lead models, CSV import and lead APIs
+  tenants/               # organizations and tenant middleware
+  users/                 # user model, registration and authentication
 
 frontend/
-  *.html                # active static product screens
-  api.js                # API base URL + auth token helpers
-  main.js               # shared auth bootstrapping/logout handling
-  theme.css             # shared dashboard styling
-  src/                  # leftover Vite starter files; not used by the live UI
+  *.html                 # active static product screens
+  api.js                 # API base URL and auth token helpers
+  main.js                # shared auth handling
+  theme.css              # shared dashboard styling
 
-outreach_frontend/      # currently empty
+outreach_frontend/       # currently empty
 
-docs/                   # product, architecture and engineering docs (see docs/README.md)
-  samples/              # sample files, e.g. lemlist_style_contacts.csv
-.github/                # workflows and issue/PR templates
-deploy/                 # Dockerfiles, Caddyfile, entrypoint scripts
+docs/                    # product, architecture and engineering docs
+  samples/               # sample files
+.github/                 # workflows and issue/PR templates
+deploy/                  # Dockerfiles, Caddyfile and entrypoint scripts
 
 > 📚 Project documentation lives in [`docs/`](docs/README.md).
 ## Local Setup
@@ -293,20 +291,29 @@ Core endpoints exposed by the current backend:
 - `PATCH /api/v1/auth/team-members/{id}/` (admin; accepts `role`)
 - `POST /api/v1/auth/team-members/{id}/deactivate/` (admin)
 - `POST /api/v1/auth/accept-invite/` (public; accepts signed `token` and `password`)
+- `POST /api/v1/auth/verify-tracking-domain/` (admin; verifies the organization's tracking domain)
 - `POST /api/v1/token/`
 - `POST /api/v1/token/refresh/`
 - `GET/POST /api/v1/leads/`
+- `GET /api/v1/leads/export-csv/`
 - `POST /api/v1/leads/import_csv/`
+- `POST /api/v1/leads/scrape/`
 - `GET/POST/PATCH/DELETE /api/v1/campaigns/`
+- `POST /api/v1/campaigns/{id}/duplicate/`
 - `POST /api/v1/campaigns/{id}/enroll/`
 - `POST /api/v1/campaigns/{id}/preview-step/` (manager/admin; saved email step with optional sample lead)
 - `POST /api/v1/campaigns/{id}/test-send/` (manager/admin; sends only to the caller's verified email)
 - `POST /api/v1/campaigns/{id}/launch/`
+- `GET/POST/PATCH/DELETE /api/v1/email-templates/`
+- `GET/POST/PATCH/DELETE /api/v1/tags/`
+- `GET/POST/PATCH/DELETE /api/v1/blocked-domains/`
+- `/api/v1/opens/track/` (email open tracking)
 - `POST /api/v1/cron/tick/` (scheduler trigger for hosts without a Celery worker; needs `X-Cron-Secret`)
 - `GET /api/v1/analytics/dashboard/`
 - `POST /api/v1/webhooks/email/` (needs `WEBHOOK_SECRET` as `X-Webhook-Secret` or `?token=`)
 - `GET /api/v1/connected-accounts/`
-- `GET /api/v1/auth/google/login`
+- `POST /api/v1/auth/google/start/`
+- `GET /api/v1/auth/google/login` (legacy; use `POST /api/v1/auth/google/start/` instead)
 - `GET /api/v1/auth/google/callback`
 
 ### Preview and test email sequence steps
@@ -358,13 +365,14 @@ data. The last active, verified organization admin cannot be demoted or deactiva
 
 ## Testing
 
-Run the backend test suite from `backend/`:
+Run the backend test suite from the `backend/` directory:
 
-```sh
+```bash
 python manage.py test
 ```
 
-Current repo state: `27` backend tests pass. The suite covers auth/profile updates, lead import, tenant isolation, campaign creation, campaign launch, non-email flow handling, conditional branching, connected-account ownership rules, reply polling, and AI fallback behavior.
+The backend contains 62 test classes across the campaigns, leads, tenants, and users apps. Coverage includes authentication, lead imports, tenant isolation, campaign workflows, connected-account ownership, reply handling, and AI fallback behavior.
+
 
 ### Frontend end-to-end tests
 
@@ -387,8 +395,8 @@ The suite covers login, registration, dashboard, campaigns list, campaign builde
 ## Current Caveats
 
 - Some older root planning documents still mention the original `Lime` name, but the active README, backend, and frontend runtime paths use `LeadOrbit`.
-- A `backend/.env.example` file exists but currently only documents `DEBUG` and `SECRET_KEY`. It is missing the Google OAuth, Celery and Gemini variables that `backend/backend/settings.py` reads
-- [`frontend/src`](frontend/src) and [`backend/config`](backend/config) look like leftover scaffold code and are not part of the main runtime path.
+- `backend/.env.example` documents Django settings, optional database configuration, Google OAuth, Celery, CORS, cron and webhook secrets, and optional Ollama and Gemini AI integrations. Some variables are only needed when their corresponding integrations are enabled.
+
 - Some endpoints are still MVP-grade and should be hardened before a production multi-tenant deployment; a few utility endpoints are intentionally permissive.
 - The root markdown docs describe product intent and planning. The codebase is the source of truth for current behavior.
 
