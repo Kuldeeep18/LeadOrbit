@@ -127,9 +127,7 @@ class AuthViewSet(viewsets.GenericViewSet):
             try:
                 send_verification_email(user)
             except Exception as exc:
-                logger.warning(
-                    'Failed to send verification email to %s: %s', user.email, exc
-                )
+                logger.warning('Failed to send verification email (%s)', type(exc).__name__)
                 email_sent = False
             refresh = RefreshToken.for_user(user)
             return Response({
@@ -158,11 +156,7 @@ class AuthViewSet(viewsets.GenericViewSet):
             try:
                 send_verification_email(user)
             except Exception as exc:
-                logger.warning(
-                    'Failed to resend verification email to %s: %s',
-                    user.email,
-                    exc,
-                )
+                logger.warning('Failed to resend verification email (%s)', type(exc).__name__)
         return Response(
             {'detail': 'If an unverified account exists for this email, a verification link has been sent.'},
             status=status.HTTP_200_OK,
@@ -209,7 +203,12 @@ class AuthViewSet(viewsets.GenericViewSet):
     @action(detail=False, methods=['get', 'patch'], permission_classes=[IsAuthenticated, IsEmailVerified])
     def me(self, request):
         if request.method == 'PATCH':
-            payload = request.data or {}
+            payload = request.data
+            if not isinstance(payload, dict):
+                return Response(
+                    {'detail': 'Request body must be a JSON object.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             new_password = payload.get('new_password')
             organization_name = payload.get('organization_name')
             updates_made = False

@@ -1,11 +1,12 @@
 import itertools
+import logging
 import uuid
 from base64 import urlsafe_b64decode
 from datetime import datetime, time, timedelta, timezone as dt_timezone
 from types import SimpleNamespace
 from email import message_from_bytes, message_from_string
-from unittest.mock import MagicMock, patch
-from urllib.parse import parse_qs, urlparse
+from unittest.mock import DEFAULT, MagicMock, patch
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from bs4 import BeautifulSoup
 from django.core import signing
@@ -43,6 +44,38 @@ from campaigns.views import SequenceStepViewSet
 from leads.models import BlockedDomain, Lead
 from tenants.models import Organization
 from users.models import User
+
+
+NON_OBJECT_JSON = (b'[]', b'[1]', b'""', b'"invalid"', b'0', b'7', b'1.5', b'true', b'false', b'null')
+
+
+def supported_bodies(data):
+    return (
+        {'data': data, 'format': 'json'},
+        {'data': urlencode(data), 'content_type': 'application/x-www-form-urlencoded'},
+        {'data': data, 'format': 'multipart'},
+    )
+
+
+def assert_safe_oauth_log(case, logs, event, diagnostic, *sensitive):
+    for record, message in zip(logs.records, logs.output):
+        case.assertIsNone(record.exc_info)
+        case.assertIsNone(record.exc_text)
+        for value in sensitive:
+            case.assertNotIn(value, message)
+            case.assertNotIn(value, repr(record.args))
+    case.assertIn((diagnostic,), [r.args for r in logs.records if event in r.getMessage()])
+
+
+class OAuthLogAssertionTests(SimpleTestCase):
+    def test_unrelated_duration_cannot_supply_exchange_status(self):
+        logger = logging.getLogger(__name__)
+        with self.assertLogs(logger, level='ERROR') as logs:
+            logger.error('Token exchange failed (HTTP %s)', 403)
+            logger.error('Unrelated elapsed time 1400 ms')
+        assert_safe_oauth_log(self, logs, 'Token exchange', 403)
+        with self.assertRaises(AssertionError):
+            assert_safe_oauth_log(self, logs, 'Token exchange', 400)
 
 
 class FallbackMergeTagTests(SimpleTestCase):
@@ -2804,6 +2837,36 @@ class CampaignWorkflowTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
 
     @override_settings(CRON_SECRET='tick-secret')
+    def test_cron_tick_sanitizes_independent_task_failures(self):
+        self.client.force_authenticate(user=None)
+        tasks = {
+            'warmup': 'update_warmup_limits',
+            'processed_leads': 'process_active_leads_once',
+            'replies': 'poll_gmail_for_replies',
+            'bounces': 'check_imap_bounces',
+        }
+        for failed in (('warmup',), ('replies',), ('bounces',), ('warmup', 'replies', 'bounces')):
+            with self.subTest(failed=failed), patch.multiple(
+                'campaigns.tasks', **{name: DEFAULT for name in tasks.values()}
+            ) as mocks, self.assertLogs('campaigns.views', level='ERROR') as logs:
+                expected = {}
+                for index, (key, name) in enumerate(tasks.items(), 1):
+                    expected[key] = index
+                    mocks[name].return_value = index
+                for key in failed:
+                    mocks[tasks[key]].side_effect = RuntimeError(f'private-cron-{key}')
+                    expected[key] = 'error'
+                response = self.client.post('/api/v1/cron/tick/', HTTP_X_CRON_SECRET='tick-secret')
+                self.assertEqual(response.status_code, 200)
+                for operation in mocks.values():
+                    operation.assert_called_once()
+                logged = [str(r.exc_info[1]) for r in logs.records if r.exc_info]
+                for key in failed:
+                    self.assertIn(f'private-cron-{key}', logged)
+                self.assertNotIn('private-cron-', response.content.decode())
+                self.assertEqual(response.json(), expected)
+
+    @override_settings(CRON_SECRET='tick-secret')
     def test_cron_tick_runs_scheduler_with_valid_secret(self):
         self.client.force_authenticate(user=None)
         account = ConnectedEmailAccount.objects.create(
@@ -2823,7 +2886,8 @@ class CampaignWorkflowTests(APITestCase):
 
         with patch('campaigns.tasks.process_active_leads_once', side_effect=process_leads) as process, \
                 patch('campaigns.tasks.poll_gmail_for_replies', return_value='0 replies') as replies, \
-                patch('campaigns.tasks.check_imap_bounces', side_effect=RuntimeError('imap down')):
+                patch('campaigns.tasks.check_imap_bounces', side_effect=RuntimeError('imap down')), \
+                self.assertLogs('campaigns.views', level='ERROR') as logs:
             response = self.client.post('/api/v1/cron/tick/', HTTP_X_CRON_SECRET='tick-secret')
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
@@ -2832,7 +2896,9 @@ class CampaignWorkflowTests(APITestCase):
         self.assertEqual(response.data['warmup'], 1)
         self.assertEqual(response.data['processed_leads'], 3)
         self.assertEqual(response.data['replies'], '0 replies')
-        self.assertIn('imap down', response.data['bounces'])
+        self.assertTrue(any(r.exc_info and str(r.exc_info[1]) == 'imap down' for r in logs.records))
+        self.assertEqual(response.data['bounces'], 'error')
+        self.assertNotIn('imap down', response.content.decode())
 
     def test_email_webhook_logs_processing_errors(self):
         with patch('campaigns.views.CampaignLead.objects.filter', side_effect=RuntimeError('boom')):
@@ -3581,6 +3647,19 @@ class GoogleOAuthStateTests(APITestCase):
         )
         self.client.force_authenticate(self.user)
 
+    def test_login_decode_failure_omits_sensitive_details(self):
+        self.client.force_authenticate(user=None)
+        token = 'private-query-jwt'
+        error = ValueError('private-decode-failure')
+        with patch('rest_framework_simplejwt.tokens.AccessToken', side_effect=error) as decode, \
+                self.assertLogs('campaigns.google_auth_views', level='ERROR') as logs:
+            response = self.client.get('/api/v1/auth/google/login', {'token': token})
+        decode.assert_called_once_with(token)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn('google_auth=error', response['Location'])
+        self.assertIn('reason=not_logged_in', response['Location'])
+        assert_safe_oauth_log(self, logs, 'decode token', 'ValueError', token, str(error))
+
     def test_login_view_signs_oauth_state(self):
         response = self.client.get(
             '/api/v1/auth/google/login',
@@ -3746,6 +3825,31 @@ class ConnectedAccountTestConnectionTests(APITestCase):
             role='MEMBER',
         )
         self.client.force_authenticate(user=self.user)
+
+    @patch('campaigns.mailbox_service._connect_imap')
+    @patch('campaigns.mailbox_service._connect_smtp')
+    def test_connection_rejects_non_object_payloads(self, smtp, imap):
+        for body in NON_OBJECT_JSON:
+            with self.subTest(body=body):
+                response = self.client.post(
+                    '/api/v1/connected-accounts/test-connection/', body, content_type='application/json',
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json(), {'ok': False, 'detail': 'Request body must be a JSON object.'})
+        smtp.assert_not_called()
+        imap.assert_not_called()
+
+    @patch('campaigns.views._validate_public_mail_host')
+    @patch('campaigns.mailbox_service._connect_smtp')
+    def test_connection_accepts_supported_payload_formats(self, smtp, validate):
+        url = '/api/v1/connected-accounts/test-connection/'
+        for options in supported_bodies({'smtp_host': 'smtp.example.test'}):
+            with self.subTest(encoding=options.get('format', 'form')):
+                response = self.client.post(url, **options)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json(), {'ok': True, 'smtp': 'connected', 'imap': 'skipped'})
+        self.assertEqual(smtp.call_count, 3)
+        self.assertEqual(validate.call_count, 3)
 
     def test_member_forbidden_on_test_connection(self):
         self.client.force_authenticate(user=self.member)
@@ -4740,6 +4844,125 @@ class OAuthAndConnectedAccountEmailVerificationTests(APITestCase):
             },
             salt='leadorbit-google-oauth-state',
         )
+
+    @override_settings(GOOGLE_CLIENT_ID='test-client', GOOGLE_CLIENT_SECRET='test-secret')
+    @patch('campaigns.google_auth_views._google_consent_url', return_value='unused')
+    def test_google_start_rejects_non_object_payloads(self, consent):
+        self.client.force_authenticate(self.verified_user)
+        for body in NON_OBJECT_JSON:
+            with self.subTest(body=body):
+                response = self.client.post('/api/v1/auth/google/start/', body, content_type='application/json')
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json(), {'detail': 'Request body must be a JSON object.'})
+        consent.assert_not_called()
+
+    @override_settings(GOOGLE_CLIENT_ID='test-client', GOOGLE_CLIENT_SECRET='test-secret')
+    def test_google_start_accepts_supported_payload_formats(self):
+        self.client.force_authenticate(self.verified_user)
+        for options in supported_bodies({'frontend_origin': 'https://app.example.test'}):
+            with self.subTest(encoding=options.get('format', 'form')):
+                response = self.client.post('/api/v1/auth/google/start/', **options)
+                self.assertEqual(response.status_code, 200)
+                params = parse_qs(urlparse(response.data['url']).query)
+                state = signing.loads(params['state'][0], salt='leadorbit-google-oauth-state', max_age=600)
+                self.assertEqual(state['user_id'], str(self.verified_user.pk))
+                self.assertEqual(state['org_id'], str(self.org.pk))
+
+    @patch('campaigns.google_auth_views.requests.get')
+    @patch('campaigns.google_auth_views.requests.post')
+    def test_callback_token_exchange_failure_sanitizes_logs(self, post, get):
+        post.return_value.status_code = 400
+        post.return_value.text = 'private-exchange-body'
+        state = self._signed_state(self.verified_user, self.org)
+        with self.assertLogs('campaigns.google_auth_views', level='ERROR') as logs:
+            response = self.client.get('/api/v1/auth/google/callback', {'code': 'private-code', 'state': state})
+        post.assert_called_once()
+        get.assert_not_called()
+        self.assertEqual(response.status_code, 302)
+        self.assertIn('google_auth=error', response['Location'])
+        self.assertIn('reason=token_exchange_failed', response['Location'])
+        self.assertFalse(ConnectedEmailAccount._default_manager.filter(provider='GOOGLE').exists())
+        assert_safe_oauth_log(
+            self, logs, 'Token exchange', 400, post.return_value.text, 'private-code', self.verified_user.email,
+        )
+
+    def _exchange(self, email, tokens):
+        now = datetime(2026, 12, 25, 9, 0, tzinfo=dt_timezone.utc)
+        state = self._signed_state(self.verified_user, self.org)
+        with patch('campaigns.google_auth_views.requests.post') as post, \
+                patch('campaigns.google_auth_views.requests.get') as get, \
+                patch('campaigns.google_auth_views.timezone.now', return_value=now):
+            post.return_value.status_code = get.return_value.status_code = 200
+            post.return_value.json.return_value = {'access_token': 'new-access', **tokens}
+            get.return_value.json.return_value = {'email': email}
+            response = self.client.get('/api/v1/auth/google/callback', {'code': 'test-code', 'state': state})
+        post.assert_called_once()
+        get.assert_called_once()
+        self.assertEqual(response.status_code, 302)
+        return now, response['Location']
+
+    def test_callback_normalizes_expiry_values(self):
+        cases = (
+            (90, 90), ('7200', 7200), (' 120 ', 120), (None, 3600), (0, 3600), (-1, 3600),
+            (True, 3600), (False, 3600), (1.5, 3600), (60.0, 3600), ('bad', 3600),
+            ('1.5', 3600), ('0', 3600), ([], 3600), ({}, 3600), (10**12, 3600), (10**30, 3600),
+        )
+        payloads = [({}, 3600)] + [({'expires_in': value}, seconds) for value, seconds in cases]
+        for index, (tokens, seconds) in enumerate(payloads):
+            with self.subTest(tokens=tokens):
+                email = f'sender{index}@example.test'
+                now, location = self._exchange(email, tokens)
+                self.assertIn('google_auth=connected', location)
+                account = ConnectedEmailAccount._default_manager.get(
+                    organization=self.org, connected_by=self.verified_user, email_address=email, provider='GOOGLE',
+                )
+                self.assertEqual(account.token_expiry, now + timedelta(seconds=seconds))
+
+    def test_callback_expiry_update_preserves_account_ownership(self):
+        email = 'renew@example.test'
+        accounts = ConnectedEmailAccount._default_manager
+        other = accounts.create(organization=self.other_org, email_address=email, provider='GOOGLE',
+                                access_token='other-access')
+        account = accounts.create(organization=self.org, connected_by=self.verified_user, provider='GOOGLE',
+                                  email_address=email, refresh_token='keep-refresh')
+        now, location = self._exchange(email, {'expires_in': 1800})
+        self.assertIn('google_auth=updated', location)
+        account.refresh_from_db()
+        other.refresh_from_db()
+        self.assertEqual(account.access_token, 'new-access')
+        self.assertEqual(account.refresh_token, 'keep-refresh')
+        self.assertEqual(account.token_expiry, now + timedelta(seconds=1800))
+        self.assertEqual(account.connected_by, self.verified_user)
+        self.assertEqual(account.organization, self.org)
+        self.assertEqual(other.access_token, 'other-access')
+        self.assertIsNone(other.connected_by)
+        self.assertIsNone(other.token_expiry)
+        self.assertEqual(accounts.filter(provider='GOOGLE', email_address=email).count(), 2)
+
+    def test_callback_does_not_claim_foreign_legacy_account(self):
+        email = 'legacy@example.test'
+        accounts = ConnectedEmailAccount._default_manager
+        foreign = accounts.create(
+            organization=self.other_org, connected_by=None, provider='GOOGLE', email_address=email,
+            access_token='foreign-access', refresh_token='foreign-refresh',
+            token_expiry=datetime(2026, 1, 1, tzinfo=dt_timezone.utc),
+        )
+        matching = accounts.filter(provider='GOOGLE', email_address__iexact=email)
+        # With no local owner match, the callback must check the legacy mailbox path.
+        self.assertEqual(matching.get().pk, foreign.pk)
+        before = accounts.values().get(pk=foreign.pk)
+
+        now, location = self._exchange(email, {'expires_in': 900, 'refresh_token': 'local-refresh'})
+        params = parse_qs(urlparse(location).query)
+        self.assertEqual(params['google_auth'], ['connected'])
+        self.assertEqual(params['email'], [email])
+        self.assertEqual(matching.count(), 2)
+        local = matching.get(organization=self.org, connected_by=self.verified_user)
+        self.assertNotEqual(local.pk, foreign.pk)
+        self.assertEqual(local.access_token, 'new-access')
+        self.assertEqual(local.refresh_token, 'local-refresh')
+        self.assertEqual(local.token_expiry, now + timedelta(seconds=900))
+        self.assertEqual(accounts.values().get(pk=foreign.pk), before)
 
     def test_unverified_user_receives_403_across_oauth_and_connected_account_views(self):
         self.client.force_authenticate(self.unverified_user)
