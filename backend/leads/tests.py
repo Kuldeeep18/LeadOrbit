@@ -1513,7 +1513,11 @@ class LeadScrapeTests(APITestCase):
         from unittest.mock import MagicMock, patch
         from leads.tasks import _extract_leads_with_gemini
 
-        with patch('leads.tasks.generate_text', return_value='not-valid-json {{{'):
+        fake_genai = MagicMock()
+        fake_genai.GenerativeModel.return_value.generate_content.return_value = MagicMock(
+            text='not-valid-json {{{'
+        )
+        with patch.dict('sys.modules', {'google.generativeai': fake_genai, 'google': MagicMock(generativeai=fake_genai)}):
             result = _extract_leads_with_gemini('<p>Hello world</p>', 'dentists', organization=self.org)
         self.assertEqual(result, [])
 
@@ -1554,11 +1558,14 @@ class LeadScrapeTests(APITestCase):
         ]:
             with self.subTest(workspace=workspace, server=server), self.settings(
                 GEMINI_API_KEY=server, GEMINI_MODEL='test-model',
-            ), patch('leads.tasks.generate_text', return_value='[{"email":"a@example.org"}]') as generate:
+            ), patch('google.generativeai.configure') as configure, patch(
+                'google.generativeai.GenerativeModel',
+            ) as model:
                 self.org.gemini_api_key = workspace
+                model.return_value.generate_content.return_value.text = '[{"email":"a@example.org"}]'
                 result = _extract_leads_with_gemini('<p>Acme</p>', 'Acme', self.org)
-                self.assertEqual(generate.call_args.args[:2], (expected, 'test-model'))
-                self.assertTrue(generate.call_args.kwargs['json_response'])
+                configure.assert_called_once_with(api_key=expected)
+                model.assert_called_once_with('test-model')
                 self.assertEqual(result, [{'email': 'a@example.org'}])
 
     @override_settings(GEMINI_API_KEY='')
@@ -1568,7 +1575,7 @@ class LeadScrapeTests(APITestCase):
 
         for enabled, key, detail in [(True, ' ', 'Gemini API key'), (False, 'tenant-key', 'disabled')]:
             with self.subTest(enabled=enabled), patch('leads.tasks.scrape_leads_task.delay') as delay, patch(
-                'leads.tasks.generate_text',
+                'google.generativeai.configure',
             ) as configure:
                 self.org.enable_ai_personalization = enabled
                 self.org.gemini_api_key = key
@@ -1602,7 +1609,7 @@ class LeadScrapeTests(APITestCase):
     def test_scrape_provider_error_does_not_expose_credentials(self):
         from leads.tasks import _extract_leads_with_gemini
 
-        with patch('leads.tasks.generate_text', side_effect=ValueError('server-secret')):
+        with patch('google.generativeai.configure', side_effect=ValueError('server-secret')):
             with self.assertRaises(RuntimeError) as error:
                 _extract_leads_with_gemini('<p>Acme</p>', 'Acme', self.org)
         self.assertNotIn('server-secret', str(error.exception))
@@ -1909,7 +1916,56 @@ class LeadExportCsvTests(APITestCase):
         response = self.client.get(self.export_url)
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
 
- 
+
+class LeadStatusValidationAndImportFilenameTests(APITestCase):
+    def setUp(self):
+        self.org = Organization.objects.create(name='Lead Validation Org')
+        self.user = _make_user(self.org, email='validator@example.com')
+        self.client.force_authenticate(self.user)
+        self.active_lead = _make_lead(self.org, 'active@example.com', global_unsubscribe=False)
+        self.unsub_lead = _make_lead(self.org, 'unsub@example.com', global_unsubscribe=True)
+
+    def test_invalid_status_filter_returns_400_while_valid_and_empty_succeed(self):
+        resp_all = self.client.get('/api/v1/leads/')
+        self.assertEqual(resp_all.status_code, status.HTTP_200_OK)
+
+        resp_active = self.client.get('/api/v1/leads/', {'status': 'active'})
+        self.assertEqual(resp_active.status_code, status.HTTP_200_OK)
+        active_items = resp_active.data['results'] if isinstance(resp_active.data, dict) else resp_active.data
+        emails_active = {item['email'] for item in active_items}
+        self.assertEqual(emails_active, {'active@example.com'})
+
+        resp_unsub = self.client.get('/api/v1/leads/', {'status': 'unsubscribed'})
+        self.assertEqual(resp_unsub.status_code, status.HTTP_200_OK)
+        unsub_items = resp_unsub.data['results'] if isinstance(resp_unsub.data, dict) else resp_unsub.data
+        emails_unsub = {item['email'] for item in unsub_items}
+        self.assertEqual(emails_unsub, {'unsub@example.com'})
+
+        resp_invalid = self.client.get('/api/v1/leads/', {'status': 'bogus'})
+        self.assertEqual(resp_invalid.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('status', resp_invalid.data)
+
+    @patch('leads.tasks.import_leads_from_csv.delay')
+    def test_import_csv_strips_paths_and_truncates_long_filename(self, mock_delay):
+        csv_bytes = b'email,first_name\nnewlead@example.com,New\n'
+
+        upload_path = SimpleUploadedFile('../../secret/dir/contacts.csv', csv_bytes, content_type='text/csv')
+        resp_path = self.client.post('/api/v1/leads/import_csv/', {'file': upload_path}, format='multipart')
+        self.assertEqual(resp_path.status_code, status.HTTP_202_ACCEPTED)
+        self.assertEqual(resp_path.data['filename'], 'contacts.csv')
+        job_path = LeadImportJob.objects.get(id=resp_path.data['job_id'])
+        self.assertEqual(job_path.filename, 'contacts.csv')
+
+        long_name = ('a' * 300) + '.csv'
+        upload_long = SimpleUploadedFile(f'/tmp/{long_name}', csv_bytes, content_type='text/csv')
+        resp_long = self.client.post('/api/v1/leads/import_csv/', {'file': upload_long}, format='multipart')
+        self.assertEqual(resp_long.status_code, status.HTTP_202_ACCEPTED)
+        self.assertEqual(len(resp_long.data['filename']), 255)
+        job_long = LeadImportJob.objects.get(id=resp_long.data['job_id'])
+        self.assertEqual(len(job_long.filename), 255)
+        self.assertTrue(mock_delay.called)
+
+
 class GeminiExtractionIsolationTests(__import__('django.test', fromlist=['SimpleTestCase']).SimpleTestCase):
     @override_settings(GEMINI_MODEL='test-model')
     def test_concurrent_extraction(self):

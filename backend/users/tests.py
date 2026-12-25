@@ -162,6 +162,47 @@ class AuthMeViewTests(APITestCase):
         self.assertTrue(Organization.objects.filter(id=self.organization.id).exists())
         self.assertTrue(User.objects.filter(id=self.user.id).exists())
 
+    def test_unverified_admin_cannot_delete_organization(self):
+        self.user.is_email_verified = False
+        self.user.save(update_fields=['is_email_verified'])
+
+        response = self.client.delete('/api/v1/auth/delete-organization/')
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertIn('verify your email', str(response.data['detail']).lower())
+        self.assertTrue(Organization.objects.filter(id=self.organization.id).exists())
+        self.assertTrue(User.objects.filter(id=self.user.id).exists())
+
+    def test_patch_me_accepts_boolean_ai_personalization(self):
+        for value in (False, True):
+            response = self.client.patch(
+                '/api/v1/auth/me/',
+                {'enable_ai_personalization': value},
+                format='json',
+            )
+
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+            self.organization.refresh_from_db()
+            self.assertEqual(self.organization.enable_ai_personalization, value)
+
+    def test_patch_me_rejects_non_boolean_ai_personalization_without_saving(self):
+        for value in ('false', 'true', 0, 1, [], {}):
+            with self.subTest(value=value):
+                response = self.client.patch(
+                    '/api/v1/auth/me/',
+                    {
+                        'organization_name': 'Should Not Stick',
+                        'enable_ai_personalization': value,
+                    },
+                    format='json',
+                )
+
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('enable_ai_personalization', response.data)
+                self.organization.refresh_from_db()
+                self.assertEqual(self.organization.name, 'Org Before')
+                self.assertTrue(self.organization.enable_ai_personalization)
+
     def test_password_change_requires_current_password_and_changes_nothing_without_it(self):
         for current_password in (None, 'WrongPass123!'):
             payload = {'organization_name': 'Should Not Stick', 'new_password': 'EvenStronger123!'}
