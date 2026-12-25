@@ -1,6 +1,6 @@
 import uuid
 from django.db import models
-from tenants.middleware import get_current_tenant
+from tenants.middleware import get_current_tenant, in_tenant_request
 
 class Organization(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -56,12 +56,17 @@ class Organization(models.Model):
         return self.name
 
 class TenantManager(models.Manager):
-    def get_queryset(self):
-        tenant = get_current_tenant()
-        if tenant:
-            return super().get_queryset().filter(organization=tenant)
-        # If no tenant context is set (e.g. CLI operations without threading), return all
+    def all_tenants(self):
+        """Explicit access for trusted workers and validated public callbacks."""
         return super().get_queryset()
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        tenant = get_current_tenant()
+        if tenant is not None:
+            return qs.filter(organization=tenant)
+        # Preserve standalone ORM usage for management commands and fixtures.
+        return qs.none() if in_tenant_request() else qs
 
 class TenantModel(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)

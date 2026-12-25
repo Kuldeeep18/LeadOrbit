@@ -70,7 +70,7 @@ class LeadImportJobPagination(PageNumberPagination):
 
 class LeadViewSet(viewsets.ModelViewSet):
     serializer_class = LeadSerializer
-    queryset = Lead.objects.all()
+    queryset = Lead.objects.none()
     throttle_classes = (TenantRateThrottle,)
     manager_actions = frozenset({
         'create',
@@ -312,14 +312,14 @@ class LeadViewSet(viewsets.ModelViewSet):
 class LeadImportJobViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = LeadImportJobSerializer
     pagination_class = LeadImportJobPagination
-    queryset = LeadImportJob.objects.all()
+    queryset = LeadImportJob.objects.none()
 
     def get_queryset(self):
         return LeadImportJob.objects.filter(organization=self.request.user.organization).order_by('-created_at')
 
 class TagViewSet(viewsets.ModelViewSet):
     serializer_class = TagSerializer
-    queryset = Tag.objects.all()
+    queryset = Tag.objects.none()
     manager_actions = frozenset({'create', 'update', 'partial_update', 'destroy'})
 
     def get_permissions(self):
@@ -337,7 +337,7 @@ class TagViewSet(viewsets.ModelViewSet):
 
 class BlockedDomainViewSet(viewsets.ModelViewSet):
     serializer_class = BlockedDomainSerializer
-    queryset = BlockedDomain.objects.all()
+    queryset = BlockedDomain.objects.none()
     manager_actions = frozenset({'create', 'update', 'partial_update', 'destroy'})
 
     def get_permissions(self):

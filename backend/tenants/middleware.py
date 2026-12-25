@@ -1,15 +1,15 @@
 import logging
 import re
-import threading
+from contextvars import ContextVar
 
 from django.apps import apps
 from django.conf import settings
 from django.core.exceptions import DisallowedHost
-from django.db import connection, models
+from django.db import connection
 from django.utils.deprecation import MiddlewareMixin
 
 logger = logging.getLogger(__name__)
-_thread_locals = threading.local()
+_current_request = ContextVar("tenant_request", default=None)
 _TENANT_TABLES = None
 _TENANT_QUERY_PATTERN = re.compile(r"^\s*(select|update|delete)\b", re.IGNORECASE)
 _WHERE_PATTERN = re.compile(r"\bwhere\b", re.IGNORECASE)
@@ -66,7 +66,16 @@ class TenantQueryIsolationValidator:
 
 
 def get_current_tenant():
-    return getattr(_thread_locals, 'tenant', None)
+    # DRF writes the authenticated user back to the Django request. Resolve
+    # lazily so JWT and session authentication use the same source of truth.
+    user = getattr(_current_request.get(), "user", None)
+    if user is not None and user.is_authenticated:
+        return getattr(user, "organization", None)
+    return None
+
+
+def in_tenant_request():
+    return _current_request.get() is not None
 
 
 class CustomDomainMiddleware(MiddlewareMixin):
@@ -104,20 +113,20 @@ class CustomDomainMiddleware(MiddlewareMixin):
             request.path_info = '/api/v1/opens/track/'
         return None
 
-class TenantMiddleware(MiddlewareMixin):
-    """
-    Middleware that reads the preferred organization from the User's session/token
-    and sets it globally for the request thread so TenantModels can auto-filter.
-    """
-    def process_request(self, request):
-        _thread_locals.tenant = None
-        if hasattr(request, 'user') and request.user.is_authenticated:
-            _thread_locals.tenant = request.user.organization
 
-    def process_response(self, request, response):
-        if hasattr(_thread_locals, 'tenant'):
-            del _thread_locals.tenant
-        return response
+class TenantMiddleware:
+    """Keep the live request local to this execution context."""
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        token = _current_request.set(request)
+        try:
+            return self.get_response(request)
+        finally:
+            _current_request.reset(token)
+
 
 class TenantIsolationMiddleware(MiddlewareMixin):
     """Install the tenant-query validator during DEBUG requests only."""
@@ -141,14 +150,3 @@ class TenantIsolationMiddleware(MiddlewareMixin):
     def process_exception(self, request, exception):
         self.process_response(request, None)
         return None
-
-
-class TenantManagerMixin(models.Manager):
-    """
-    Custom manager that automatically filters all queries by the active tenant.
-    """
-    def get_queryset(self):
-        tenant = get_current_tenant()
-        if tenant:
-            return super().get_queryset().filter(organization=tenant)
-        return super().get_queryset()
