@@ -10,7 +10,7 @@ from django.core import signing
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.mail import send_mail
 from django.utils import timezone
-from campaigns.tasks import _is_safe_outgoing_webhook_url
+from tenants.net_security import is_safe_outgoing_webhook_url
 from tenants.custom_domain import CustomDomainValidationError, normalize_tracking_domain, verify_cname_record
 from tenants.models import Organization
 from .models import OrganizationInvite, User
@@ -261,7 +261,7 @@ class AuthViewSet(viewsets.GenericViewSet):
                 org_fields.append('enable_ai_personalization')
             if webhook_url is not None:
                 clean_webhook_url = str(webhook_url).strip()
-                if clean_webhook_url and not _is_safe_outgoing_webhook_url(clean_webhook_url):
+                if clean_webhook_url and not is_safe_outgoing_webhook_url(clean_webhook_url):
                     return Response(
                         {'webhook_url': ['Webhook URL must be a valid public HTTP(S) URL.']},
                         status=status.HTTP_400_BAD_REQUEST,
