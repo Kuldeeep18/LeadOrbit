@@ -934,16 +934,16 @@ class CronTickView(APIView):
         results = {}
         try:
             results['warmup'] = update_warmup_limits()
-        except Exception as exc:
+        except Exception:
             logger.exception('Cron tick warmup failed')
-            results['warmup'] = f'error: {exc}'
+            results['warmup'] = 'error'
         results['processed_leads'] = process_active_leads_once(time_budget_seconds=budget or None)
         for name, task in (('replies', poll_gmail_for_replies), ('bounces', check_imap_bounces)):
             try:
                 results[name] = task()
-            except Exception as exc:
+            except Exception:
                 logger.exception('Cron tick %s failed', name)
-                results[name] = f'error: {exc}'
+                results[name] = 'error'
         return Response(results)
 
 
@@ -1119,7 +1119,12 @@ class ConnectedAccountTestConnectionView(APIView):
         from types import SimpleNamespace
         from .mailbox_service import _connect_imap, _connect_smtp
 
-        data = request.data or {}
+        data = request.data
+        if not isinstance(data, dict):
+            return Response(
+                {'ok': False, 'detail': 'Request body must be a JSON object.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         smtp_host = str(data.get('smtp_host') or '').strip()
         if not smtp_host:
             return Response(

@@ -11,7 +11,37 @@ from users.models import User
 from users.serializers import RegisterSerializer
 
 
+def assert_safe_mail_warning(case, logs, email, error):
+    for record, message in zip(logs.records, logs.output):
+        case.assertIsNone(record.exc_info)
+        case.assertIsNone(record.exc_text)
+        for value in (email, str(error)):
+            case.assertNotIn(value, message)
+            case.assertNotIn(value, repr(record.args))
+    case.assertTrue(any(
+        record.levelname == 'WARNING' and type(error).__name__ in record.getMessage()
+        for record in logs.records
+    ))
+
+
 class RegisterViewTests(APITestCase):
+    @patch('users.views.send_mail')
+    def test_registration_mail_failure_sanitizes_logs(self, send_mail):
+        email = 'register-private@example.test'
+        error = RuntimeError('private-registration-smtp')
+        send_mail.side_effect = error
+        with self.assertLogs('users.views', level='WARNING') as logs:
+            response = self.client.post('/api/v1/auth/register/', {
+                'email': email,
+                'password': 'StrongPass123!',
+                'organization_name': 'Registration Org',
+            }, format='json')
+        send_mail.assert_called_once()
+        self.assertEqual(response.status_code, 201)
+        self.assertIs(response.data['verification_email_sent'], False)
+        self.assertNotIn(str(error), response.content.decode())
+        assert_safe_mail_warning(self, logs, email, error)
+
     def test_register_trims_and_lowercases_email_and_trims_organization_name(self):
         response = self.client.post(
             '/api/v1/auth/register/',
@@ -95,6 +125,45 @@ class AuthMeViewTests(APITestCase):
             role=User.ROLE_ADMIN,
         )
         self.client.force_authenticate(self.user)
+
+    def test_patch_me_rejects_non_object_payloads(self):
+        user = User.objects.filter(pk=self.user.pk).values()
+        org = Organization.objects.filter(pk=self.organization.pk).values()
+        before = user.get(), org.get()
+        for body in (b'[]', b'[1]', b'""', b'"invalid"', b'0', b'7', b'1.5', b'true', b'false', b'null'):
+            with self.subTest(body=body):
+                response = self.client.patch('/api/v1/auth/me/', body, content_type='application/json')
+                self.assertEqual((user.get(), org.get()), before)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json(), {'detail': 'Request body must be a JSON object.'})
+
+    def test_me_get_and_supported_patch_formats(self):
+        url = '/api/v1/auth/me/'
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['email'], self.user.email)
+        self.assertEqual(response.data['organization']['name'], self.organization.name)
+        for name, options in (
+            ('Json', {'data': {'organization_name': 'Json'}, 'format': 'json'}),
+            ('Form', {'data': 'organization_name=Form', 'content_type': 'application/x-www-form-urlencoded'}),
+            ('Multipart', {'data': {'organization_name': 'Multipart'}, 'format': 'multipart'}),
+        ):
+            with self.subTest(name=name):
+                response = self.client.patch(url, **options)
+                self.assertEqual(response.status_code, 200)
+                self.organization.refresh_from_db()
+                self.assertEqual(self.organization.name, name)
+        empty = self.client.patch(url, {}, format='json')
+        self.assertEqual(empty.status_code, 400)
+        self.assertEqual(empty.json(), {'detail': 'No changes submitted.'})
+
+    def test_invalid_patch_preserves_permission_checks(self):
+        self.user.is_email_verified = False
+        for caller, expected in ((None, 401), (self.user, 403)):
+            with self.subTest(expected=expected):
+                self.client.force_authenticate(caller)
+                response = self.client.patch('/api/v1/auth/me/', b'[1]', content_type='application/json')
+                self.assertEqual(response.status_code, expected)
 
     def test_patch_me_updates_password_and_organization(self):
         response = self.client.patch(
@@ -657,7 +726,7 @@ class ResendVerificationTests(APITestCase):
             role=User.ROLE_ADMIN,
             is_email_verified=False,
         )
-        mock_send_mail.side_effect = Exception('Sensitive SMTP server error')
+        mock_send_mail.side_effect = RuntimeError('Sensitive SMTP server error')
 
         with self.assertLogs('users.views', level='WARNING') as captured_logs:
             response = self.client.post(
@@ -670,9 +739,7 @@ class ResendVerificationTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.data, self.GENERIC_RESPONSE)
         self.assertNotIn('Sensitive SMTP server error', response.content.decode('utf-8'))
-        self.assertTrue(
-            any('Sensitive SMTP server error' in message for message in captured_logs.output)
-        )
+        assert_safe_mail_warning(self, captured_logs, 'failing@example.com', mock_send_mail.side_effect)
 
 
 @override_settings(

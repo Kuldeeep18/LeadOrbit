@@ -173,7 +173,13 @@ class GoogleOAuthStartView(APIView):
                 {'detail': 'Google sign-in is not configured on this server (GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET).'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        url = _google_consent_url(request, request.user, request.data.get('frontend_origin', ''))
+        data = request.data
+        if not isinstance(data, dict):
+            return Response(
+                {'detail': 'Request body must be a JSON object.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        url = _google_consent_url(request, request.user, data.get('frontend_origin', ''))
         logger.info(f"[OAuth Start] Issued Google consent URL for user {request.user.email}")
         return Response({'url': url})
 
@@ -207,7 +213,7 @@ class GoogleOAuthLoginView(APIView):
                     user = User.objects.all().get(id=user_id)
                     logger.info(f"[OAuth Login] Resolved user {user.email} from query token")
                 except Exception as e:
-                    logger.error(f"[OAuth Login] Failed to decode token from query: {e}")
+                    logger.error("[OAuth Login] Failed to decode token from query (%s)", type(e).__name__)
 
         if not user:
             logger.error("[OAuth Login] No valid user found — cannot initiate OAuth")
@@ -217,6 +223,21 @@ class GoogleOAuthLoginView(APIView):
         url = _google_consent_url(request, user, request.GET.get('frontend_origin', ''))
         logger.info(f"[OAuth Login] Redirecting user {user.email} to Google consent screen")
         return redirect(url)
+
+
+def _token_expiry(expires_in):
+    """Use a one-hour lifetime if the provider omits or misreports expires_in."""
+    now = timezone.now()
+    try:
+        if isinstance(expires_in, str) and expires_in.strip().isdecimal():
+            expires_in = int(expires_in)
+        # Only exact integers qualify because bool is an int subclass.
+        if type(expires_in) is int and expires_in > 0:
+            return now + timedelta(seconds=expires_in)
+    except (ValueError, OverflowError):
+        # Very long digit strings and out-of-range dates cannot be represented.
+        pass
+    return now + timedelta(seconds=3600)
 
 
 class GoogleOAuthCallbackView(APIView):
@@ -328,7 +349,7 @@ class GoogleOAuthCallbackView(APIView):
             )
 
         if token_response.status_code != 200:
-            logger.error(f"[OAuth Callback] Token exchange failed: {token_response.text}")
+            logger.error("[OAuth Callback] Token exchange failed (HTTP %s)", token_response.status_code)
             return _frontend_settings_redirect(
                 request,
                 preferred_frontend_base=frontend_origin,
@@ -392,8 +413,7 @@ class GoogleOAuthCallbackView(APIView):
         logger.info(f"[OAuth Callback] Google email resolved: {google_email}")
 
         # ── 4. Compute token expiry ───────────────────────────────────
-        expires_in = tokens.get('expires_in', 3600)
-        token_expiry = timezone.now() + timedelta(seconds=expires_in)
+        token_expiry = _token_expiry(tokens.get('expires_in'))
 
         # ── 5. Upsert ConnectedEmailAccount ───────────────────────────
         # CRITICAL: We must bypass TenantManager's auto-scoping since
