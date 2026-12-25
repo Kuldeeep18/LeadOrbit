@@ -2827,7 +2827,7 @@ class CampaignWorkflowTests(APITestCase):
         self.assertIn('imap down', response.data['bounces'])
 
     def test_email_webhook_logs_processing_errors(self):
-        with patch('campaigns.views.CampaignLead.objects.filter', side_effect=RuntimeError('boom')):
+        with patch('campaigns.views.CampaignLead.objects.all_tenants', side_effect=RuntimeError('boom')):
             with self.assertLogs('campaigns.views', level='ERROR') as logs:
                 response = self._post_webhook({'event': 'open', 'email': 'lead@acme.test'})
 
