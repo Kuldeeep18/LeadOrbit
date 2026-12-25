@@ -1,3 +1,4 @@
+import idna
 import re
 from celery import shared_task
 from django.conf import settings
@@ -5,8 +6,7 @@ from campaigns.ai import _get_gemini_api_key
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from .csv_mapping import STANDARD_FIELD_ALIASES, normalize_header, read_csv
-from .models import Lead
-from .models import LeadImportJob
+from .models import BlockedDomain, Lead, LeadImportJob, normalize_domain
 from tenants.models import Organization
 import logging
 
@@ -50,6 +50,18 @@ def _extract_custom_variables(row):
             continue
         custom_variables[custom_key] = (value or '').strip()
     return custom_variables
+
+
+def _canonical_domain(value):
+    """Normalize a domain and convert internationalized labels to IDNA ASCII."""
+    domain = (value or '').strip()
+    if domain.startswith('[') and domain.endswith(']'):
+        return domain.lower()
+    domain = normalize_domain(domain)
+    try:
+        return idna.encode(domain, uts46=True, transitional=False).decode('ascii')
+    except idna.IDNAError:
+        return ''
 
 
 def _mapped_rows(file_contents, fields):
@@ -96,6 +108,11 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None, column_ma
     error_log = []
     total_rows = 0
     seen_emails = set()
+    blocked_domains = {
+        _canonical_domain(domain)
+        for domain in BlockedDomain.objects.filter(organization=org)
+        .values_list('domain', flat=True)
+    } - {''}
 
     for row_number, (normalized_row, custom_variables) in enumerate(rows, start=2):
         total_rows += 1
@@ -131,6 +148,31 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None, column_ma
                 'data': normalized_row,
             })
             continue
+
+        if blocked_domains:
+            email_domain = _canonical_domain(email.rsplit('@', 1)[1])
+            if not email_domain:
+                failed_count += 1
+                error_log.append({
+                    'row': row_number,
+                    'email': email,
+                    'error': 'Invalid email format',
+                    'data': normalized_row,
+                })
+                continue
+            domain_parts = email_domain.split('.')
+            if any(
+                '.'.join(domain_parts[i:]) in blocked_domains
+                for i in range(len(domain_parts) - 1)
+            ):
+                failed_count += 1
+                error_log.append({
+                    'row': row_number,
+                    'email': email,
+                    'error': 'Blocked domain',
+                    'data': normalized_row,
+                })
+                continue
 
         # Reject duplicate email addresses within this CSV file.
         email_key = email.strip().lower()
@@ -186,8 +228,13 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None, column_ma
             if created:
                 Lead.objects.create(organization=org, email=email, **fields)
             else:
-                for name, value in fields.items():
-                    setattr(lead, name, value)
+                for name in ('first_name', 'last_name', 'company', 'linkedin_url', 'phone'):
+                    value = fields[name]
+                    if value:
+                        setattr(lead, name, value)
+                existing_custom = lead.custom_variables if isinstance(lead.custom_variables, dict) else {}
+                incoming_custom = {key: value for key, value in custom_variables.items() if value}
+                lead.custom_variables = {**existing_custom, **incoming_custom}
                 lead.save()
         except Exception as exc:
             failed_count += 1
@@ -232,17 +279,22 @@ CAPTCHA_MARKERS = (
 )
 
 
-def _is_allowed_by_robots(url, user_agent='LeadOrbitBot'):
-    """Check robots.txt for the target URL; fail open on network errors."""
+def _is_allowed_by_robots(url, user_agent='LeadOrbitBot', timeout=5):
+    """Check robots.txt for the target URL with a bounded timeout; fail open on errors."""
     import urllib.parse
     import urllib.robotparser
+    import requests
 
     try:
         parsed = urllib.parse.urlparse(url)
         robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
+        resp = requests.get(robots_url, timeout=timeout, headers={'User-Agent': user_agent})
+        if resp.status_code in (401, 403):
+            return False
+        if resp.status_code != 200:
+            return True
         rp = urllib.robotparser.RobotFileParser()
-        rp.set_url(robots_url)
-        rp.read()
+        rp.parse(resp.text.splitlines())
         return rp.can_fetch(user_agent, url)
     except Exception:
         return True
@@ -314,7 +366,11 @@ def _extract_leads_with_gemini(html_content, query, organization=None):
     except Exception:
         # Provider errors can contain credentials and are persisted in job history.
         raise RuntimeError('Gemini lead extraction failed. Check the workspace AI configuration.') from None
-    parsed = json.loads(raw_text)
+    try:
+        parsed = json.loads(raw_text)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        logger.warning("Gemini lead extraction returned invalid JSON; returning empty lead list.")
+        return []
     if not isinstance(parsed, list):
         return []
     return [item for item in parsed if isinstance(item, dict)]
@@ -434,12 +490,25 @@ def scrape_leads_task(self, job_id):
                 else:
                     linkedin_url = None
 
+                raw_first = str(item.get('first_name') or '').strip()
+                raw_last = str(item.get('last_name') or '').strip()
+                first_name = (
+                    capitalize_name(raw_first)
+                    if raw_first and raw_first == raw_first.lower()
+                    else raw_first
+                )[:100]
+                last_name = (
+                    capitalize_name(raw_last)
+                    if raw_last and raw_last == raw_last.lower()
+                    else raw_last
+                )[:100]
+
                 seen_in_job.add(email)
                 new_leads.append(
                     Lead(
                         organization=job.organization,
-                        first_name=capitalize_name(str(item.get('first_name') or '').strip())[:100],
-                        last_name=capitalize_name(str(item.get('last_name') or '').strip())[:100],
+                        first_name=first_name,
+                        last_name=last_name,
                         email=email,
                         company=str(item.get('company') or '').strip()[:255],
                         phone=str(item.get('phone') or '').strip()[:50],

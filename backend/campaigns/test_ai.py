@@ -387,6 +387,27 @@ class GeminiTests(SimpleTestCase):
         chat.assert_not_called()
         model.generate_content.assert_not_called()
 
+    @override_settings(AI_PROVIDER='ollama', GEMINI_API_KEY='')
+    def test_classify_reply_respects_selected_provider(self):
+        modules, genai, model = fake_gemini('INTERESTED')
+        with patch.dict(sys.modules, modules):
+            self.assertEqual(classify_reply('No thanks', api_key='mock-key'), 'NOT_INTERESTED')
+        genai.configure.assert_not_called()
+        model.generate_content.assert_not_called()
+
+    @override_settings(AI_PROVIDER='none', GEMINI_API_KEY='')
+    def test_reply_fallback_is_only_used_when_requested(self):
+        self.assertEqual(analyze_reply('Please unsubscribe'), {'category': 'OTHER'})
+        self.assertEqual(analyze_reply('Please unsubscribe', fallback_on_unavailable=True),
+                         {'category': 'UNSUBSCRIBE'})
+
+    @override_settings(AI_PROVIDER='ollama', OLLAMA_BASE_URL='http://localhost:11434')
+    @patch('campaigns.ai._ollama_chat', return_value='{"category":"OTHER"}')
+    def test_genuine_other_is_preserved_with_fallback_enabled(self, chat):
+        self.assertEqual(analyze_reply('Please unsubscribe', fallback_on_unavailable=True),
+                         {'category': 'OTHER'})
+        chat.assert_called_once()
+
     @override_settings(AI_PROVIDER='gemini', GEMINI_API_KEY='')
     def test_no_key_disables_llm_classification(self):
         modules, _, model = fake_gemini('INTERESTED')

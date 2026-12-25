@@ -110,6 +110,50 @@ SAMPLE_LEAD_DEFAULTS = {
 }
 
 
+def sanitize_header_value(value):
+    """Strip CR/LF and ASCII control characters from MIME header values."""
+    if value is None:
+        return ''
+    return re.sub(r'[\x00-\x1f\x7f]+', ' ', str(value)).strip()
+
+
+def validate_public_mail_host(host, port, *, require_resolution=True):
+    """Reject loopback, private, link-local, and non-global mail hosts to prevent SSRF."""
+    import ipaddress
+    import socket
+
+    cleaned = (host or '').strip().lower().rstrip('.')
+    if not cleaned or cleaned in ('localhost', 'ip6-localhost') or cleaned.endswith(('.localhost', '.local', '.internal')):
+        raise ValueError('Unsafe or private mail host is not allowed.')
+
+    try:
+        ip_obj = ipaddress.ip_address(cleaned.strip('[]'))
+        if not ip_obj.is_global:
+            raise ValueError('Unsafe or private mail host is not allowed.')
+        return
+    except ValueError as exc:
+        if 'Unsafe or private' in str(exc):
+            raise
+
+    try:
+        addr_info = socket.getaddrinfo(cleaned, port, type=socket.SOCK_STREAM)
+    except OSError:
+        if require_resolution:
+            raise ValueError('Could not resolve mail host.')
+        return
+
+    if not addr_info:
+        if require_resolution:
+            raise ValueError('Could not resolve mail host.')
+        return
+
+    for _, _, _, _, sockaddr in addr_info:
+        ip_str = sockaddr[0].split('%')[0]
+        ip_obj = ipaddress.ip_address(ip_str)
+        if not ip_obj.is_global:
+            raise ValueError('Unsafe or private mail host is not allowed.')
+
+
 def render_step_preview(step, sample_lead=None):
     """Render an email step without AI, database lead creation or campaign tracking."""
     from .ai import render_merge_tags
@@ -117,7 +161,7 @@ def render_step_preview(step, sample_lead=None):
     sample = SimpleNamespace(**{**SAMPLE_LEAD_DEFAULTS, **(sample_lead or {})})
     subject, body = render_merge_tags(step.template_subject, step.template_body, sample)
     # Neither a stored subject nor substituted sample data may inject MIME headers.
-    subject = re.sub(r'[\x00-\x1f\x7f]+', ' ', subject).strip()
+    subject = sanitize_header_value(subject)
     if not subject.startswith(TEST_SUBJECT_PREFIX):
         subject = f'{TEST_SUBJECT_PREFIX} {subject}'.rstrip()
     html_body, text_body = build_email_bodies(plain_text_to_html(body))

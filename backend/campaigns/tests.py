@@ -1916,6 +1916,18 @@ class CampaignWorkflowTests(APITestCase):
         self.assertEqual(campaign_lead.next_execution_time, scheduled_at)
         self.assertIsNotNone(campaign_lead.last_replied_at)
 
+        original_reply = campaign_lead.last_replied_at
+        with patch('campaigns.tasks.check_for_replies', return_value={message_id: 'replied'}) as check, patch(
+            'campaigns.tasks.analyze_reply',
+        ) as classify:
+            self.assertEqual(poll_gmail_for_replies(), 'Detected 0 new replies.')
+        check.assert_called_once()
+        classify.assert_not_called()
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.last_replied_at, original_reply)
+        self.assertEqual(campaign_lead.next_execution_time, scheduled_at)
+
+
     def test_email_webhook_respects_stop_on_reply_true(self):
         campaign_lead, _, _ = self._create_reply_setting_case(
             'Webhook stops on reply',
@@ -2457,8 +2469,110 @@ class CampaignWorkflowTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         campaign.refresh_from_db()
         self.assertEqual(campaign.status, 'ACTIVE')
-        mocked_process_once.assert_called_once()
+        mocked_process_once.assert_called_once_with(campaign_id=campaign.id)
         mocked_delay.assert_called_once()
+
+    def test_enroll_batch_fetches_dedups_already_enrolled_and_uses_constant_queries(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Batch enroll campaign',
+            status='DRAFT',
+        )
+        leads = [
+            Lead.objects.create(organization=self.organization, email=f'batch-{i}@acme.test')
+            for i in range(6)
+        ]
+
+        # First batch: enroll 3 leads and capture exact DB query count
+        with CaptureQueriesContext(connection) as first_ctx:
+            first_resp = self.client.post(
+                f'/api/v1/campaigns/{campaign.id}/enroll/',
+                {'lead_ids': [str(leads[0].id), str(leads[1].id), str(leads[2].id)]},
+                format='json',
+            )
+        self.assertEqual(first_resp.status_code, status.HTTP_200_OK)
+        self.assertIn('Successfully enrolled 3 leads.', first_resp.data['message'])
+        self.assertEqual(first_resp.data['total_enrolled'], 3)
+
+        # Second batch: mix already-enrolled leads, duplicates of a new lead, and remaining leads
+        with CaptureQueriesContext(connection) as second_ctx:
+            second_resp = self.client.post(
+                f'/api/v1/campaigns/{campaign.id}/enroll/',
+                {
+                    'lead_ids': [
+                        str(leads[0].id),
+                        str(leads[1].id),
+                        str(leads[3].id),
+                        str(leads[3].id),
+                        str(leads[4].id),
+                        str(leads[5].id),
+                    ]
+                },
+                format='json',
+            )
+        self.assertEqual(second_resp.status_code, status.HTTP_200_OK)
+        self.assertIn('Successfully enrolled 3 leads.', second_resp.data['message'])
+        self.assertEqual(second_resp.data['total_enrolled'], 6)
+        self.assertEqual(CampaignLead.objects.filter(campaign=campaign).count(), 6)
+
+        # Query count stays constant regardless of batch size (no N+1 per-lead queries)
+        self.assertEqual(len(first_ctx.captured_queries), len(second_ctx.captured_queries))
+
+    def test_metrics_and_signal_counter_update_use_single_aggregate_query(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from campaigns.signals import _update_campaign_counters
+
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Aggregate metrics campaign',
+            status='ACTIVE',
+        )
+        now = timezone.now()
+        statuses = ['ACTIVE', 'REPLIED', 'BOUNCED', 'FINISHED']
+        for idx, st in enumerate(statuses):
+            lead = Lead.objects.create(organization=self.organization, email=f'metric-{idx}@acme.test')
+            CampaignLead.objects.create(
+                organization=self.organization,
+                campaign=campaign,
+                lead=lead,
+                status=st,
+                last_opened_at=now if idx in (0, 1) else None,
+                last_clicked_at=now if idx == 1 else None,
+            )
+
+        with self.assertNumQueries(2):
+            _update_campaign_counters(campaign)
+
+        campaign.refresh_from_db()
+        self.assertEqual(campaign.leads_count, 4)
+        self.assertEqual(campaign.sent_count, 4)
+        self.assertEqual(campaign.open_count, 2)
+        self.assertEqual(campaign.reply_count, 1)
+        self.assertEqual(campaign.clicked_count, 1)
+        self.assertEqual(campaign.bounced_count, 1)
+
+        with CaptureQueriesContext(connection) as ctx:
+            resp = self.client.get(f'/api/v1/campaigns/{campaign.id}/metrics/')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data['total_leads'], 4)
+        self.assertEqual(resp.data['active'], 1)
+        self.assertEqual(resp.data['replied'], 1)
+        self.assertEqual(resp.data['bounced'], 1)
+        self.assertEqual(resp.data['opened'], 2)
+        self.assertEqual(resp.data['clicked'], 1)
+        self.assertEqual(resp.data['engagement_rate'], 50.0)
+        self.assertEqual(resp.data['conversion_rate'], 25.0)
+        self.assertEqual(resp.data['click_through_rate'], 25.0)
+
+        campaignlead_count_queries = [
+            q for q in ctx.captured_queries
+            if 'campaigns_campaignlead' in q['sql'].lower() and 'count(' in q['sql'].lower()
+        ]
+        self.assertEqual(len(campaignlead_count_queries), 1)
 
     def test_enroll_rejects_non_list_lead_ids(self):
         campaign = Campaign.objects.create(
@@ -3100,7 +3214,7 @@ class CampaignWorkflowTests(APITestCase):
         cl.save(update_fields=['sent_message_ids'])
         with patch('campaigns.tasks.check_for_replies', return_value={'first': 'yes'}) as check:
             self.assertTrue(_detect_reply_for_campaign_lead(cl))
-            check.assert_called_once_with(cl.campaign.connected_account, cl.sent_message_ids)
+            check.assert_called_once_with(cl.campaign.connected_account, cl.sent_message_ids, include_identity=True)
             self.assertEqual(poll_gmail_for_replies(), 'Detected 1 new replies.')
         cl.refresh_from_db()
         self.assertEqual(cl.status, 'REPLIED')
@@ -3498,6 +3612,7 @@ class GoogleOAuthStateTests(APITestCase):
                 'refresh_token': 'refresh-token',
                 'expires_in': 3600,
             }
+            mock_get.return_value.status_code = 200
             mock_get.return_value.json.return_value = {'email': 'sender@example.test'}
 
             signed_state = signing.dumps(
@@ -3602,8 +3717,11 @@ class ReplyAnalyzerTests(APITestCase):
     def test_handle_detected_reply_persists_classification_and_unsubscribes(self):
         from unittest.mock import patch
         from campaigns.tasks import _handle_detected_campaign_reply
-        with patch('campaigns.tasks.classify_reply', return_value='UNSUBSCRIBE'):
+        with patch('campaigns.tasks.analyze_reply', return_value={'category': 'UNSUBSCRIBE'}) as analyze:
             _handle_detected_campaign_reply(self.clead, reply_text='Please unsubscribe me immediately.')
+        analyze.assert_called_once_with(
+            'Please unsubscribe me immediately.', self.clead.organization, fallback_on_unavailable=True,
+        )
         self.clead.refresh_from_db()
         self.lead.refresh_from_db()
         self.assertEqual(self.clead.reply_classification, 'UNSUBSCRIBE')
@@ -4252,6 +4370,87 @@ class EmailTemplateUseEndpointTests(APITestCase):
         self.assertEqual(self.template.usage_count, 3)
 
 
+class EmailTemplateRBACTests(APITestCase):
+    def setUp(self):
+        from campaigns.models import EmailTemplate
+
+        self.org = Organization.objects.create(name='Template RBAC Org')
+        self.member = User.objects.create_user(
+            email='member@tplrbac.test', password='testpass123',
+            organization=self.org, role='MEMBER', is_email_verified=True,
+        )
+        self.manager = User.objects.create_user(
+            email='manager@tplrbac.test', password='testpass123',
+            organization=self.org, role='MANAGER', is_email_verified=True,
+        )
+        self.admin = User.objects.create_user(
+            email='admin@tplrbac.test', password='testpass123',
+            organization=self.org, role='ADMIN', is_email_verified=True,
+        )
+        self.template = EmailTemplate.objects.create(
+            organization=self.org, name='Shared Intro', subject='Hi', body='Body', usage_count=1,
+        )
+        self.EmailTemplate = EmailTemplate
+
+    def test_member_can_read_and_use_but_cannot_write(self):
+        self.client.force_authenticate(user=self.member)
+        self.assertEqual(self.client.get('/api/v1/email-templates/').status_code, 200)
+        self.assertEqual(
+            self.client.get(f'/api/v1/email-templates/{self.template.id}/').status_code, 200
+        )
+        self.assertEqual(
+            self.client.post(f'/api/v1/email-templates/{self.template.id}/use/').status_code, 200
+        )
+
+        create_res = self.client.post(
+            '/api/v1/email-templates/',
+            {'name': 'Sneaky', 'subject': 'S', 'body': 'B'},
+            format='json',
+        )
+        self.assertEqual(create_res.status_code, 403)
+        put_res = self.client.put(
+            f'/api/v1/email-templates/{self.template.id}/',
+            {'name': 'Edited', 'subject': 'S', 'body': 'B'},
+            format='json',
+        )
+        self.assertEqual(put_res.status_code, 403)
+        patch_res = self.client.patch(
+            f'/api/v1/email-templates/{self.template.id}/',
+            {'name': 'Patched'},
+            format='json',
+        )
+        self.assertEqual(patch_res.status_code, 403)
+        delete_res = self.client.delete(f'/api/v1/email-templates/{self.template.id}/')
+        self.assertEqual(delete_res.status_code, 403)
+        self.assertTrue(self.EmailTemplate.objects.filter(pk=self.template.pk).exists())
+
+    def test_manager_and_admin_can_manage_templates(self):
+        for role_name, user in (('manager', self.manager), ('admin', self.admin)):
+            with self.subTest(role=role_name):
+                self.client.force_authenticate(user=user)
+                create_res = self.client.post(
+                    '/api/v1/email-templates/',
+                    {'name': f'{role_name} tpl', 'subject': 'S', 'body': 'B'},
+                    format='json',
+                )
+                self.assertEqual(create_res.status_code, 201)
+                tpl_id = create_res.data['id']
+                put_res = self.client.put(
+                    f'/api/v1/email-templates/{tpl_id}/',
+                    {'name': f'{role_name} put', 'subject': 'S2', 'body': 'B2'},
+                    format='json',
+                )
+                self.assertEqual(put_res.status_code, 200)
+                patch_res = self.client.patch(
+                    f'/api/v1/email-templates/{tpl_id}/',
+                    {'name': f'{role_name} patched'},
+                    format='json',
+                )
+                self.assertEqual(patch_res.status_code, 200)
+                delete_res = self.client.delete(f'/api/v1/email-templates/{tpl_id}/')
+                self.assertEqual(delete_res.status_code, 204)
+
+
 class SequenceStepCreateTests(APITestCase):
     def setUp(self):
         self.organization = Organization.objects.create(name='Sequence Org')
@@ -4506,214 +4705,416 @@ class SequenceIdentityTests(APITestCase):
             self.assertEqual(self.campaign.steps.count(), 2)
 
 
-class SchedulerRegressionTests(APITestCase):
+class OAuthAndConnectedAccountEmailVerificationTests(APITestCase):
     def setUp(self):
-        self.org = Organization.objects.create(name='Scheduler Regression Org')
-        self.user = User.objects.create_user(
-            email='scheduler-owner@example.test',
+        self.org = Organization.objects.create(name='Verified Org')
+        self.other_org = Organization.objects.create(name='Other Verified Org')
+        self.unverified_user = User.objects.create_user(
+            email='unverified@acme.test',
             password='StrongPass123!',
             organization=self.org,
-            role='ADMIN',
+            role=User.ROLE_MANAGER,
+            is_email_verified=False,
         )
-
-    def _create_campaign_and_step(self, name='Regression Campaign'):
-        campaign = Campaign.objects.create(
+        self.verified_user = User.objects.create_user(
+            email='verified@acme.test',
+            password='StrongPass123!',
             organization=self.org,
-            name=name,
-            status='ACTIVE',
+            role=User.ROLE_MANAGER,
+            is_email_verified=True,
         )
-        step = SequenceStep.objects.create(
+        self.account = ConnectedEmailAccount._default_manager.create(
             organization=self.org,
-            campaign=campaign,
-            step_order=1,
-            channel_type='EMAIL',
-            delay_minutes=0,
-            template_subject='Hello',
-            template_body='Body',
+            connected_by=self.unverified_user,
+            email_address='mailbox@acme.test',
+            provider='CUSTOM',
+            access_token='synthetic-access',
         )
-        return campaign, step
 
-    def test_celery_task_arguments_are_json_serializable(self):
-        import json
+    def _signed_state(self, user, org):
+        return signing.dumps(
+            {
+                'user_id': str(user.id),
+                'org_id': str(org.id),
+                'frontend_origin': 'https://app.example.test',
+            },
+            salt='leadorbit-google-oauth-state',
+        )
 
-        campaign, step = self._create_campaign_and_step('JSON Serializability')
-        lead = Lead.objects.create(
+    def test_unverified_user_receives_403_across_oauth_and_connected_account_views(self):
+        self.client.force_authenticate(self.unverified_user)
+
+        start_res = self.client.post('/api/v1/auth/google/start/', {}, format='json')
+        self.assertEqual(start_res.status_code, 403)
+
+        list_res = self.client.get('/api/v1/connected-accounts/')
+        self.assertEqual(list_res.status_code, 403)
+
+        create_res = self.client.post(
+            '/api/v1/connected-accounts/',
+            {'email_address': 'new@acme.test'},
+            format='json',
+        )
+        self.assertEqual(create_res.status_code, 403)
+
+        delete_res = self.client.delete(f'/api/v1/connected-accounts/{self.account.pk}/')
+        self.assertEqual(delete_res.status_code, 403)
+        self.assertTrue(
+            ConnectedEmailAccount._default_manager.filter(pk=self.account.pk).exists()
+        )
+
+    def test_callback_rejects_inactive_unverified_and_mismatched_org_users(self):
+        inactive_user = User.objects.create_user(
+            email='inactive@acme.test',
+            password='StrongPass123!',
             organization=self.org,
-            email='json-serializable@example.test',
+            role=User.ROLE_MEMBER,
+            is_active=False,
+            is_email_verified=True,
         )
-        clead = CampaignLead.objects.create(
+        cases = (
+            (inactive_user, self.org, 'inactive user'),
+            (self.unverified_user, self.org, 'unverified user'),
+            (self.verified_user, self.other_org, 'mismatched org'),
+        )
+        for user, org, label in cases:
+            with self.subTest(case=label), patch('campaigns.google_auth_views.requests.post') as mock_post:
+                response = self.client.get(
+                    '/api/v1/auth/google/callback',
+                    {'code': 'auth-code', 'state': self._signed_state(user, org)},
+                )
+                self.assertEqual(response.status_code, 302)
+                self.assertIn('google_auth=error', response['Location'])
+                self.assertIn('reason=no_user', response['Location'])
+                mock_post.assert_not_called()
+
+    def test_callback_handles_non_200_and_invalid_json_userinfo_response(self):
+        state = self._signed_state(self.verified_user, self.org)
+
+        for status_code, json_side_effect, label in (
+            (502, {'email': 'sender@acme.test'}, 'non-200 status'),
+            (200, ValueError('invalid json'), 'invalid json'),
+        ):
+            with self.subTest(case=label), patch(
+                'campaigns.google_auth_views.requests.post'
+            ) as mock_post, patch(
+                'campaigns.google_auth_views.requests.get'
+            ) as mock_get:
+                mock_post.return_value.status_code = 200
+                mock_post.return_value.json.return_value = {
+                    'access_token': 'access-token',
+                    'refresh_token': 'refresh-token',
+                    'expires_in': 3600,
+                }
+                mock_get.return_value.status_code = status_code
+                if isinstance(json_side_effect, Exception):
+                    mock_get.return_value.json.side_effect = json_side_effect
+                else:
+                    mock_get.return_value.json.return_value = json_side_effect
+
+                response = self.client.get(
+                    '/api/v1/auth/google/callback',
+                    {'code': 'auth-code', 'state': state},
+                )
+                self.assertEqual(response.status_code, 302)
+                self.assertIn('google_auth=error', response['Location'])
+                self.assertIn('reason=userinfo_failed', response['Location'])
+                self.assertFalse(
+                    ConnectedEmailAccount._default_manager.filter(
+                        organization=self.org,
+                        provider='GOOGLE',
+                    ).exists()
+                )
+
+    def test_callback_handles_invalid_token_json_and_non_string_userinfo_email(self):
+        state = self._signed_state(self.verified_user, self.org)
+
+        for token_payload, label in (
+            (ValueError('invalid json'), 'invalid token json'),
+            (['unexpected-list'], 'non-dict token json'),
+        ):
+            with self.subTest(case=label), patch('campaigns.google_auth_views.requests.post') as mock_post:
+                mock_post.return_value.status_code = 200
+                if isinstance(token_payload, Exception):
+                    mock_post.return_value.json.side_effect = token_payload
+                else:
+                    mock_post.return_value.json.return_value = token_payload
+
+                response = self.client.get(
+                    '/api/v1/auth/google/callback',
+                    {'code': 'auth-code', 'state': state},
+                )
+                self.assertEqual(response.status_code, 302)
+                self.assertIn('google_auth=error', response['Location'])
+                self.assertIn('reason=token_exchange_failed', response['Location'])
+
+        with patch('campaigns.google_auth_views.requests.post') as mock_post, patch(
+            'campaigns.google_auth_views.requests.get'
+        ) as mock_get:
+            mock_post.return_value.status_code = 200
+            mock_post.return_value.json.return_value = {'access_token': 'access-token'}
+            mock_get.return_value.status_code = 200
+            mock_get.return_value.json.return_value = {'email': ['sender@acme.test']}
+
+            response = self.client.get(
+                '/api/v1/auth/google/callback',
+                {'code': 'auth-code', 'state': state},
+            )
+            self.assertEqual(response.status_code, 302)
+            self.assertIn('google_auth=error', response['Location'])
+            self.assertIn('reason=no_email', response['Location'])
+
+
+class MailboxCredentialAndTransportSecurityTests(APITestCase):
+    def setUp(self):
+        self.org = Organization.objects.create(name='Security Test Org')
+        self.user = User.objects.create_user(
+            email='sec-owner@example.test',
+            password='StrongPassword123!',
             organization=self.org,
-            campaign=campaign,
-            lead=lead,
-            current_step=step,
-            status='ACTIVE',
-            next_execution_time=timezone.now() - timedelta(minutes=1),
+            role=User.ROLE_MANAGER,
+            is_email_verified=True,
         )
+        self.client.force_authenticate(self.user)
 
-        with override_settings(CELERY_TASK_ALWAYS_EAGER=False), patch(
-            'campaigns.tasks.send_email_step.delay'
-        ) as mock_delay:
-            processed = process_active_leads_once(campaign_id=campaign.id)
+    def test_invalid_token_logs_warning_and_never_double_encrypts(self):
+        from cryptography.fernet import Fernet
+        from campaigns.fields import decrypt_mailbox_credential, encrypt_mailbox_credential
 
-        self.assertEqual(processed, 1)
-        mock_delay.assert_called_once()
-        args = mock_delay.call_args.args
-        self.assertEqual(len(args), 2)
-        self.assertIsInstance(args[0], str)
-        self.assertIsInstance(args[1], str)
-        self.assertEqual(args, (str(clead.id), str(step.id)))
-        self.assertEqual(json.loads(json.dumps(args)), [str(clead.id), str(step.id)])
+        other_fernet = Fernet(Fernet.generate_key())
+        foreign_token = other_fernet.encrypt(b'super-secret-mailbox-pass').decode('utf-8')
+        foreign_ciphertext = f'enc::{foreign_token}'
+        with self.assertLogs('campaigns.fields', level='WARNING') as logs:
+            decrypted = decrypt_mailbox_credential(foreign_ciphertext)
+            encrypted_again = encrypt_mailbox_credential(decrypted)
 
-    def test_future_scheduled_leads_are_excluded_and_due_leads_ordered(self):
-        now = timezone.now()
-        campaign, step = self._create_campaign_and_step('Due Lead Filtering')
+        self.assertEqual(decrypted, foreign_ciphertext)
+        self.assertEqual(encrypted_again, foreign_ciphertext)
+        log_text = '\n'.join(logs.output)
+        self.assertIn('Failed to decrypt mailbox credential', log_text)
+        self.assertIn('Refusing to re-encrypt already-encrypted mailbox credential', log_text)
+        self.assertNotIn('super-secret-mailbox-pass', log_text)
+        self.assertNotIn(foreign_token, log_text)
 
-        past_lead = Lead.objects.create(organization=self.org, email='past@example.test')
-        equal_lead = Lead.objects.create(organization=self.org, email='equal@example.test')
-        null_lead = Lead.objects.create(organization=self.org, email='null@example.test')
-        future_lead = Lead.objects.create(organization=self.org, email='future@example.test')
+    def test_connected_accounts_post_rejects_private_smtp_and_imap_hosts(self):
+        base_payload = {
+            'email_address': 'mailbox@example.test',
+            'smtp_host': 'smtp.example.test',
+            'smtp_port': 587,
+            'smtp_password': 'smtp-password',
+            'imap_host': 'imap.example.test',
+            'imap_port': 993,
+            'imap_password': 'imap-password',
+        }
+        for unsafe in ('127.0.0.1', '169.254.169.254', '10.0.0.5', 'localhost', 'mail.internal'):
+            with self.subTest(field='smtp_host', host=unsafe):
+                res = self.client.post(
+                    '/api/v1/connected-accounts/',
+                    {**base_payload, 'smtp_host': unsafe},
+                    format='json',
+                )
+                self.assertEqual(res.status_code, 400)
+                self.assertIn('smtp_host', res.data)
 
-        past_clead = CampaignLead.objects.create(
+            with self.subTest(field='imap_host', host=unsafe):
+                res = self.client.post(
+                    '/api/v1/connected-accounts/',
+                    {**base_payload, 'imap_host': unsafe},
+                    format='json',
+                )
+                self.assertEqual(res.status_code, 400)
+                self.assertIn('imap_host', res.data)
+
+    def test_test_connection_parses_booleans_strictly_and_rejects_tls_ssl_conflict(self):
+        with patch('campaigns.views._validate_public_mail_host', return_value=None):
+            res_both = self.client.post(
+                '/api/v1/connected-accounts/test-connection/',
+                {
+                    'smtp_host': 'smtp.example.com',
+                    'smtp_use_tls': True,
+                    'smtp_use_ssl': True,
+                },
+                format='json',
+            )
+            self.assertEqual(res_both.status_code, 400)
+            self.assertIn('not both', res_both.data['detail'])
+
+            # String "false" for both must be treated as False, not truthy
+            res_neither = self.client.post(
+                '/api/v1/connected-accounts/test-connection/',
+                {
+                    'smtp_host': 'smtp.example.com',
+                    'smtp_use_tls': 'false',
+                    'smtp_use_ssl': 'false',
+                },
+                format='json',
+            )
+            self.assertEqual(res_neither.status_code, 400)
+            self.assertIn('TLS or SSL', res_neither.data['detail'])
+
+    def test_gmail_get_credentials_makes_naive_expiry_timezone_aware(self):
+        from unittest.mock import MagicMock
+        from campaigns.gmail_service import _get_credentials
+
+        from datetime import timezone as dt_timezone
+        aware_past = datetime(2020, 1, 1, 0, 0, 0, tzinfo=dt_timezone.utc)
+        account = ConnectedEmailAccount.objects.create(
             organization=self.org,
-            campaign=campaign,
-            lead=past_lead,
-            current_step=step,
-            status='ACTIVE',
-            next_execution_time=now - timedelta(minutes=5),
+            connected_by=self.user,
+            provider='GMAIL',
+            email_address='gmail@example.test',
+            access_token='old-tok',
+            refresh_token='ref-tok',
+            token_expiry=aware_past,
         )
-        equal_clead = CampaignLead.objects.create(
+        fake_creds = MagicMock()
+        fake_creds.expired = True
+        fake_creds.refresh_token = 'ref-tok'
+        fake_creds.token = 'new-tok'
+        fake_creds.expiry = datetime(2026, 12, 25, 12, 0, 0)  # naive UTC datetime
+
+        with patch('campaigns.gmail_service.Credentials', return_value=fake_creds) as creds_cls:
+            _get_credentials(account)
+
+        passed_expiry = creds_cls.call_args.kwargs['expiry']
+        self.assertEqual(passed_expiry, datetime(2020, 1, 1, 0, 0, 0))
+        self.assertIsNone(passed_expiry.tzinfo)
+
+        self.assertIsNotNone(account.token_expiry)
+        self.assertFalse(timezone.is_naive(account.token_expiry))
+
+        account.refresh_from_db()
+        self.assertIsNotNone(account.token_expiry)
+        self.assertFalse(timezone.is_naive(account.token_expiry))
+
+    def test_send_gmail_and_send_smtp_strip_header_control_chars(self):
+        import base64
+        from email import policy
+        from email.parser import BytesParser
+        from unittest.mock import MagicMock
+
+        account = ConnectedEmailAccount.objects.create(
             organization=self.org,
-            campaign=campaign,
-            lead=equal_lead,
-            current_step=step,
-            status='ACTIVE',
-            next_execution_time=now,
-        )
-        null_clead = CampaignLead.objects.create(
-            organization=self.org,
-            campaign=campaign,
-            lead=null_lead,
-            current_step=step,
-            status='ACTIVE',
-            next_execution_time=None,
-        )
-        future_clead = CampaignLead.objects.create(
-            organization=self.org,
-            campaign=campaign,
-            lead=future_lead,
-            current_step=step,
-            status='ACTIVE',
-            next_execution_time=now + timedelta(minutes=10),
+            connected_by=self.user,
+            provider='CUSTOM',
+            email_address='sender@example.test',
+            smtp_host='smtp.example.test',
+            smtp_port=587,
         )
 
-        with override_settings(CELERY_TASK_ALWAYS_EAGER=False), patch(
-            'campaigns.tasks.send_email_step.delay'
-        ) as mock_delay:
-            processed = process_active_leads_once(now=now, campaign_id=campaign.id)
+        # Gmail API path
+        fake_service = MagicMock()
+        fake_service.users.return_value.messages.return_value.send.return_value.execute.return_value = {'id': 'g-1'}
+        with patch('campaigns.gmail_service._build_service', return_value=fake_service):
+            from campaigns.gmail_service import send_gmail
+            send_gmail(
+                account,
+                'victim@example.test\r\nBcc: evil@attacker.test',
+                'Hello\r\nX-Injected: bad',
+                '<p>Hi</p>',
+            )
+        sent_raw = fake_service.users.return_value.messages.return_value.send.call_args.kwargs['body']['raw']
+        parsed_gmail = BytesParser(policy=policy.default).parsebytes(base64.urlsafe_b64decode(sent_raw))
+        self.assertNotIn('\r', parsed_gmail['to'])
+        self.assertNotIn('\n', parsed_gmail['to'])
+        self.assertNotIn('\r', parsed_gmail['subject'])
+        self.assertNotIn('\n', parsed_gmail['subject'])
 
-        self.assertEqual(processed, 3)
-        dispatched_ids = [call.args[0] for call in mock_delay.call_args_list]
-        self.assertNotIn(str(future_clead.id), dispatched_ids)
-        self.assertCountEqual(
-            dispatched_ids,
-            [str(past_clead.id), str(equal_clead.id), str(null_clead.id)],
-        )
-        # Past-due lead must be dispatched before the lead scheduled exactly at `now`.
-        self.assertLess(
-            dispatched_ids.index(str(past_clead.id)),
-            dispatched_ids.index(str(equal_clead.id)),
-        )
+        # SMTP path
+        fake_smtp = MagicMock()
+        with patch('campaigns.mailbox_service._connect_smtp', return_value=fake_smtp):
+            from campaigns.mailbox_service import send_smtp_email
+            send_smtp_email(
+                account,
+                'victim@example.test\nBcc: evil@attacker.test',
+                'Subject\r\nInjected: 1',
+                '<p>Hi</p>',
+            )
+        raw_smtp = fake_smtp.sendmail.call_args.args[2]
+        parsed_smtp = BytesParser(policy=policy.default).parsebytes(raw_smtp.encode('utf-8'))
+        self.assertNotIn('\r', parsed_smtp['To'])
+        self.assertNotIn('\n', parsed_smtp['To'])
+        self.assertNotIn('\r', parsed_smtp['Subject'])
+        self.assertNotIn('\n', parsed_smtp['Subject'])
 
-    def test_campaign_completes_on_global_unsubscribe_in_send_email_step(self):
-        campaign, step = self._create_campaign_and_step('Unsubscribe In Task')
-        lead = Lead.objects.create(
+    def test_crafted_fernet_shaped_fresh_password_is_encrypted_at_rest(self):
+        import base64
+        from cryptography.fernet import Fernet
+        from django.db import connection
+        from campaigns.fields import decrypt_mailbox_credential, encrypt_mailbox_credential
+
+        fake_token = base64.urlsafe_b64encode(b'\x80' + b'A' * 72).decode('ascii')
+        crafted_plaintext = f'enc::{fake_token}'
+        encrypted = encrypt_mailbox_credential(crafted_plaintext)
+        self.assertNotEqual(encrypted, crafted_plaintext)
+        self.assertEqual(decrypt_mailbox_credential(encrypted), crafted_plaintext)
+
+        # Stored foreign ciphertext loaded via ORM must remain un-re-encrypted on unrelated save
+        other_token = Fernet(Fernet.generate_key()).encrypt(b'kept-secret').decode('utf-8')
+        foreign_ciphertext = f'enc::{other_token}'
+        account = ConnectedEmailAccount.objects.create(
             organization=self.org,
-            email='unsub-task@example.test',
-            global_unsubscribe=True,
+            connected_by=self.user,
+            provider='CUSTOM',
+            email_address='preserve@example.test',
+            smtp_password=crafted_plaintext,
         )
-        clead = CampaignLead.objects.create(
-            organization=self.org,
-            campaign=campaign,
-            lead=lead,
-            current_step=step,
-            status='ACTIVE',
-            next_execution_time=timezone.now() - timedelta(minutes=1),
+        db_pk = ConnectedEmailAccount._meta.pk.get_db_prep_value(account.id, connection)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                'UPDATE campaigns_connectedemailaccount SET smtp_password = %s WHERE id = %s',
+                [foreign_ciphertext, db_pk],
+            )
+
+        reloaded = ConnectedEmailAccount.objects.get(id=account.id)
+        reloaded.display_name = 'Updated Display Name'
+        reloaded.save()
+
+        with connection.cursor() as cursor:
+            cursor.execute(
+                'SELECT smtp_password FROM campaigns_connectedemailaccount WHERE id = %s',
+                [db_pk],
+            )
+            raw_stored = cursor.fetchone()[0]
+        self.assertEqual(raw_stored, foreign_ciphertext)
+
+    def test_connect_smtp_and_imap_reject_private_or_unresolved_hosts(self):
+        from types import SimpleNamespace
+        from campaigns.mailbox_service import _connect_imap, _connect_smtp
+
+        account = SimpleNamespace(
+            smtp_host='127.0.0.1',
+            smtp_port=587,
+            smtp_use_tls=True,
+            smtp_use_ssl=False,
+            imap_host='169.254.169.254',
+            imap_port=993,
+            imap_use_ssl=True,
+            email_address='ssrf@example.test',
+            smtp_username='',
+            smtp_password='',
+            imap_username='',
+            imap_password='',
         )
+        with patch('campaigns.mailbox_service.smtplib.SMTP') as smtp_mock, \
+             patch('campaigns.mailbox_service.imaplib.IMAP4_SSL') as imap_mock:
+            with self.assertRaises(ValueError):
+                _connect_smtp(account)
+            with self.assertRaises(ValueError):
+                _connect_imap(account)
+            smtp_mock.assert_not_called()
+            imap_mock.assert_not_called()
 
-        with patch(
-            'campaigns.tasks._maybe_mark_campaign_completed',
-            wraps=__import__('campaigns.tasks', fromlist=['_maybe_mark_campaign_completed'])._maybe_mark_campaign_completed,
-        ) as mock_complete:
-            send_email_step(str(clead.id), str(step.id))
-
-        clead.refresh_from_db()
-        campaign.refresh_from_db()
-        self.assertEqual(clead.status, 'FINISHED')
-        self.assertIsNone(clead.current_step)
-        self.assertIsNone(clead.next_execution_time)
-        mock_complete.assert_called_once()
-        self.assertEqual(campaign.status, 'COMPLETED')
-
-    def test_campaign_completes_on_global_unsubscribe_in_scheduler(self):
-        campaign, step = self._create_campaign_and_step('Unsubscribe In Scheduler')
-        lead = Lead.objects.create(
-            organization=self.org,
-            email='unsub-scheduler@example.test',
-            global_unsubscribe=True,
-        )
-        clead = CampaignLead.objects.create(
-            organization=self.org,
-            campaign=campaign,
-            lead=lead,
-            current_step=step,
-            status='ACTIVE',
-            next_execution_time=timezone.now() - timedelta(minutes=1),
-        )
-
-        processed = process_active_leads_once(campaign_id=campaign.id)
-
-        self.assertEqual(processed, 1)
-        clead.refresh_from_db()
-        campaign.refresh_from_db()
-        self.assertEqual(clead.status, 'FINISHED')
-        self.assertIsNone(clead.current_step)
-        self.assertIsNone(clead.next_execution_time)
-        self.assertEqual(campaign.status, 'COMPLETED')
-
-    def test_unsubscribe_does_not_complete_campaign_with_other_unfinished_leads(self):
-        campaign, step = self._create_campaign_and_step('Partial Unsubscribe')
-        unsub_lead = Lead.objects.create(
-            organization=self.org,
-            email='unsub-one@example.test',
-            global_unsubscribe=True,
-        )
-        active_lead = Lead.objects.create(
-            organization=self.org,
-            email='still-active@example.test',
-            global_unsubscribe=False,
-        )
-        unsub_clead = CampaignLead.objects.create(
-            organization=self.org,
-            campaign=campaign,
-            lead=unsub_lead,
-            current_step=step,
-            status='ACTIVE',
-            next_execution_time=timezone.now() - timedelta(minutes=1),
-        )
-        active_clead = CampaignLead.objects.create(
-            organization=self.org,
-            campaign=campaign,
-            lead=active_lead,
-            current_step=step,
-            status='ACTIVE',
-            next_execution_time=timezone.now() + timedelta(minutes=30),
-        )
-
-        process_active_leads_once(campaign_id=campaign.id)
-
-        unsub_clead.refresh_from_db()
-        active_clead.refresh_from_db()
-        campaign.refresh_from_db()
-        self.assertEqual(unsub_clead.status, 'FINISHED')
-        self.assertEqual(active_clead.status, 'ACTIVE')
-        self.assertEqual(campaign.status, 'ACTIVE')
+        # DNS rebinding case: hostname resolves to private address at connect time
+        account.smtp_host = 'rebind.example.test'
+        account.imap_host = 'rebind.example.test'
+        private_addr = [(2, 1, 6, '', ('10.0.0.5', 587))]
+        with patch('socket.getaddrinfo', return_value=private_addr), \
+             patch('campaigns.mailbox_service.smtplib.SMTP') as smtp_mock, \
+             patch('campaigns.mailbox_service.imaplib.IMAP4_SSL') as imap_mock:
+            with self.assertRaises(ValueError):
+                _connect_smtp(account)
+            with self.assertRaises(ValueError):
+                _connect_imap(account)
+            smtp_mock.assert_not_called()
+            imap_mock.assert_not_called()

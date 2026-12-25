@@ -385,6 +385,13 @@ class IssueCommentAutomationTests(unittest.TestCase):
 
 
 class PrAutomationTests(unittest.TestCase):
+    def setUp(self):
+        self._orig_auto_merge = ca.AUTO_MERGE_ENABLED
+        ca.AUTO_MERGE_ENABLED = True
+
+    def tearDown(self):
+        ca.AUTO_MERGE_ENABLED = self._orig_auto_merge
+
     def _make_pr(
         self,
         number=760,
@@ -777,6 +784,24 @@ class PrAutomationTests(unittest.TestCase):
         self.assertEqual(merged, 0)
         self.assertEqual(client.merged_prs, [])
         self.assertEqual(client.added_labels, [(796, ["wocs", "level 2"])])
+
+    def test_auto_merge_disabled_by_default_posts_ready_for_review_without_merging(self):
+        ca.AUTO_MERGE_ENABLED = False
+        pr = self._make_pr(number=797, author="alice")
+        client = FakeClient(
+            stargazers=["alice"],
+            issues={746: {"number": 746, "state": "open", "title": "LO-135 [Easy]: Title", "assignees": [{"login": "alice"}], "labels": [{"name": "level 2"}], "user": {"login": "kuldeeep18"}}},
+            open_prs=[pr],
+            check_runs={"abc123456789": self._passing_checks()},
+        )
+        self.assertFalse(self._orig_auto_merge)
+        self.assertEqual(ca.process_open_prs(client), 0)
+        self.assertEqual(client.merged_prs, [])
+        self.assertEqual(client.added_labels, [])
+        self.assertTrue(any("ready-for-review" in body for n, body in client.posted_comments if n == 797))
+        # Second run does not duplicate the comment
+        self.assertEqual(ca.process_open_prs(client), 0)
+        self.assertEqual(sum(1 for n, body in client.posted_comments if n == 797 and "ready-for-review" in body), 1)
 
 
 if __name__ == "__main__":
