@@ -35,13 +35,13 @@ class Command(BaseCommand):
 
         if campaign_id:
             try:
-                campaigns = Campaign.objects.filter(id=campaign_id)
+                campaigns = Campaign.objects.all_tenants().filter(id=campaign_id)
                 if not campaigns.exists():
                     raise CommandError(f"Campaign with ID {campaign_id} not found")
             except Exception as e:
                 raise CommandError(f"Invalid campaign ID: {e}")
         else:
-            campaigns = Campaign.objects.all()
+            campaigns = Campaign.objects.all_tenants().all()
 
         total = campaigns.count()
         self.stdout.write(f"Backfilling counters for {total} campaign(s)...")
@@ -62,7 +62,7 @@ class Command(BaseCommand):
 
     def _backfill_campaign(self, campaign):
         """Calculate and update all counters for a single campaign."""
-        qs = CampaignLead.objects.filter(campaign=campaign)
+        qs = CampaignLead.objects.all_tenants().filter(campaign=campaign, organization_id=campaign.organization_id)
 
         # Total enrolled leads
         leads_count = qs.count()

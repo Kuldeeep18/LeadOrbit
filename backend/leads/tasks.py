@@ -77,7 +77,7 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None, column_ma
     job = None
     if job_id:
         try:
-            job = LeadImportJob.objects.get(id=job_id, organization=org)
+            job = LeadImportJob.objects.all_tenants().get(id=job_id, organization=org)
         except LeadImportJob.DoesNotExist:
             logger.warning("Lead import job %s was not found for organization %s", job_id, organization_id)
 
@@ -181,10 +181,10 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None, column_ma
                 'phone': phone or None,
                 'custom_variables': custom_variables,
             }
-            lead = Lead.objects.filter(organization=org, email__iexact=email).first()
+            lead = Lead.objects.all_tenants().filter(organization=org, email__iexact=email).first()
             created = lead is None
             if created:
-                Lead.objects.create(organization=org, email=email, **fields)
+                Lead.objects.all_tenants().create(organization=org, email=email, **fields)
             else:
                 for name, value in fields.items():
                     setattr(lead, name, value)
@@ -358,7 +358,7 @@ def scrape_leads_task(self, job_id):
     from .models import BlockedDomain, Lead, LeadScrapeJob, capitalize_name, normalize_domain
 
     task_logger = logging.getLogger(__name__)
-    job = LeadScrapeJob.objects.select_related('organization').get(id=job_id)
+    job = LeadScrapeJob.objects.all_tenants().select_related('organization').get(id=job_id)
     job.status = 'RUNNING'
     job.started_at = timezone.now()
     job.progress_message = 'Starting browser agent...'
@@ -369,13 +369,13 @@ def scrape_leads_task(self, job_id):
         require_scrape_gemini_key(job.organization)
         target_urls = _build_source_urls(job.query, job.sources)
         existing_emails = set(
-            Lead.objects.filter(organization=job.organization)
+            Lead.objects.all_tenants().filter(organization=job.organization)
             .values_list('email', flat=True)
         )
         existing_emails = {e.lower() for e in existing_emails if e}
         blocked_domains = {
             normalize_domain(domain)
-            for domain in BlockedDomain.objects.filter(organization=job.organization)
+            for domain in BlockedDomain.objects.all_tenants().filter(organization=job.organization)
             .values_list('domain', flat=True)
         }
 
@@ -451,7 +451,7 @@ def scrape_leads_task(self, job_id):
                 time.sleep(random.uniform(2.0, 5.0))
 
         if new_leads:
-            Lead.objects.bulk_create(new_leads, ignore_conflicts=True)
+            Lead.objects.all_tenants().bulk_create(new_leads, ignore_conflicts=True)
 
         job.status = 'COMPLETED'
         job.leads_found = len(new_leads)

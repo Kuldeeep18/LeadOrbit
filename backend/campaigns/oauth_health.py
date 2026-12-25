@@ -50,7 +50,7 @@ def verify_oauth_tokens_health():
     verifies that the refreshed credentials still work.
     """
     account_ids = (
-        ConnectedEmailAccount._default_manager.filter(
+        ConnectedEmailAccount.objects.all_tenants().filter(
             provider="GOOGLE",
             campaigns__status="ACTIVE",
         )
@@ -66,7 +66,7 @@ def verify_oauth_tokens_health():
         with transaction.atomic():
             try:
                 account = (
-                    ConnectedEmailAccount._default_manager.select_for_update()
+                    ConnectedEmailAccount.objects.all_tenants().select_for_update()
                     .select_related("connected_by")
                     .get(pk=account_id)
                 )

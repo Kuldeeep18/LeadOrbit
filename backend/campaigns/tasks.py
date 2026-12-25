@@ -216,8 +216,8 @@ def _get_campaign_steps(campaign):
     campaign saves that delete and recreate sequence steps.
     """
     return list(
-        SequenceStep.objects.filter(
-            campaign=campaign
+        SequenceStep.objects.all_tenants().filter(
+            campaign=campaign, organization_id=campaign.organization_id,
         ).order_by("step_order")
     )
 
@@ -302,11 +302,14 @@ def _maybe_mark_campaign_completed(campaign):
     if campaign.status == 'COMPLETED':
         return
 
-    if not campaign.enrolled_leads.exists():
+    enrollments = CampaignLead.objects.all_tenants().filter(
+        campaign=campaign, organization_id=campaign.organization_id,
+    )
+    if not enrollments.exists():
         return
 
     terminal_statuses = ['FINISHED', 'REPLIED', 'BOUNCED', 'SKIPPED']
-    has_unfinished = campaign.enrolled_leads.exclude(status__in=terminal_statuses).exists()
+    has_unfinished = enrollments.exclude(status__in=terminal_statuses).exists()
     if has_unfinished:
         return
 
@@ -670,8 +673,8 @@ def _handle_detected_campaign_reply(clead, now=None, reply_text=''):
         # Recover leads that were closed before the reply was detected.
         if clead.status in {'FINISHED', 'REPLIED'}:
             condition_step = (
-                SequenceStep.objects.filter(
-                    campaign=clead.campaign,
+                SequenceStep.objects.all_tenants().filter(
+                    campaign=clead.campaign, organization_id=clead.organization_id,
                     channel_type='CONDITION_REPLY',
                 )
                 .order_by('step_order')
@@ -722,7 +725,7 @@ def _lead_domain_is_blocked(lead):
 
     from django.db.models.functions import Lower
 
-    return BlockedDomain.objects.filter(
+    return BlockedDomain.objects.all_tenants().filter(
         organization_id=lead.organization_id,
     ).annotate(normalized_domain=Lower('domain')).filter(
         normalized_domain__in=candidates,
@@ -757,8 +760,9 @@ def _mark_matching_account_leads_bounced(account, failed_recipients, now=None):
         email_query |= Q(lead__email__iexact=recipient)
 
     bounced = 0
-    matching_leads = CampaignLead.objects.filter(
+    matching_leads = CampaignLead.objects.all_tenants().filter(
         email_query,
+        organization_id=account.organization_id,
         campaign__connected_account=account,
         status__in=['ACTIVE', 'ENROLLED', 'FINISHED'],
     ).select_related('campaign', 'lead')
@@ -868,7 +872,7 @@ def update_warmup_limits():
     """Apply the limit for the current UTC calendar day to each warming mailbox."""
     today = timezone.now().date()
     final_day = len(MAILBOX_WARMUP_LIMITS) + 1
-    warming = ConnectedEmailAccount.objects.filter(
+    warming = ConnectedEmailAccount.objects.all_tenants().filter(
         warmup_enabled=True, warmup_start_date__lte=today,
     )
     updated = 0
@@ -897,8 +901,8 @@ def _reserve_daily_send(organization, today=None):
     The conditional UPDATE is atomic, so two workers can never both take the last slot.
     """
     today = today or timezone.now().date()
-    DailySendCount.objects.get_or_create(organization=organization, date=today)
-    taken = DailySendCount.objects.filter(
+    DailySendCount.objects.all_tenants().get_or_create(organization=organization, date=today)
+    taken = DailySendCount.objects.all_tenants().filter(
         organization=organization,
         date=today,
         count__lt=organization.global_daily_send_limit,
@@ -908,7 +912,7 @@ def _reserve_daily_send(organization, today=None):
 
 def _release_daily_send(organization, today):
     """Give back a slot taken by _reserve_daily_send when the email was not actually sent."""
-    DailySendCount.objects.filter(
+    DailySendCount.objects.all_tenants().filter(
         organization=organization,
         date=today,
         count__gt=0,
@@ -952,8 +956,10 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
     """
     
     try:
-        clead = CampaignLead.objects.select_related('lead', 'campaign__connected_account').get(id=campaign_lead_id)
-        step = SequenceStep.objects.get(id=step_id)
+        clead = CampaignLead.objects.all_tenants().select_related('lead', 'campaign__connected_account').get(id=campaign_lead_id)
+        step = SequenceStep.objects.all_tenants().get(
+            id=step_id, campaign_id=clead.campaign_id, organization_id=clead.organization_id,
+        )
         now = timezone.now()
 
         if (
@@ -1009,8 +1015,8 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
             claim_filters['next_execution_time__lte'] = now
 
         claimed = (
-            CampaignLead.objects.filter(**claim_filters)
-            .filter(Exists(Campaign.objects.filter(pk=OuterRef('campaign_id'), status='ACTIVE')))
+            CampaignLead.objects.all_tenants().filter(**claim_filters)
+            .filter(Exists(Campaign.objects.all_tenants().filter(pk=OuterRef('campaign_id'), status='ACTIVE')))
             .update(next_execution_time=None)
         )
         if not claimed:
@@ -1095,7 +1101,9 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                 'gmail_thread_subject', 'gmail_references',
             ])
 
-        Campaign.objects.filter(id=clead.campaign_id).update(last_sent_at=timezone.now())
+        Campaign.objects.all_tenants().filter(
+            id=clead.campaign_id, organization_id=clead.organization_id,
+        ).update(last_sent_at=timezone.now())
 
         _advance_to_next_step(clead, step)
 
@@ -1104,11 +1112,11 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
 
 
 @shared_task
-def process_active_leads():
+def process_active_leads(campaign_id=None):
     """
     Runs every minute via Celery Beat to fetch scheduled tasks and execute them.
     """
-    processed = process_active_leads_once()
+    processed = process_active_leads_once(campaign_id=campaign_id)
     return f"Triggered execution for {processed} campaign leads."
 
 
@@ -1123,7 +1131,7 @@ def process_active_leads_once(now=None, time_budget_seconds=None, campaign_id=No
     now = now or timezone.now()
     deadline = time.monotonic() + time_budget_seconds if time_budget_seconds else None
 
-    ready_leads = CampaignLead.objects.filter(
+    ready_leads = CampaignLead.objects.all_tenants().filter(
         status__in=['ENROLLED', 'ACTIVE'],
         campaign__status='ACTIVE',
     ).select_related('campaign', 'current_step', 'lead')
@@ -1199,7 +1207,7 @@ def process_active_leads_once(now=None, time_budget_seconds=None, campaign_id=No
 def resume_ooo_paused_lead(campaign_lead_id, expected_resume_at):
     """Resume only the OOO pause created for this exact scheduled timestamp."""
     try:
-        clead = CampaignLead.objects.get(pk=campaign_lead_id)
+        clead = CampaignLead.objects.all_tenants().get(pk=campaign_lead_id)
     except CampaignLead.DoesNotExist:
         return {'status': 'skipped', 'reason': 'lead_not_found'}
 
@@ -1226,7 +1234,7 @@ def poll_gmail_for_replies():
     if not getattr(django_settings, 'ENABLE_AUTO_REPLY_DETECTION', False):
         return "Reply polling disabled"
 
-    active_leads = CampaignLead.objects.filter(
+    active_leads = CampaignLead.objects.all_tenants().filter(
         Q(last_sent_message_id__isnull=False) | ~Q(sent_message_ids=[]),
         status__in=['ACTIVE', 'ENROLLED', 'FINISHED'],
         campaign__connected_account__provider='GOOGLE',
@@ -1280,7 +1288,7 @@ def check_imap_bounces():
         return "Bounce polling disabled"
 
     accounts = (
-        ConnectedEmailAccount._default_manager.filter(
+        ConnectedEmailAccount.objects.all_tenants().filter(
             campaigns__enrolled_leads__last_sent_message_id__isnull=False,
             campaigns__enrolled_leads__status__in=['ACTIVE', 'ENROLLED', 'FINISHED'],
         )
