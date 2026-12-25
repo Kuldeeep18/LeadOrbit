@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import requests
 import urllib3
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.exceptions import NewConnectionError, ConnectTimeoutError
 from requests.adapters import HTTPAdapter
 
 @dataclass(frozen=True)
@@ -49,6 +51,48 @@ def resolve_webhook_target(url):
 def is_safe_outgoing_webhook_url(url):
     return resolve_webhook_target(url) is not None
 
+class NumericConnectionMixin:
+    def _new_conn(self):
+        # Do not call getaddrinfo again, even for a numeric address.
+        address = ipaddress.ip_address(self.host.strip('[]'))
+        family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            for option in self.socket_options or ():
+                sock.setsockopt(*option)
+            sock.settimeout(self.timeout)
+            if self.source_address:
+                sock.bind(self.source_address)
+            destination = (str(address), self.port, 0, 0) if address.version == 6 else (str(address), self.port)
+            sock.connect(destination)
+            return sock
+        except socket.timeout as exc:
+            sock.close()
+            raise ConnectTimeoutError(self, 'Webhook connection timed out') from exc
+        except OSError as exc:
+            sock.close()
+            raise NewConnectionError(self, 'Webhook connection failed') from exc
+        except BaseException:
+            sock.close()
+            raise
+
+
+class PinnedHTTPConnection(NumericConnectionMixin, HTTPConnection):
+    pass
+
+
+class PinnedHTTPSConnection(NumericConnectionMixin, HTTPSConnection):
+    pass
+
+
+class PinnedHTTPPool(urllib3.HTTPConnectionPool):
+    ConnectionCls = PinnedHTTPConnection
+
+
+class PinnedHTTPSPool(urllib3.HTTPSConnectionPool):
+    ConnectionCls = PinnedHTTPSConnection
+
+
 class PinnedWebhookAdapter(HTTPAdapter):
     """Use a per-request pool with numeric destination and original TLS identity."""
     def __init__(self, target):
@@ -60,6 +104,7 @@ class PinnedWebhookAdapter(HTTPAdapter):
         if target.scheme == 'https':
             kwargs.update(server_hostname=target.hostname, assert_hostname=target.hostname)
         super().init_poolmanager(connections, maxsize, block=block, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = {'http': PinnedHTTPPool, 'https': PinnedHTTPSPool}
 
 def post_pinned_webhook(url, target, *, data, headers, timeout, allow_redirects=False):
     parsed = urllib.parse.urlsplit(url)

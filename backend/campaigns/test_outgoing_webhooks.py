@@ -203,3 +203,17 @@ class PinnedWebhookTransportTests(TestCase):
         self.assertEqual(adapter.poolmanager.connection_pool_kw['server_hostname'], 'hooks.example.com')
         self.assertEqual(adapter.poolmanager.connection_pool_kw['assert_hostname'], 'hooks.example.com')
         dns.assert_called_once()
+
+    @patch('tenants.net_security.socket.socket')
+    @patch('tenants.net_security.socket.getaddrinfo', side_effect=[
+        [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 443))],
+        [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 443))],
+    ])
+    def test_connection_does_not_resolve_again(self, dns, socket_factory):
+        from tenants.net_security import resolve_webhook_target, PinnedHTTPSConnection
+        target = resolve_webhook_target('https://hooks.example.com/hook')
+        connection = PinnedHTTPSConnection(target.ip, port=target.port, timeout=10,
+                                           server_hostname=target.hostname)
+        self.assertIs(connection._new_conn(), socket_factory.return_value)
+        socket_factory.return_value.connect.assert_called_once_with(('93.184.216.34', 443))
+        dns.assert_called_once()
