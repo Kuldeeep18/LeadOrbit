@@ -1,8 +1,7 @@
 """Offline regression tests for campaigns.ai. No real LLM or HTTP calls."""
 import json
 import os
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import requests
@@ -30,19 +29,9 @@ FENCE = chr(96) * 3
 
 
 def fake_gemini(text=None, error=None):
-    """Install an in-memory google.generativeai stub, never the real client."""
-    google = ModuleType('google')
-    google.__path__ = []
-    genai = ModuleType('google.generativeai')
-    genai.configure = Mock()
-    model = Mock()
-    if error is None:
-        model.generate_content.return_value = SimpleNamespace(text=text)
-    else:
-        model.generate_content.side_effect = error
-    genai.GenerativeModel = Mock(return_value=model)
-    google.generativeai = genai
-    return {'google': google, 'google.generativeai': genai}, genai, model
+    response = Mock(status_code=200)
+    response.json.return_value = {'candidates': [{'content': {'parts': [{'text': text}]}}]}
+    return patch('campaigns.gemini.requests.post', return_value=response, side_effect=error)
 
 
 def example_lead():
@@ -306,27 +295,24 @@ class GeminiTests(SimpleTestCase):
     @override_settings(AI_PROVIDER='gemini', GEMINI_API_KEY='mock-key',
                        GEMINI_MODEL='test-model')
     def test_analyze_reply_ooo_uses_mocked_gemini(self):
-        modules, genai, model = fake_gemini('{"category":"OUT_OF_OFFICE"}')
-        with patch.dict(sys.modules, modules):
+        with fake_gemini('{"category":"OUT_OF_OFFICE"}') as post:
             self.assertEqual(analyze_reply('Automatic reply: on vacation'),
                              {'category': 'OUT_OF_OFFICE'})
-        genai.configure.assert_called_once_with(api_key='mock-key')
-        genai.GenerativeModel.assert_called_once_with('test-model')
-        model.generate_content.assert_called_once()
+        post.assert_called_once()
+        self.assertEqual(post.call_args.kwargs['headers']['x-goog-api-key'], 'mock-key')
+        self.assertIn('/test-model:generateContent', post.call_args.args[0])
 
     @override_settings(AI_PROVIDER='gemini', GEMINI_API_KEY='mock-key')
     def test_analyze_reply_timeout_and_http_error_fall_back_to_other(self):
         for error in (requests.Timeout('timeout'), requests.HTTPError('503')):
             with self.subTest(error=type(error).__name__):
-                modules, _, _ = fake_gemini(error=error)
-                with patch.dict(sys.modules, modules):
+                with fake_gemini(error=error):
                     self.assertEqual(analyze_reply('Please advise'),
                                      {'category': 'OTHER'})
 
     @override_settings(AI_PROVIDER='gemini', GEMINI_API_KEY='mock-key')
     def test_gemini_personalization_timeout_falls_back(self):
-        modules, _, _ = fake_gemini(error=requests.Timeout('timeout'))
-        with patch.dict(sys.modules, modules):
+        with fake_gemini(error=requests.Timeout('timeout')):
             actual = personalize_email(
                 'Hi {{firstName}}', 'Hello Ava\nRegards,\nTaylor', example_lead())
         self.assertEqual(actual, ('Hi Ava', 'Hello Ava\nRegards,\nTaylor'))
@@ -337,12 +323,11 @@ class GeminiTests(SimpleTestCase):
             'subject': 'Hi {{firstName}}',
             'body': 'A note for [FirstName].\nRegards,\nTaylor',
         }) + '\n' + FENCE
-        modules, _, model = fake_gemini(raw)
-        with patch.dict(sys.modules, modules):
+        with fake_gemini(raw) as post:
             actual = personalize_email('Original', 'Hi\nRegards,\nTaylor',
                                        example_lead())
         self.assertEqual(actual, ('Hi Ava', 'A note for Ava.\nRegards,\nTaylor'))
-        model.generate_content.assert_called_once()
+        post.assert_called_once()
 
     @override_settings(AI_PROVIDER='gemini', GEMINI_API_KEY='')
     def test_classify_reply_accepts_valid_and_embedded_labels(self):
@@ -352,13 +337,12 @@ class GeminiTests(SimpleTestCase):
             ('NOT_INTERESTED', 'NOT_INTERESTED'),
         ):
             with self.subTest(raw=raw):
-                modules, genai, _ = fake_gemini(raw)
-                with patch.dict(sys.modules, modules), patch.dict(
+                with fake_gemini(raw) as post, patch.dict(
                     os.environ, {'GEMINI_API_KEY': ''},
                 ):
                     self.assertEqual(classify_reply('Please advise',
                                                     api_key='mock-key'), expected)
-                genai.configure.assert_called_once_with(api_key='mock-key')
+                self.assertEqual(post.call_args.kwargs['headers']['x-goog-api-key'], 'mock-key')
 
     @override_settings(AI_PROVIDER='gemini', GEMINI_API_KEY='')
     def test_classify_reply_timeouts_http_errors_and_invalid_reply(self):
@@ -369,8 +353,7 @@ class GeminiTests(SimpleTestCase):
         )
         for reply, error, raw, expected in scenarios:
             with self.subTest(reply=reply):
-                modules, _, _ = fake_gemini(text=raw, error=error)
-                with patch.dict(sys.modules, modules), patch.dict(
+                with fake_gemini(text=raw, error=error), patch.dict(
                     os.environ, {'GEMINI_API_KEY': ''},
                 ):
                     self.assertEqual(classify_reply(reply, api_key='mock-key'),
@@ -378,23 +361,40 @@ class GeminiTests(SimpleTestCase):
 
     @override_settings(AI_PROVIDER='ollama', GEMINI_API_KEY='')
     def test_classify_reply_ollama_uses_local_fallback_without_network(self):
-        modules, _, model = fake_gemini('INTERESTED')
-        with patch.dict(sys.modules, modules), patch(
+        with fake_gemini('INTERESTED') as post, patch(
             'campaigns.ai._ollama_chat',
         ) as chat:
             self.assertEqual(classify_reply('Stop emailing me', api_key='key'),
                              'UNSUBSCRIBE')
         chat.assert_not_called()
-        model.generate_content.assert_not_called()
+        post.assert_not_called()
+
+    @override_settings(AI_PROVIDER='ollama', GEMINI_API_KEY='')
+    def test_classify_reply_respects_selected_provider(self):
+        with fake_gemini('INTERESTED') as post:
+            self.assertEqual(classify_reply('No thanks', api_key='mock-key'), 'NOT_INTERESTED')
+        post.assert_not_called()
+
+    @override_settings(AI_PROVIDER='none', GEMINI_API_KEY='')
+    def test_reply_fallback_is_only_used_when_requested(self):
+        self.assertEqual(analyze_reply('Please unsubscribe'), {'category': 'OTHER'})
+        self.assertEqual(analyze_reply('Please unsubscribe', fallback_on_unavailable=True),
+                         {'category': 'UNSUBSCRIBE'})
+
+    @override_settings(AI_PROVIDER='ollama', OLLAMA_BASE_URL='http://localhost:11434')
+    @patch('campaigns.ai._ollama_chat', return_value='{"category":"OTHER"}')
+    def test_genuine_other_is_preserved_with_fallback_enabled(self, chat):
+        self.assertEqual(analyze_reply('Please unsubscribe', fallback_on_unavailable=True),
+                         {'category': 'OTHER'})
+        chat.assert_called_once()
 
     @override_settings(AI_PROVIDER='gemini', GEMINI_API_KEY='')
     def test_no_key_disables_llm_classification(self):
-        modules, _, model = fake_gemini('INTERESTED')
-        with patch.dict(sys.modules, modules), patch.dict(
+        with fake_gemini('INTERESTED') as post, patch.dict(
             os.environ, {'GEMINI_API_KEY': ''},
         ):
             self.assertEqual(classify_reply('No thanks'), 'NOT_INTERESTED')
-        model.generate_content.assert_not_called()
+        post.assert_not_called()
 
     @override_settings(AI_PROVIDER='none', GEMINI_API_KEY='')
     def test_analyze_reply_unconfigured_does_not_attempt_network(self):
@@ -402,3 +402,127 @@ class GeminiTests(SimpleTestCase):
             self.assertEqual(analyze_reply('Interested'), {'category': 'OTHER'})
             self.assertEqual(analyze_reply(''), {'category': 'OTHER'})
         chat.assert_not_called()
+
+class GeminiIsolationTests(SimpleTestCase):
+    def test_interleaved_keys_and_timeout(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from campaigns.gemini import generate_text
+        barrier = Barrier(2)
+
+        def post(url, **kwargs):
+            barrier.wait(timeout=5)
+            self.assertEqual(kwargs['timeout'], (5, 60))
+            self.assertFalse(kwargs['allow_redirects'])
+            key = kwargs['headers']['x-goog-api-key']
+            response = Mock(status_code=200)
+            response.json.return_value = {'candidates': [{'content': {'parts': [{'text': key}]}}]}
+            return response
+
+        with patch('campaigns.gemini.requests.post', side_effect=post):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(lambda key: generate_text(key, 'test-model', 'prompt'), ['key-a', 'key-b']))
+        self.assertEqual(results, ['key-a', 'key-b'])
+
+    def test_provider_error_redacted(self):
+        from campaigns.gemini import generate_text
+        with patch('campaigns.gemini.requests.post', side_effect=requests.Timeout('key-a')):
+            with self.assertRaisesRegex(RuntimeError, '^Gemini request failed[.]$'):
+                generate_text('key-a', 'test-model', 'prompt')
+
+    def test_service_unavailable_retries_with_same_request(self):
+        from campaigns.gemini import generate_text
+        unavailable = Mock(status_code=503)
+        success = Mock(status_code=200)
+        success.json.return_value = {
+            'candidates': [{'content': {'parts': [{'text': '[]'}]}}],
+        }
+        with patch('campaigns.gemini.requests.post', side_effect=[unavailable, success]) as post, patch('campaigns.gemini.sleep') as sleep:
+            self.assertEqual(generate_text('tenant-key', 'test-model', 'prompt', json_response=True), '[]')
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(post.call_args_list[0], post.call_args_list[1])
+        for call in post.call_args_list:
+            self.assertEqual(call.kwargs['headers'], {'x-goog-api-key': 'tenant-key'})
+            self.assertEqual(call.kwargs['timeout'], (5, 60))
+            self.assertFalse(call.kwargs['allow_redirects'])
+            self.assertEqual(call.kwargs['json']['generationConfig'], {'responseMimeType': 'application/json'})
+        sleep.assert_called_once_with(1)
+
+    def test_service_unavailable_retry_limit_and_permanent_errors(self):
+        from campaigns.gemini import generate_text
+        for status, attempts in ((503, 3), (401, 1), (403, 1), (302, 1)):
+            with self.subTest(status=status):
+                response = Mock(status_code=status, text='tenant-secret')
+                with patch('campaigns.gemini.requests.post', return_value=response) as post, patch('campaigns.gemini.sleep') as sleep:
+                    with self.assertRaisesRegex(RuntimeError, '^Gemini request failed[.]$'):
+                        generate_text('tenant-secret', 'test-model', 'prompt')
+                self.assertEqual(post.call_count, attempts)
+                self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2] if status == 503 else [])
+
+    def test_slow_unavailable_response_reduces_next_timeout(self):
+        from campaigns.gemini import generate_text
+        unavailable = Mock(status_code=503)
+        success = Mock(status_code=200)
+        success.json.return_value = {
+            'candidates': [{'content': {'parts': [{'text': '[]'}]}}],
+        }
+        with patch('campaigns.gemini.monotonic', side_effect=[0, 0, 64, 65]), patch('campaigns.gemini.sleep'), patch('campaigns.gemini.requests.post', side_effect=[unavailable, success]) as post:
+            self.assertEqual(generate_text('key', 'model', 'prompt'), '[]')
+        self.assertEqual(post.call_args_list[0].kwargs['timeout'], (5, 60))
+        self.assertEqual(post.call_args_list[1].kwargs['timeout'], (5, 5))
+
+    def test_retry_budget_exhausted(self):
+        from campaigns.gemini import generate_text
+        with patch('campaigns.gemini.monotonic', side_effect=[0, 0, 74]), patch('campaigns.gemini.sleep') as sleep, patch('campaigns.gemini.requests.post', return_value=Mock(status_code=503)) as post:
+            with self.assertRaisesRegex(RuntimeError, '^Gemini request failed[.]$'):
+                generate_text('key', 'model', 'prompt')
+        post.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_empty_candidate_text_is_failure(self):
+        from campaigns.gemini import generate_text
+        for parts in ([], [{'text': '   '}], [{'thought': True, 'text': 'reasoning'}]):
+            with self.subTest(parts=parts):
+                response = Mock(status_code=200)
+                response.json.return_value = {'candidates': [{'content': {'parts': parts}}]}
+                with patch('campaigns.gemini.requests.post', return_value=response):
+                    with self.assertRaisesRegex(RuntimeError, '^Gemini request failed[.]$'):
+                        generate_text('key', 'model', 'prompt')
+
+    def test_blank_candidate_can_be_opted_into_for_extraction(self):
+        from campaigns.gemini import generate_text
+        for parts in ([], [{'text': '   '}], [{'thought': True, 'text': 'reasoning'}]):
+            with self.subTest(parts=parts):
+                response = Mock(status_code=200)
+                response.json.return_value = {'candidates': [{'content': {'parts': parts}}]}
+                with patch('campaigns.gemini.requests.post', return_value=response):
+                    self.assertFalse(generate_text('key', 'model', 'prompt', json_response=True, allow_blank=True).strip())
+        with patch('campaigns.gemini.requests.post', return_value=Mock(status_code=403)):
+            with self.assertRaisesRegex(RuntimeError, '^Gemini request failed[.]$'):
+                generate_text('key', 'model', 'prompt', allow_blank=True)
+
+    def test_blocked_or_missing_candidates_are_empty_only_for_extraction(self):
+        from campaigns.gemini import generate_text
+        for body in (
+            {'promptFeedback': {'blockReason': 'SAFETY'}},
+            {'candidates': []},
+            {'candidates': [{'finishReason': 'SAFETY'}]},
+            {'candidates': [{'content': {}}]},
+        ):
+            with self.subTest(body=body):
+                response = Mock(status_code=200)
+                response.json.return_value = body
+                with patch('campaigns.gemini.requests.post', return_value=response):
+                    self.assertEqual(generate_text('key', 'model', 'prompt', allow_blank=True), '')
+                    with self.assertRaisesRegex(RuntimeError, '^Gemini request failed[.]$'):
+                        generate_text('key', 'model', 'prompt')
+
+    def test_malformed_candidate_structure_remains_failure(self):
+        from campaigns.gemini import generate_text
+        for body in ({'candidates': 'invalid'}, {'candidates': [{'content': {'parts': 'invalid'}}]}):
+            with self.subTest(body=body):
+                response = Mock(status_code=200)
+                response.json.return_value = body
+                with patch('campaigns.gemini.requests.post', return_value=response):
+                    with self.assertRaisesRegex(RuntimeError, '^Gemini request failed[.]$'):
+                        generate_text('key', 'model', 'prompt', allow_blank=True)

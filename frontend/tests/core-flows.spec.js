@@ -164,8 +164,8 @@ test.describe('3. Dashboard', () => {
     await expect(page.locator('#active-campaigns-count')).toHaveText('2');
     await expect(page.locator('#emails-sent-count')).toHaveText('80');
     await expect(page.locator('#reply-rate')).toContainText('10');
-    await expect(page.locator('#activity-list')).toContainText('Workspace active');
-    await expect(page.locator('#activity-detail')).toContainText('12 leads');
+    await expect(page.locator('#activity-list')).toContainText(DASHBOARD.recent_activity[0].description);
+    await expect(page.locator('#activity-list')).not.toContainText('Workspace active');
   });
 
   test('performance chart canvas is present', async ({ page }) => {
@@ -363,21 +363,112 @@ test.describe('7. Settings', () => {
     });
   });
 
-  test('Google connect action starts OAuth navigation without contacting Google', async ({ page }) => {
-    await page.route('**/auth/google/login?*', route =>
-      route.fulfill({
-        status: 200,
-        contentType: 'text/html',
-        body: '<title>Mock OAuth</title>',
-      })
+  test('Google connect posts authorization in a header and navigates only to Google', async ({ page }) => {
+    const consentUrl = 'https://accounts.google.com/o/oauth2/v2/auth?state=test-state';
+    let releaseRequest;
+    const responseGate = new Promise(resolve => { releaseRequest = resolve; });
+    const startRequests = [];
+    let legacyRequest = false;
+
+    await page.route('**/auth/google/login?*', route => {
+      legacyRequest = true;
+      return route.abort();
+    });
+    await page.route('**/api/v1/auth/google/start/', async route => {
+      startRequests.push({
+        method: route.request().method(),
+        url: route.request().url(),
+        authorization: route.request().headers().authorization,
+        body: route.request().postDataJSON(),
+      });
+      await responseGate;
+      return route.fulfill({ json: { url: consentUrl } });
+    });
+    await page.route('https://accounts.google.com/**', route =>
+      route.fulfill({ status: 200, contentType: 'text/html', body: '<title>Mock OAuth</title>' })
     );
 
     await page.goto('/settings.html');
-    await page.locator('#google-connect-btn').click();
+    const origin = new URL(page.url()).origin;
+    const googleButton = page.locator('#google-connect-btn');
+    try {
+      await googleButton.click();
+      await expect.poll(() => startRequests.length).toBe(1);
+      await expect(googleButton).toBeDisabled();
+      await expect(googleButton).toHaveAttribute('aria-busy', 'true');
+      await expect(googleButton).toContainText('Connecting...');
+      expect(startRequests).toEqual([{
+        method: 'POST',
+        url: origin + '/api/v1/auth/google/start/',
+        authorization: 'Bearer e2e-access-token',
+        body: { frontend_origin: origin },
+      }]);
+      await googleButton.evaluate(button => button.click());
+    } finally {
+      releaseRequest();
+    }
 
-    await expect(page).toHaveURL(/auth\/google\/login/);
+    await expect(page).toHaveURL(consentUrl);
     await expect(page).toHaveTitle('Mock OAuth');
+    expect(startRequests).toHaveLength(1);
+    expect(legacyRequest).toBe(false);
   });
+
+  test('Google connect displays a server error and supports retry', async ({ page }) => {
+    const consentUrl = 'https://accounts.google.com/o/oauth2/v2/auth?state=test-state';
+    let attempts = 0;
+    await page.route('**/api/v1/auth/google/start/', route => {
+      if (++attempts === 1) {
+        return route.fulfill({ status: 400, json: { detail: 'Google sign-in is not configured on this server.' } });
+      }
+      return route.fulfill({ json: { url: consentUrl } });
+    });
+    await page.route('https://accounts.google.com/**', route =>
+      route.fulfill({ status: 200, contentType: 'text/html', body: '<title>Mock OAuth</title>' })
+    );
+
+    await page.goto('/settings.html');
+    const googleButton = page.locator('#google-connect-btn');
+    const error = page.locator('#google-connect-error');
+    await googleButton.click();
+    await expect(error).toBeVisible();
+    await expect(error).toHaveText('Google sign-in is not configured on this server.');
+    await expect(googleButton).toBeEnabled();
+    await expect(googleButton).toHaveText('Connect with Google');
+    await expect(page).toHaveURL(/settings\.html$/);
+    await googleButton.click();
+    await expect(page).toHaveURL(consentUrl);
+    expect(attempts).toBe(2);
+  });
+
+  test('Google connect displays a network failure and restores the button', async ({ page }) => {
+    await page.route('**/api/v1/auth/google/start/', route => route.abort('failed'));
+    await page.goto('/settings.html');
+    const googleButton = page.locator('#google-connect-btn');
+    await googleButton.click();
+    await expect(page.locator('#google-connect-error')).toHaveText('Could not connect Google account. Please try again.');
+    await expect(page.locator('#google-connect-error')).toBeVisible();
+    await expect(googleButton).toBeEnabled();
+    await expect(page).toHaveURL(/settings\.html$/);
+  });
+
+  for (const [name, url] of [
+    ['untrusted host', 'https://accounts.google.com.example.test/oauth'],
+    ['userinfo', 'https://accounts.google.com@example.test/oauth'],
+    ['insecure protocol', 'http://accounts.google.com/oauth'],
+    ['missing URL', undefined],
+  ]) {
+    test(`Google connect rejects ${name}`, async ({ page, mockApi }) => {
+      await mockApi('**/api/v1/auth/google/start/', { url }, { method: 'POST' });
+      await page.goto('/settings.html');
+      const googleButton = page.locator('#google-connect-btn');
+      await googleButton.click();
+      await expect(page.locator('#google-connect-error')).toHaveText('The server returned an invalid Google authorization URL. Please try again.');
+      await expect(page.locator('#google-connect-error')).toHaveAttribute('role', 'alert');
+      await expect(googleButton).toBeEnabled();
+      await expect(page).toHaveURL(/settings\.html$/);
+    });
+  }
 
   test('theme toggle changes its checked state', async ({ page }) => {
     await page.goto('/settings.html');

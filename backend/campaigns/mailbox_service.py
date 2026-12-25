@@ -1,13 +1,20 @@
 import imaplib
 import logging
 import smtplib
+import ssl
 from email import policy
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.parser import BytesParser
 from email.utils import formataddr, make_msgid
 
-from .email_rendering import TEST_HEADER, TEST_MESSAGE_ID_MARKER, build_email_bodies
+from .email_rendering import (
+    TEST_HEADER,
+    TEST_MESSAGE_ID_MARKER,
+    build_email_bodies,
+    sanitize_header_value,
+    validate_public_mail_host,
+)
 from .gmail_service import _extract_failed_recipients, add_reply_headers, is_test_bounce
 
 logger = logging.getLogger(__name__)
@@ -42,13 +49,17 @@ def _imap_login_parts(account):
 
 def _connect_smtp(account):
     """Open and authenticate an SMTP client using the account settings."""
+    validate_public_mail_host(account.smtp_host, account.smtp_port, require_resolution=True)
+    context = ssl.create_default_context()
     if account.smtp_use_ssl:
-        client = smtplib.SMTP_SSL(account.smtp_host, account.smtp_port, timeout=20)
+        client = smtplib.SMTP_SSL(
+            account.smtp_host, account.smtp_port, timeout=20, context=context,
+        )
     else:
         client = smtplib.SMTP(account.smtp_host, account.smtp_port, timeout=20)
         client.ehlo()
         if account.smtp_use_tls:
-            client.starttls()
+            client.starttls(context=context)
             client.ehlo()
 
     username, password = _smtp_login_parts(account)
@@ -61,10 +72,14 @@ def send_smtp_email(account, to_email, subject, body_html, unsubscribe_url=None,
     """
     Send an HTML email via a custom SMTP account and return the RFC Message-ID.
     """
+    safe_to_email = sanitize_header_value(to_email)
+    safe_subject = sanitize_header_value(subject)
+    safe_from_email = sanitize_header_value(account.email_address)
+
     message = MIMEMultipart('alternative')
-    message['To'] = to_email
-    message['From'] = formataddr(('LeadOrbit', account.email_address))
-    message['Subject'] = subject
+    message['To'] = safe_to_email
+    message['From'] = formataddr(('LeadOrbit', safe_from_email))
+    message['Subject'] = safe_subject
 
     message_id = make_msgid(
         domain=(account.email_address.split('@', 1)[-1] if '@' in account.email_address else None),
@@ -86,26 +101,43 @@ def send_smtp_email(account, to_email, subject, body_html, unsubscribe_url=None,
 
     client = _connect_smtp(account)
     try:
-        client.sendmail(account.email_address, [to_email], message.as_string())
+        client.sendmail(safe_from_email, [safe_to_email], message.as_string())
     finally:
         try:
             client.quit()
         except Exception:
             client.close()
 
-    logger.info(f"SMTP sent to {to_email} | messageId={message_id}")
+    logger.info(f"SMTP sent to {safe_to_email} | messageId={message_id}")
     return message_id.strip('<>')
 
 
 def _connect_imap(account):
     """Open and authenticate an IMAP client using the account settings."""
+    validate_public_mail_host(account.imap_host, account.imap_port, require_resolution=True)
+    context = ssl.create_default_context()
     if account.imap_use_ssl:
-        client = imaplib.IMAP4_SSL(account.imap_host, account.imap_port, timeout=IMAP_TIMEOUT_SECONDS)
-    else:
-        client = imaplib.IMAP4(account.imap_host, account.imap_port, timeout=IMAP_TIMEOUT_SECONDS)
+        client = imaplib.IMAP4_SSL(
+            account.imap_host,
+            account.imap_port,
+            ssl_context=context,
+            timeout=IMAP_TIMEOUT_SECONDS,
+        )
+        username, password = _imap_login_parts(account)
+        client.login(username, password)
+        return client
 
-    username, password = _imap_login_parts(account)
-    client.login(username, password)
+    client = imaplib.IMAP4(account.imap_host, account.imap_port, timeout=IMAP_TIMEOUT_SECONDS)
+    try:
+        client.starttls(ssl_context=context)
+        username, password = _imap_login_parts(account)
+        client.login(username, password)
+    except Exception:
+        try:
+            client.shutdown()
+        except Exception:
+            pass
+        raise
     return client
 
 

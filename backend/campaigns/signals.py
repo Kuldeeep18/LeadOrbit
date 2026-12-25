@@ -10,40 +10,28 @@ from .models import CampaignLead, Campaign
 
 def _update_campaign_counters(campaign):
     """
-    Recalculate and update all cached counters for a campaign.
+    Recalculate and update all cached counters for a campaign in a single aggregate query.
     Called when a CampaignLead changes.
     """
-    from django.db.models import Q
-    
-    qs = CampaignLead.objects.all_tenants().filter(campaign=campaign, organization_id=campaign.organization_id)
-    
-    # Total enrolled leads
-    leads_count = qs.count()
-    
-    # Sent: leads with status in ['ACTIVE', 'FINISHED', 'REPLIED', 'BOUNCED']
-    sent_count = qs.filter(
-        status__in=['ACTIVE', 'FINISHED', 'REPLIED', 'BOUNCED']
-    ).count()
-    
-    # Opened: leads with last_opened_at not null
-    open_count = qs.filter(last_opened_at__isnull=False).count()
-    
-    # Replied: leads with status 'REPLIED'
-    reply_count = qs.filter(status='REPLIED').count()
-    
-    # Clicked: leads with last_clicked_at not null
-    clicked_count = qs.filter(last_clicked_at__isnull=False).count()
-    
-    # Bounced: leads with status 'BOUNCED'
-    bounced_count = qs.filter(status='BOUNCED').count()
-    
-    # Update campaign with all new counts
-    campaign.leads_count = leads_count
-    campaign.sent_count = sent_count
-    campaign.open_count = open_count
-    campaign.reply_count = reply_count
-    campaign.clicked_count = clicked_count
-    campaign.bounced_count = bounced_count
+    from django.db.models import Count, Q
+
+    stats = CampaignLead.objects.all_tenants().filter(
+        campaign=campaign, organization_id=campaign.organization_id,
+    ).aggregate(
+        leads_count=Count('id'),
+        sent_count=Count('id', filter=Q(status__in=['ACTIVE', 'FINISHED', 'REPLIED', 'BOUNCED'])),
+        open_count=Count('id', filter=Q(last_opened_at__isnull=False)),
+        reply_count=Count('id', filter=Q(status='REPLIED')),
+        clicked_count=Count('id', filter=Q(last_clicked_at__isnull=False)),
+        bounced_count=Count('id', filter=Q(status='BOUNCED')),
+    )
+
+    campaign.leads_count = stats['leads_count']
+    campaign.sent_count = stats['sent_count']
+    campaign.open_count = stats['open_count']
+    campaign.reply_count = stats['reply_count']
+    campaign.clicked_count = stats['clicked_count']
+    campaign.bounced_count = stats['bounced_count']
     campaign.save(
         update_fields=[
             'leads_count',

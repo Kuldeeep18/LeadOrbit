@@ -10,7 +10,7 @@ from django.core import signing
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.mail import send_mail
 from django.utils import timezone
-from campaigns.tasks import _is_safe_outgoing_webhook_url
+from tenants.net_security import is_safe_outgoing_webhook_url
 from tenants.custom_domain import CustomDomainValidationError, normalize_tracking_domain, verify_cname_record
 from tenants.models import Organization
 from .models import OrganizationInvite, User
@@ -127,10 +127,7 @@ class AuthViewSet(viewsets.GenericViewSet):
             try:
                 send_verification_email(user)
             except Exception as exc:
-                import logging
-                logging.getLogger(__name__).warning(
-                    'Failed to send verification email to %s: %s', user.email, exc
-                )
+                logger.warning('Failed to send verification email (%s)', type(exc).__name__)
                 email_sent = False
             refresh = RefreshToken.for_user(user)
             return Response({
@@ -159,11 +156,7 @@ class AuthViewSet(viewsets.GenericViewSet):
             try:
                 send_verification_email(user)
             except Exception as exc:
-                logger.warning(
-                    'Failed to resend verification email to %s: %s',
-                    user.email,
-                    exc,
-                )
+                logger.warning('Failed to resend verification email (%s)', type(exc).__name__)
         return Response(
             {'detail': 'If an unverified account exists for this email, a verification link has been sent.'},
             status=status.HTTP_200_OK,
@@ -210,11 +203,17 @@ class AuthViewSet(viewsets.GenericViewSet):
     @action(detail=False, methods=['get', 'patch'], permission_classes=[IsAuthenticated, IsEmailVerified])
     def me(self, request):
         if request.method == 'PATCH':
-            payload = request.data or {}
+            payload = request.data
+            if not isinstance(payload, dict):
+                return Response(
+                    {'detail': 'Request body must be a JSON object.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             new_password = payload.get('new_password')
             organization_name = payload.get('organization_name')
             updates_made = False
             gemini_api_key = payload.get('gemini_api_key')
+            has_ai_personalization = 'enable_ai_personalization' in payload
             enable_ai_personalization = payload.get('enable_ai_personalization')
             webhook_url = payload.get('webhook_url')
             webhook_secret = payload.get('webhook_secret')
@@ -252,12 +251,17 @@ class AuthViewSet(viewsets.GenericViewSet):
                 # An empty string removes the saved key.
                 organization.gemini_api_key = str(gemini_api_key).strip() or None
                 org_fields.append('gemini_api_key')
-            if enable_ai_personalization is not None:
-                organization.enable_ai_personalization = bool(enable_ai_personalization)
+            if has_ai_personalization:
+                if not isinstance(enable_ai_personalization, bool):
+                    return Response(
+                        {'enable_ai_personalization': ['This field must be a boolean.']},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                organization.enable_ai_personalization = enable_ai_personalization
                 org_fields.append('enable_ai_personalization')
             if webhook_url is not None:
                 clean_webhook_url = str(webhook_url).strip()
-                if clean_webhook_url and not _is_safe_outgoing_webhook_url(clean_webhook_url):
+                if clean_webhook_url and not is_safe_outgoing_webhook_url(clean_webhook_url):
                     return Response(
                         {'webhook_url': ['Webhook URL must be a valid public HTTP(S) URL.']},
                         status=status.HTTP_400_BAD_REQUEST,
@@ -382,7 +386,12 @@ class AuthViewSet(viewsets.GenericViewSet):
         organization.refresh_from_db()
         return Response(OrganizationSerializer(organization).data, status=status.HTTP_200_OK)
 
-    @action(detail=False, methods=['delete'], permission_classes=[IsAuthenticated, IsOrgAdmin], url_path='delete-organization')
+    @action(
+        detail=False,
+        methods=['delete'],
+        permission_classes=[IsAuthenticated, IsEmailVerified, IsOrgAdmin],
+        url_path='delete-organization',
+    )
     def delete_organization(self, request):
         request.user.organization.delete()
         return Response(

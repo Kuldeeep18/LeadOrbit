@@ -24,9 +24,10 @@ from rest_framework.response import Response
 from rest_framework import serializers, status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 
-from users.permissions import IsOrgManager
+from users.permissions import IsEmailVerified, IsOrgManager
 
 from .models import ConnectedEmailAccount
+from .email_rendering import validate_public_mail_host
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +107,17 @@ class CustomMailboxAccountSerializer(serializers.Serializer):
                 {'smtp_use_tls': 'Enable SMTP SSL or STARTTLS to protect credentials in transit.'}
             )
 
+        smtp_host = (attrs.get('smtp_host') or '').strip()
+        imap_host = (attrs.get('imap_host') or '').strip()
+        try:
+            validate_public_mail_host(smtp_host, attrs.get('smtp_port'), require_resolution=False)
+        except ValueError as exc:
+            raise serializers.ValidationError({'smtp_host': str(exc)})
+        try:
+            validate_public_mail_host(imap_host, attrs.get('imap_port'), require_resolution=False)
+        except ValueError as exc:
+            raise serializers.ValidationError({'imap_host': str(exc)})
+
         email_address = attrs.get('email_address')
         attrs['smtp_username'] = (attrs.get('smtp_username') or email_address).strip()
         attrs['imap_username'] = (attrs.get('imap_username') or email_address).strip()
@@ -152,7 +164,7 @@ class GoogleOAuthStartView(APIView):
     the access token never travels in a URL (where server logs and browser
     history would keep it).
     """
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsEmailVerified]
 
     def post(self, request):
         if not settings.GOOGLE_CLIENT_ID or not settings.GOOGLE_CLIENT_SECRET:
@@ -160,7 +172,13 @@ class GoogleOAuthStartView(APIView):
                 {'detail': 'Google sign-in is not configured on this server (GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET).'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        url = _google_consent_url(request, request.user, request.data.get('frontend_origin', ''))
+        data = request.data
+        if not isinstance(data, dict):
+            return Response(
+                {'detail': 'Request body must be a JSON object.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        url = _google_consent_url(request, request.user, data.get('frontend_origin', ''))
         logger.info(f"[OAuth Start] Issued Google consent URL for user {request.user.email}")
         return Response({'url': url})
 
@@ -194,7 +212,7 @@ class GoogleOAuthLoginView(APIView):
                     user = User.objects.all().get(id=user_id)
                     logger.info(f"[OAuth Login] Resolved user {user.email} from query token")
                 except Exception as e:
-                    logger.error(f"[OAuth Login] Failed to decode token from query: {e}")
+                    logger.error("[OAuth Login] Failed to decode token from query (%s)", type(e).__name__)
 
         if not user:
             logger.error("[OAuth Login] No valid user found — cannot initiate OAuth")
@@ -204,6 +222,21 @@ class GoogleOAuthLoginView(APIView):
         url = _google_consent_url(request, user, request.GET.get('frontend_origin', ''))
         logger.info(f"[OAuth Login] Redirecting user {user.email} to Google consent screen")
         return redirect(url)
+
+
+def _token_expiry(expires_in):
+    """Use a one-hour lifetime if the provider omits or misreports expires_in."""
+    now = timezone.now()
+    try:
+        if isinstance(expires_in, str) and expires_in.strip().isdecimal():
+            expires_in = int(expires_in)
+        # Only exact integers qualify because bool is an int subclass.
+        if type(expires_in) is int and expires_in > 0:
+            return now + timedelta(seconds=expires_in)
+    except (ValueError, OverflowError):
+        # Very long digit strings and out-of-range dates cannot be represented.
+        pass
+    return now + timedelta(seconds=3600)
 
 
 class GoogleOAuthCallbackView(APIView):
@@ -219,16 +252,23 @@ class GoogleOAuthCallbackView(APIView):
 
     def get(self, request):
         state_raw = request.GET.get('state')
+        state_data = {}
         frontend_origin = ''
         if state_raw:
             try:
-                state_data = signing.loads(
+                loaded_state = signing.loads(
                     state_raw,
                     salt=GOOGLE_OAUTH_STATE_SALT,
                     max_age=GOOGLE_OAUTH_STATE_MAX_AGE_SECONDS,
                 )
-                frontend_origin = _sanitize_frontend_base(request, state_data.get('frontend_origin', ''))
-            except (signing.BadSignature, signing.SignatureExpired, TypeError):
+                if isinstance(loaded_state, dict):
+                    state_data = loaded_state
+                    frontend_origin = _sanitize_frontend_base(
+                        request,
+                        state_data.get('frontend_origin', ''),
+                    )
+            except (signing.BadSignature, signing.SignatureExpired, TypeError) as e:
+                logger.warning(f"[OAuth Callback] Failed to parse state parameter: {e}")
                 frontend_origin = ''
 
         oauth_error = request.GET.get('error')
@@ -254,35 +294,34 @@ class GoogleOAuthCallbackView(APIView):
             )
 
         # ── 1. Recover user identity from state ──────────────────────
+        from django.core.exceptions import ValidationError
         from users.models import User
-        from tenants.models import Organization
 
         user = None
         org = None
 
-        if state_raw:
+        if state_data:
+            user_id = state_data.get('user_id')
+            org_id = state_data.get('org_id')
+            logger.info(f"[OAuth Callback] State decoded: user_id={user_id}, org_id={org_id}")
+
             try:
-                state_data = signing.loads(
-                    state_raw,
-                    salt=GOOGLE_OAUTH_STATE_SALT,
-                    max_age=GOOGLE_OAUTH_STATE_MAX_AGE_SECONDS,
+                user = User.objects.select_related("organization").get(
+                    id=user_id, organization_id=org_id,
                 )
-                user_id = state_data.get('user_id')
-                org_id = state_data.get('org_id')
-                frontend_origin = _sanitize_frontend_base(request, state_data.get('frontend_origin', ''))
-                logger.info(f"[OAuth Callback] State decoded: user_id={user_id}, org_id={org_id}")
+                org = user.organization
+                logger.info(f"[OAuth Callback] Resolved user={user.email}, org={org.name}")
+            except (User.DoesNotExist, TypeError, ValueError, ValidationError) as e:
+                logger.warning(f"[OAuth Callback] Could not find user/org from state: {e}")
 
-                try:
-                    user = User.objects.select_related("organization").get(id=user_id, organization_id=org_id)
-                    org = user.organization
-                    logger.info(f"[OAuth Callback] Resolved user={user.email}, org={org.name}")
-                except (User.DoesNotExist, Organization.DoesNotExist) as e:
-                    logger.warning(f"[OAuth Callback] Could not find user/org from state: {e}")
-            except (signing.BadSignature, signing.SignatureExpired, KeyError, TypeError) as e:
-                logger.warning(f"[OAuth Callback] Failed to parse state parameter: {e}")
-
-        if not user or not org:
-            logger.error("[OAuth Callback] No valid user/org from state — cannot link account")
+        if (
+            not user
+            or not org
+            or not user.is_active
+            or not user.is_email_verified
+            or user.organization_id != org.id
+        ):
+            logger.error("[OAuth Callback] Invalid, inactive, unverified, or mismatched user/org from state")
             return _frontend_settings_redirect(
                 request,
                 preferred_frontend_base=frontend_origin,
@@ -309,7 +348,7 @@ class GoogleOAuthCallbackView(APIView):
             )
 
         if token_response.status_code != 200:
-            logger.error(f"[OAuth Callback] Token exchange failed: {token_response.text}")
+            logger.error("[OAuth Callback] Token exchange failed (HTTP %s)", token_response.status_code)
             return _frontend_settings_redirect(
                 request,
                 preferred_frontend_base=frontend_origin,
@@ -317,7 +356,18 @@ class GoogleOAuthCallbackView(APIView):
                 reason='token_exchange_failed',
             )
 
-        tokens = token_response.json()
+        try:
+            tokens = token_response.json()
+            if not isinstance(tokens, dict):
+                raise TypeError('token response is not a JSON object')
+        except (ValueError, TypeError) as e:
+            logger.error(f"[OAuth Callback] Invalid token response body: {e}")
+            return _frontend_settings_redirect(
+                request,
+                preferred_frontend_base=frontend_origin,
+                google_auth='error',
+                reason='token_exchange_failed',
+            )
         access_token = tokens.get('access_token')
         refresh_token = tokens.get('refresh_token')
 
@@ -330,8 +380,18 @@ class GoogleOAuthCallbackView(APIView):
                 headers={'Authorization': f'Bearer {access_token}'},
                 timeout=10,
             )
-            google_email = userinfo_response.json().get('email')
-        except requests.RequestException as e:
+            if userinfo_response.status_code != 200:
+                logger.error(f"[OAuth Callback] Userinfo request returned status={userinfo_response.status_code}")
+                return _frontend_settings_redirect(
+                    request,
+                    preferred_frontend_base=frontend_origin,
+                    google_auth='error',
+                    reason='userinfo_failed',
+                )
+            userinfo_data = userinfo_response.json()
+            raw_email = userinfo_data.get('email') if isinstance(userinfo_data, dict) else None
+            google_email = raw_email.strip() if isinstance(raw_email, str) and raw_email.strip() else None
+        except (requests.RequestException, ValueError, TypeError) as e:
             logger.error(f"[OAuth Callback] Userinfo request failed: {e}")
             return _frontend_settings_redirect(
                 request,
@@ -352,8 +412,7 @@ class GoogleOAuthCallbackView(APIView):
         logger.info(f"[OAuth Callback] Google email resolved: {google_email}")
 
         # ── 4. Compute token expiry ───────────────────────────────────
-        expires_in = tokens.get('expires_in', 3600)
-        token_expiry = timezone.now() + timedelta(seconds=expires_in)
+        token_expiry = _token_expiry(tokens.get('expires_in'))
 
         # ── 5. Upsert ConnectedEmailAccount ───────────────────────────
         try:
@@ -446,7 +505,7 @@ class ConnectedAccountsListView(APIView):
     POST /api/v1/connected-accounts/
     Creates or updates a custom SMTP/IMAP mailbox for the current user.
     """
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsEmailVerified]
 
     def get(self, request):
         org = request.user.organization
@@ -529,7 +588,7 @@ class ConnectedAccountDetailView(APIView):
     DELETE /api/v1/connected-accounts/<uuid:account_id>/
     Removes an owned account, or an organization account for managers/admins.
     """
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsEmailVerified]
 
     def delete(self, request, account_id):
         if not request.user.organization_id:

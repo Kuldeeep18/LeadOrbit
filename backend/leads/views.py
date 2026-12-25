@@ -1,5 +1,6 @@
 import csv
 import json
+import os
 import uuid
 
 from django.db.models import CharField, Q, Value
@@ -11,17 +12,30 @@ from rest_framework.views import APIView
 from rest_framework.exceptions import ValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.decorators import action
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from tenants.throttles import TenantAIThrottle, TenantRateThrottle
-from users.permissions import IsOrgManager
+from users.permissions import IsEmailVerified, IsOrgManager
 from .csv_mapping import STANDARD_FIELD_ALIASES, has_data_rows, read_headers, suggest_fields, validate_fields
 from .models import BlockedDomain, Lead, LeadImportJob, Tag, LeadTag
 from .serializers import BlockedDomainSerializer, LeadImportJobSerializer, LeadSerializer, TagSerializer
 
 
 MAX_CSV_IMPORT_BYTES = 10 * 1024 * 1024
+MAX_IMPORT_FILENAME_LENGTH = 255
+DEFAULT_IMPORT_FILENAME = 'lead-import.csv'
 LEAD_ORDERING_FIELDS = frozenset({'created_at', 'score', 'email', 'first_name', 'company'})
+VALID_LEAD_STATUS_FILTERS = frozenset({'active', 'unsubscribed'})
 CSV_FORMULA_PREFIXES = ('=', '+', '-', '@', '\t', '\r')
+
+
+def _normalize_import_filename(raw_name):
+    """Strip directory components and bound length to LeadImportJob.filename max_length."""
+    text = str(raw_name or '').replace('\\', '/').strip()
+    base = os.path.basename(text).strip()
+    if not base:
+        return DEFAULT_IMPORT_FILENAME
+    return base[:MAX_IMPORT_FILENAME_LENGTH]
 
 
 def sanitize_csv_cell(value):
@@ -125,6 +139,10 @@ class LeadViewSet(viewsets.ModelViewSet):
             qs = qs.filter(global_unsubscribe=False)
         elif status_param == 'unsubscribed':
             qs = qs.filter(global_unsubscribe=True)
+        elif status_param:
+            raise ValidationError(
+                {'status': f"Invalid status filter '{status_param}'. Must be 'active' or 'unsubscribed'."}
+            )
 
         # ── Text search ──────────────────────────────────────────────────────
         search = params.get('search', '').strip()
@@ -254,9 +272,10 @@ class LeadViewSet(viewsets.ModelViewSet):
         except ValueError as exc:
             return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
+        safe_filename = _normalize_import_filename(getattr(file_obj, 'name', ''))
         job = LeadImportJob.objects.create(
             organization=request.user.organization,
-            filename=file_obj.name or 'lead-import.csv',
+            filename=safe_filename,
         )
         # Trigger async celery task
         from .tasks import import_leads_from_csv
@@ -265,7 +284,7 @@ class LeadViewSet(viewsets.ModelViewSet):
         return Response(
             {
                 "message": "File received. Processing in background.",
-                "filename": file_obj.name,
+                "filename": safe_filename,
                 "job_id": str(job.id),
             },
             status=status.HTTP_202_ACCEPTED,
@@ -356,6 +375,7 @@ class BlockedDomainViewSet(viewsets.ModelViewSet):
 class LeadScrapeStartView(APIView):
     """POST /api/v1/leads/scrape/ — Start an AI browser lead-scraping job."""
 
+    permission_classes = (IsAuthenticated, IsEmailVerified, IsOrgManager)
     throttle_classes = (TenantRateThrottle, TenantAIThrottle)
     COOLDOWN_SECONDS = 300  # 5 minutes between scrape jobs per organization
 

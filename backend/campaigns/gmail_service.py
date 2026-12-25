@@ -5,6 +5,7 @@ Handles: token refresh, message composition (MIME), sending via Gmail API,
 and inbox polling for reply detection.
 """
 import base64
+from datetime import timezone as dt_timezone
 import logging
 import re
 from email import policy
@@ -14,12 +15,13 @@ from email.parser import BytesParser
 from email.utils import make_msgid, parseaddr
 
 from django.conf import settings
+from django.utils import timezone
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
 from .email_rendering import (
     TEST_HEADER, TEST_MESSAGE_ID_MARKER, build_email_bodies,
-    is_test_message_id, is_test_subject,
+    is_test_message_id, is_test_subject, sanitize_header_value,
 )
 
 logger = logging.getLogger(__name__)
@@ -65,6 +67,9 @@ def _get_credentials(account):
     Build google.oauth2.credentials.Credentials from a ConnectedEmailAccount.
     Auto-refreshes the token if expired.
     """
+    stored_expiry = getattr(account, 'token_expiry', None)
+    if stored_expiry is not None and timezone.is_aware(stored_expiry):
+        stored_expiry = timezone.make_naive(stored_expiry, dt_timezone.utc)
     creds = Credentials(
         token=account.access_token,
         refresh_token=account.refresh_token,
@@ -72,6 +77,7 @@ def _get_credentials(account):
         client_id=settings.GOOGLE_CLIENT_ID,
         client_secret=settings.GOOGLE_CLIENT_SECRET,
         scopes=settings.GOOGLE_SCOPES,
+        expiry=stored_expiry,
     )
     if creds.expired and creds.refresh_token:
         from google.auth.transport.requests import Request
@@ -79,8 +85,10 @@ def _get_credentials(account):
         # Persist the refreshed token back to the database
         account.access_token = creds.token
         if creds.expiry:
-            from django.utils import timezone
-            account.token_expiry = creds.expiry
+            expiry = creds.expiry
+            if timezone.is_naive(expiry):
+                expiry = timezone.make_aware(expiry, dt_timezone.utc)
+            account.token_expiry = expiry
         account.save(update_fields=['access_token', 'token_expiry'])
     return creds
 
@@ -216,10 +224,13 @@ def send_gmail(account, to_email, subject, body_html, unsubscribe_url=None, thre
     html_body, text_body = build_email_bodies(body_html, unsubscribe_url)
     service = _build_service(account)
 
+    safe_to_email = sanitize_header_value(to_email)
+    safe_subject = sanitize_header_value(subject)
+
     message = MIMEMultipart('alternative')
-    message['to'] = to_email
-    message['from'] = account.email_address
-    message['subject'] = subject
+    message['to'] = safe_to_email
+    message['from'] = sanitize_header_value(account.email_address)
+    message['subject'] = safe_subject
     message['Message-ID'] = make_msgid(
         domain=account.email_address.rsplit('@', 1)[-1],
         idstring=TEST_MESSAGE_ID_MARKER if is_test else None,
@@ -240,7 +251,7 @@ def send_gmail(account, to_email, subject, body_html, unsubscribe_url=None, thre
         body['threadId'] = thread_id
 
     sent = service.users().messages().send(userId='me', body=body).execute()
-    logger.info(f"Gmail sent → {to_email} | messageId={sent.get('id')}")
+    logger.info(f"Gmail sent → {safe_to_email} | messageId={sent.get('id')}")
     if return_metadata:
         return {
             'id': sent['id'],
@@ -250,12 +261,13 @@ def send_gmail(account, to_email, subject, body_html, unsubscribe_url=None, thre
     return sent.get('id')
 
 
-def check_for_replies(account, sent_message_ids):
+def check_for_replies(account, sent_message_ids, *, include_identity=False):
     """
     Poll the Gmail inbox for replies to any of the given message IDs.
 
     Returns a dict: { sent_message_id: reply_snippet, ... }
     Only includes IDs that actually received a reply.
+    With include_identity, values are dictionaries containing the inbound ID and snippet.
     """
     service = _build_service(account)
     replies = {}
@@ -282,7 +294,13 @@ def check_for_replies(account, sent_message_ids):
             # The newest message from someone else in the thread is the reply.
             for m in reversed(thread.get('messages', [])):
                 if m.get('id') != msg_id and _is_reply_from_recipient(m, account.email_address):
-                    replies[msg_id] = m.get('snippet', '(reply detected)')
+                    snippet = m.get('snippet', '(reply detected)')
+                    if include_identity:
+                        if not m.get('id'):
+                            continue
+                        replies[msg_id] = {'id': m['id'], 'text': snippet, 'internal_date': m.get('internalDate')}
+                    else:
+                        replies[msg_id] = snippet
                     break
         except Exception as e:
             logger.warning(f"Error checking reply for {msg_id}: {e}")

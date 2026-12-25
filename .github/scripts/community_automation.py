@@ -17,8 +17,8 @@ Enforces repository contribution rules for Winter of Code Social (WoCS):
    - Verifies an open/linked issue exists (`Closes #...`) and respects assignment.
    - Verifies CI checks pass and PR is clean/mergeable (no `hold` / `do-not-merge` label).
    - Enforces the maximum 2 merged PRs per contributor per UTC day rule.
-   - Applies `wocs` + `level 1` / `level 2` / `level 3` labels from the linked issue.
-   - Auto-merges eligible stargazer PRs and posts a summary comment.
+   - Applies `wocs` + `level 1` / `level 2` / `level 3` labels from the linked issue (when auto-merge is explicitly enabled).
+   - Auto-merge is disabled by default (`LEADORBIT_AUTO_MERGE=false`): once all checks pass, posts a ready-for-review comment for a human maintainer to label and merge so every WOCS contribution counts on the leaderboard.
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ DEFAULT_REPO = os.environ.get("GITHUB_REPOSITORY", "Kuldeeep18/LeadOrbit")
 ACTIVE_EPOCH_ISO = os.environ.get("LEADORBIT_ACTIVE_EPOCH", "2026-11-01T00:00:00Z")
 WORKFLOW_CUTOFF_ISO = os.environ.get("LEADORBIT_WORKFLOW_CUTOFF", "2026-11-27T14:35:00Z")
 MAX_MERGES_PER_DAY = int(os.environ.get("LEADORBIT_MAX_PRS_PER_DAY", "2"))
+AUTO_MERGE_ENABLED = os.environ.get("LEADORBIT_AUTO_MERGE", "false").strip().lower() == "true"
 ISSUE_HOLD_TIMEOUT_HOURS = int(os.environ.get("LEADORBIT_ISSUE_HOLD_HOURS", "24"))
 REQUIRED_CI_CHECK_NAMES = tuple(
     name.strip()
@@ -898,7 +899,7 @@ def evaluate_pr(
                     pr_num,
                     f"{marker}\n"
                     f"Hi @{author} 👋 — please comment `/assign` on issue #{linked_issue['number']} first so it is assigned to you "
-                    "(per our Issue-First & 1-issue-at-a-time policy) before auto-merge can proceed.",
+                    "(per our Issue-First & 1-issue-at-a-time policy) before this PR can be reviewed and merged.",
                 )
             return False
 
@@ -962,7 +963,7 @@ def evaluate_pr(
                 f"{marker}\n"
                 f"Hi @{author} 👋 — ⭐ star and issue checks passed! "
                 f"Because this is a first-time fork contribution, GitHub is waiting for a maintainer to click **Approve and run** on the `CI` workflow{link_part}. "
-                "Once `CI` finishes passing, this PR will auto-merge automatically!",
+                "Once `CI` finishes passing, a maintainer will review, label, and merge this PR!",
             )
         return False
 
@@ -1007,8 +1008,26 @@ def evaluate_pr(
                 f"{marker}\n"
                 f"Hi @{author} 👋\n\n"
                 f"Your PR passes all checks, but you have reached the **{MAX_MERGES_PER_DAY} merged PRs per day** limit for `{utc_day}` (UTC).\n\n"
-                "This PR will remain queued and will be merged automatically on the next UTC day!",
+                "This PR will remain queued for maintainer review on the next UTC day!",
             )
+        return False
+
+    # Bot auto-merge is disabled by default so every WOCS PR receives human maintainer review and counts on the leaderboard.
+    if not AUTO_MERGE_ENABLED:
+        ready_marker = f"<!-- leadorbit-bot:ready-for-review:{head_sha[:12]} -->"
+        if not has_comment_marker(comments, ready_marker):
+            client.post_comment(
+                pr_num,
+                f"{ready_marker}\n"
+                f"Hi @{author} 👋 — all automated checks passed!\n\n"
+                "- ⭐ Verified repository star\n"
+                "- 🔗 Valid issue link & assignment check passed\n"
+                "- ✅ No merge conflicts and CI checks passed\n"
+                f"- 📊 Daily merge count (`{utc_day}` UTC): **{merged_today_cache[author_key]}/{MAX_MERGES_PER_DAY}**\n\n"
+                "Bot auto-merge is **disabled** so every WOCS contribution receives a human maintainer review and counts on the leaderboard. "
+                "A maintainer will review, apply exact `wocs` + single `level 1`/`level 2`/`level 3` labels, and merge this PR!",
+            )
+        print(f"PR #{pr_num}: ready for human maintainer review/merge (auto-merge disabled).")
         return False
 
     # Rule 6: Apply and verify exact WOCS + single Level label BEFORE merging!
