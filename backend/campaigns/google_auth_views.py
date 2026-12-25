@@ -4,9 +4,8 @@ Google OAuth2 views for connecting Gmail accounts.
 Architecture notes:
 - The login view passes the logged-in user's ID via the `state` param so the
   anonymous callback can link the account to the correct user + org.
-- We bypass TenantManager's auto-scoping by using _default_manager on the
-  base model and explicit org assignment, since the callback request is
-  unauthenticated (Google redirect).
+- The anonymous callback scopes account lookups to the signed organization
+  after verifying the user's current membership.
 """
 import logging
 import requests
@@ -273,10 +272,9 @@ class GoogleOAuthCallbackView(APIView):
                 frontend_origin = _sanitize_frontend_base(request, state_data.get('frontend_origin', ''))
                 logger.info(f"[OAuth Callback] State decoded: user_id={user_id}, org_id={org_id}")
 
-                # Use .objects.all() on base manager to bypass tenant scoping
                 try:
-                    user = User.objects.all().get(id=user_id)
-                    org = Organization.objects.get(id=org_id)
+                    user = User.objects.select_related("organization").get(id=user_id, organization_id=org_id)
+                    org = user.organization
                     logger.info(f"[OAuth Callback] Resolved user={user.email}, org={org.name}")
                 except (User.DoesNotExist, Organization.DoesNotExist) as e:
                     logger.warning(f"[OAuth Callback] Could not find user/org from state: {e}")
@@ -358,11 +356,8 @@ class GoogleOAuthCallbackView(APIView):
         token_expiry = timezone.now() + timedelta(seconds=expires_in)
 
         # ── 5. Upsert ConnectedEmailAccount ───────────────────────────
-        # CRITICAL: We must bypass TenantManager's auto-scoping since
-        # the callback is unauthenticated (no tenant in thread-local).
-        # Use the unscoped queryset via ._default_manager or explicit all().
         try:
-            unscoped_qs = ConnectedEmailAccount._default_manager.all()
+            unscoped_qs = ConnectedEmailAccount.objects.all_tenants()
 
             # Primary ownership key: current user + organization.
             existing = unscoped_qs.filter(
@@ -459,7 +454,7 @@ class ConnectedAccountsListView(APIView):
             logger.warning(f"[ConnectedAccounts] User {request.user.email} has no organization")
             return Response([], status=status.HTTP_200_OK)
 
-        accounts = ConnectedEmailAccount._default_manager.filter(organization=org)
+        accounts = ConnectedEmailAccount.objects.filter(organization=org)
         if not IsOrgManager().has_permission(request, self):
             accounts = accounts.filter(_owned_connected_accounts(request.user))
         accounts = accounts.order_by('-updated_at', '-created_at')
@@ -510,7 +505,7 @@ class ConnectedAccountsListView(APIView):
             # existing mailbox up case-insensitively; an exact lookup would miss
             # it and the insert would hit an IntegrityError.
             email_address = payload['email_address']
-            account, created = ConnectedEmailAccount._default_manager.update_or_create(
+            account, created = ConnectedEmailAccount.objects.update_or_create(
                 organization=org,
                 connected_by=request.user,
                 provider='CUSTOM',
@@ -541,7 +536,7 @@ class ConnectedAccountDetailView(APIView):
             return Response({'detail': 'Connected account not found.'}, status=status.HTTP_404_NOT_FOUND)
 
         with transaction.atomic():
-            accounts = ConnectedEmailAccount._default_manager.filter(
+            accounts = ConnectedEmailAccount.objects.filter(
                 id=account_id,
                 organization_id=request.user.organization_id,
             ).select_for_update()

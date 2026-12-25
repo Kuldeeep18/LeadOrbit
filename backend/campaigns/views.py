@@ -44,7 +44,7 @@ def _secret_matches(expected, provided):
 
 class CampaignViewSet(viewsets.ModelViewSet):
     serializer_class = CampaignSerializer
-    queryset = Campaign.objects.all()
+    queryset = Campaign.objects.none()
     throttle_classes = (TenantRateThrottle,)
     manager_actions = frozenset({
         'create',
@@ -231,10 +231,9 @@ class CampaignViewSet(viewsets.ModelViewSet):
         campaign = self.get_object()
 
         if campaign.connected_account_id:
-            # Fetch the account using unscoped query to avoid TenantManager hiding it
             from .models import ConnectedEmailAccount
             try:
-                account = ConnectedEmailAccount._default_manager.get(id=campaign.connected_account_id)
+                account = ConnectedEmailAccount.objects.get(id=campaign.connected_account_id)
             except ConnectedEmailAccount.DoesNotExist:
                 return Response(
                     {
@@ -306,8 +305,8 @@ class CampaignViewSet(viewsets.ModelViewSet):
         else:
             # Run one in-process pass so due steps (including SMS) can execute
             # even when a worker queue is delayed or misconfigured.
-            immediate_processed = process_active_leads_once()
-            process_active_leads.delay()
+            immediate_processed = process_active_leads_once(campaign_id=campaign.id)
+            process_active_leads.delay(campaign_id=str(campaign.id))
 
         return Response(
             {
@@ -363,7 +362,7 @@ class CampaignViewSet(viewsets.ModelViewSet):
 
         campaign.status = 'ACTIVE'
         campaign.save(update_fields=['status'])
-        process_active_leads.delay()
+        process_active_leads.delay(campaign_id=str(campaign.id))
 
         return Response(
             {
@@ -490,7 +489,7 @@ class CampaignViewSet(viewsets.ModelViewSet):
 
 class SequenceStepViewSet(viewsets.ModelViewSet):
     serializer_class = SequenceStepSerializer
-    queryset = SequenceStep.objects.all()
+    queryset = SequenceStep.objects.none()
     throttle_classes = (TenantRateThrottle,)
     manager_actions = frozenset({'create', 'update', 'partial_update', 'destroy'})
 
@@ -516,7 +515,7 @@ class SequenceStepViewSet(viewsets.ModelViewSet):
 class EmailTemplateViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated, IsEmailVerified]
     serializer_class = EmailTemplateSerializer
-    queryset = EmailTemplate.objects.all()
+    queryset = EmailTemplate.objects.none()
     throttle_classes = (TenantRateThrottle,)
 
     def get_queryset(self):
@@ -623,7 +622,7 @@ class WebhookView(APIView):
                     tracked_statuses.append('FINISHED')
 
                 # Find active campaign lead matching this email
-                base_qs = CampaignLead.objects.filter(
+                base_qs = CampaignLead.objects.all_tenants().filter(
                     lead__email__iexact=lead_email,
                     status__in=tracked_statuses,
                 )
@@ -943,7 +942,7 @@ def unsubscribe_view(request, lead_id, token):
         )
 
     try:
-        lead = Lead.objects.get(id=lead_id)
+        lead = Lead.objects.all_tenants().get(id=lead_id)
     except Lead.DoesNotExist:
         return HttpResponse(
             "Lead not found",
@@ -1001,7 +1000,7 @@ class ClickTrackingView(APIView):
         campaign_lead_id, _step_id, destination_verified = token
 
         try:
-            lead = CampaignLead.objects.select_related('campaign', 'current_step').get(id=campaign_lead_id)
+            lead = CampaignLead.objects.all_tenants().select_related('campaign', 'current_step').get(id=campaign_lead_id)
             custom_domain_org = getattr(request, 'custom_domain_org', None)
             if custom_domain_org is not None and lead.organization_id != custom_domain_org.id:
                 return HttpResponseBadRequest("Invalid or tampered tracking token.")
@@ -1195,7 +1194,7 @@ class OpenTrackingView(APIView):
 
         campaign_lead_id, _step_id = parsed
         try:
-            lead = CampaignLead.objects.select_related('campaign', 'current_step', 'organization').get(
+            lead = CampaignLead.objects.all_tenants().select_related('campaign', 'current_step', 'organization').get(
                 id=campaign_lead_id
             )
             custom_org = getattr(request, 'custom_domain_org', None)
