@@ -279,7 +279,7 @@ class LeadViewSet(viewsets.ModelViewSet):
         )
         # Trigger async celery task
         from .tasks import import_leads_from_csv
-        import_leads_from_csv.delay(file_contents, request.user.organization.id, str(job.id), **task_kwargs)
+        import_leads_from_csv.delay(file_contents, str(request.user.organization_id), str(job.id), **task_kwargs)
 
         return Response(
             {

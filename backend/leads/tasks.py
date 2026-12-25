@@ -406,7 +406,7 @@ def scrape_leads_task(self, job_id):
     from django.core.exceptions import ValidationError
     from django.core.validators import validate_email
     from django.utils import timezone
-    from .models import BlockedDomain, Lead, LeadScrapeJob, capitalize_name, normalize_domain
+    from .models import BlockedDomain, Lead, LeadScrapeJob, capitalize_name
 
     task_logger = logging.getLogger(__name__)
     job = LeadScrapeJob.objects.select_related('organization').get(id=job_id)
@@ -425,7 +425,7 @@ def scrape_leads_task(self, job_id):
         )
         existing_emails = {e.lower() for e in existing_emails if e}
         blocked_domains = {
-            normalize_domain(domain)
+            _canonical_domain(domain)
             for domain in BlockedDomain.objects.filter(organization=job.organization)
             .values_list('domain', flat=True)
         }
@@ -474,7 +474,7 @@ def scrape_leads_task(self, job_id):
                     continue
 
                 if blocked_domains:
-                    domain_parts = normalize_domain(email.rsplit('@', 1)[1]).split('.')
+                    domain_parts = _canonical_domain(email.rsplit('@', 1)[1]).split('.')
                     candidates = ['.'.join(domain_parts[i:]) for i in range(len(domain_parts) - 1)] if len(domain_parts) >= 2 else []
                     if any(c in blocked_domains for c in candidates):
                         continue
