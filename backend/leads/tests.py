@@ -1513,11 +1513,7 @@ class LeadScrapeTests(APITestCase):
         from unittest.mock import MagicMock, patch
         from leads.tasks import _extract_leads_with_gemini
 
-        fake_genai = MagicMock()
-        fake_genai.GenerativeModel.return_value.generate_content.return_value = MagicMock(
-            text='not-valid-json {{{'
-        )
-        with patch.dict('sys.modules', {'google.generativeai': fake_genai, 'google': MagicMock(generativeai=fake_genai)}):
+        with patch('leads.tasks.generate_text', return_value='not-valid-json {{{'):
             result = _extract_leads_with_gemini('<p>Hello world</p>', 'dentists', organization=self.org)
         self.assertEqual(result, [])
 
@@ -1558,14 +1554,11 @@ class LeadScrapeTests(APITestCase):
         ]:
             with self.subTest(workspace=workspace, server=server), self.settings(
                 GEMINI_API_KEY=server, GEMINI_MODEL='test-model',
-            ), patch('google.generativeai.configure') as configure, patch(
-                'google.generativeai.GenerativeModel',
-            ) as model:
+            ), patch('leads.tasks.generate_text', return_value='[{"email":"a@example.org"}]') as generate:
                 self.org.gemini_api_key = workspace
-                model.return_value.generate_content.return_value.text = '[{"email":"a@example.org"}]'
                 result = _extract_leads_with_gemini('<p>Acme</p>', 'Acme', self.org)
-                configure.assert_called_once_with(api_key=expected)
-                model.assert_called_once_with('test-model')
+                self.assertEqual(generate.call_args.args[:2], (expected, 'test-model'))
+                self.assertTrue(generate.call_args.kwargs['json_response'])
                 self.assertEqual(result, [{'email': 'a@example.org'}])
 
     @override_settings(GEMINI_API_KEY='')
@@ -1575,7 +1568,7 @@ class LeadScrapeTests(APITestCase):
 
         for enabled, key, detail in [(True, ' ', 'Gemini API key'), (False, 'tenant-key', 'disabled')]:
             with self.subTest(enabled=enabled), patch('leads.tasks.scrape_leads_task.delay') as delay, patch(
-                'google.generativeai.configure',
+                'leads.tasks.generate_text',
             ) as configure:
                 self.org.enable_ai_personalization = enabled
                 self.org.gemini_api_key = key
