@@ -5118,3 +5118,89 @@ class MailboxCredentialAndTransportSecurityTests(APITestCase):
                 _connect_imap(account)
             smtp_mock.assert_not_called()
             imap_mock.assert_not_called()
+
+
+class MailboxTlsContextTests(SimpleTestCase):
+    def _account(self, **overrides):
+        values = {
+            'smtp_host': 'smtp.example.test',
+            'smtp_port': 465,
+            'smtp_use_tls': False,
+            'smtp_use_ssl': True,
+            'imap_host': 'imap.example.test',
+            'imap_port': 993,
+            'imap_use_ssl': True,
+            'email_address': 'mailbox@example.test',
+            'smtp_username': 'mailbox@example.test',
+            'smtp_password': 'smtp-secret',
+            'imap_username': 'mailbox@example.test',
+            'imap_password': 'imap-secret',
+        }
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    def assert_verified_context(self, context):
+        import ssl
+
+        self.assertIsInstance(context, ssl.SSLContext)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+
+    def test_smtp_ssl_uses_verified_context(self):
+        from campaigns.mailbox_service import _connect_smtp
+
+        with patch('campaigns.mailbox_service.validate_public_mail_host'), \
+             patch('campaigns.mailbox_service.smtplib.SMTP_SSL') as smtp_ssl:
+            _connect_smtp(self._account())
+
+        self.assert_verified_context(smtp_ssl.call_args.kwargs['context'])
+
+    def test_smtp_starttls_uses_verified_context(self):
+        from campaigns.mailbox_service import _connect_smtp
+
+        account = self._account(smtp_port=587, smtp_use_ssl=False, smtp_use_tls=True)
+        with patch('campaigns.mailbox_service.validate_public_mail_host'), \
+             patch('campaigns.mailbox_service.smtplib.SMTP') as smtp:
+            _connect_smtp(account)
+
+        client = smtp.return_value
+        self.assert_verified_context(client.starttls.call_args.kwargs['context'])
+
+    def test_imap_ssl_uses_verified_context(self):
+        from campaigns.mailbox_service import _connect_imap
+
+        with patch('campaigns.mailbox_service.validate_public_mail_host'), \
+             patch('campaigns.mailbox_service.imaplib.IMAP4_SSL') as imap_ssl:
+            _connect_imap(self._account())
+
+        self.assert_verified_context(imap_ssl.call_args.kwargs['ssl_context'])
+
+    def test_non_ssl_imap_starts_tls_before_login(self):
+        from campaigns.mailbox_service import _connect_imap
+
+        account = self._account(imap_port=143, imap_use_ssl=False)
+        with patch('campaigns.mailbox_service.validate_public_mail_host'), \
+             patch('campaigns.mailbox_service.imaplib.IMAP4') as imap:
+            _connect_imap(account)
+
+        client = imap.return_value
+        self.assertEqual(
+            [call[0] for call in client.method_calls],
+            ['starttls', 'login'],
+        )
+        self.assert_verified_context(client.starttls.call_args.kwargs['ssl_context'])
+
+    def test_non_ssl_imap_does_not_login_when_starttls_fails(self):
+        from campaigns.mailbox_service import _connect_imap
+
+        account = self._account(imap_port=143, imap_use_ssl=False)
+        with patch('campaigns.mailbox_service.validate_public_mail_host'), \
+             patch('campaigns.mailbox_service.imaplib.IMAP4') as imap:
+            client = imap.return_value
+            client.starttls.side_effect = OSError('STARTTLS unavailable')
+
+            with self.assertRaises(OSError):
+                _connect_imap(account)
+
+        client.login.assert_not_called()
+        client.shutdown.assert_called_once_with()
