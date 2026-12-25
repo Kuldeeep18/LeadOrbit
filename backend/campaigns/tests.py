@@ -2457,8 +2457,8 @@ class CampaignWorkflowTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         campaign.refresh_from_db()
         self.assertEqual(campaign.status, 'ACTIVE')
-        mocked_process_once.assert_called_once()
-        mocked_delay.assert_called_once()
+        mocked_process_once.assert_called_once_with(campaign_id=campaign.id)
+        mocked_delay.assert_called_once_with(campaign_id=str(campaign.id))
 
     def test_enroll_rejects_non_list_lead_ids(self):
         campaign = Campaign.objects.create(
@@ -2604,7 +2604,7 @@ class CampaignWorkflowTests(APITestCase):
         campaign.refresh_from_db()
         self.assertEqual(campaign.status, 'ACTIVE')
         self.assertEqual(response.data['status'], 'ACTIVE')
-        mocked_delay.assert_called_once()
+        mocked_delay.assert_called_once_with(campaign_id=str(campaign.id))
 
     def test_resume_rejects_non_paused_campaign(self):
         campaign = Campaign.objects.create(
@@ -2721,7 +2721,7 @@ class CampaignWorkflowTests(APITestCase):
         self.assertIn('imap down', response.data['bounces'])
 
     def test_email_webhook_logs_processing_errors(self):
-        with patch('campaigns.views.CampaignLead.objects.filter', side_effect=RuntimeError('boom')):
+        with patch('campaigns.views.CampaignLead.objects.all_tenants', side_effect=RuntimeError('boom')):
             with self.assertLogs('campaigns.views', level='ERROR') as logs:
                 response = self._post_webhook({'event': 'open', 'email': 'lead@acme.test'})
 

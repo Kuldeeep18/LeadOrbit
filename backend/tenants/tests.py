@@ -8,9 +8,10 @@ from django.http import HttpResponse
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from rest_framework.test import APITestCase
 
+from campaigns.models import Campaign, CampaignLead, ConnectedEmailAccount
 from campaigns.views import CampaignViewSet
 from leads.models import Lead
-from tenants.middleware import TenantIsolationMiddleware
+from tenants.middleware import TenantIsolationMiddleware, TenantMiddleware, get_current_tenant, in_tenant_request
 from tenants.models import Organization
 from tenants.security import RateLimitMiddleware, SecurityHeadersMiddleware, get_client_ip
 from tenants.throttles import TenantAIThrottle, TenantRateThrottle
@@ -474,3 +475,84 @@ class SecurityHeadersMiddlewareTests(SimpleTestCase):
                 self.assertEqual(result.status_code, status_code)
                 self.assertEqual(result['X-Content-Type-Options'], 'nosniff')
                 self.assertEqual(result['X-Frame-Options'], 'DENY')
+
+
+class TenantRequestTests(APITestCase):
+    def setUp(self):
+        self.org = Organization.objects.create(name="A")
+        self.other = Organization.objects.create(name="B")
+        self.user = User.objects.create_user(email="admin@a.test", organization=self.org, role="ADMIN")
+        self.own = Lead.objects.create(organization=self.org, email="lead@a.test")
+        self.foreign = Lead.objects.create(organization=self.other, email="lead@b.test")
+
+    def authenticate(self):
+        from rest_framework_simplejwt.tokens import AccessToken
+
+        token = AccessToken.for_user(self.user)
+        token["organization_id"] = str(self.other.pk)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    def test_bearer_scopes_even_a_view_without_an_organization_filter(self):
+        from leads.views import LeadViewSet
+
+        self.authenticate()
+        with patch.object(LeadViewSet, "get_queryset", lambda view: Lead.objects.all()):
+            self.assertEqual(self.client.get(f"/api/v1/leads/{self.own.pk}/").status_code, 200)
+            self.assertEqual(self.client.get(f"/api/v1/leads/{self.foreign.pk}/").status_code, 404)
+            response = self.client.delete(f"/api/v1/leads/{self.foreign.pk}/")
+            self.assertEqual(response.status_code, 404)
+        self.assertTrue(Lead.objects.all_tenants().filter(pk=self.foreign.pk).exists())
+        self.assertIsNone(get_current_tenant())
+        self.assertFalse(in_tenant_request())
+
+    def test_foreign_campaign_and_account_cannot_be_deleted(self):
+        campaign = Campaign.objects.create(organization=self.other, name="Private")
+        account = ConnectedEmailAccount.objects.create(organization=self.other, email_address="sender@b.test")
+        self.authenticate()
+        for route, obj in [("campaigns", campaign), ("connected-accounts", account)]:
+            with self.subTest(route=route):
+                response = self.client.delete(f"/api/v1/{route}/{obj.pk}/")
+                self.assertEqual(response.status_code, 404)
+                obj.refresh_from_db()
+
+    def test_anonymous_request_fails_closed_and_exception_restores_context(self):
+        def anonymous(request):
+            self.assertIsNone(get_current_tenant())
+            self.assertFalse(Lead.objects.exists())
+            self.assertEqual(Lead.objects.all_tenants().count(), 2)
+            raise RuntimeError("abort")
+
+        def authenticated(request):
+            with self.assertRaisesRegex(RuntimeError, "abort"):
+                TenantMiddleware(anonymous)(RequestFactory().get("/"))
+            self.assertEqual(Lead.objects.get(), self.own)
+
+        TenantMiddleware(authenticated)(SimpleNamespace(user=self.user))
+        self.assertFalse(in_tenant_request())
+
+    @override_settings(CRON_SECRET="tick-secret", ENABLE_AUTO_BOUNCE_DETECTION=True)
+    def test_anonymous_cron_polls_mailbox_and_completes_last_enrollment(self):
+        account = ConnectedEmailAccount.objects.create(organization=self.org, email_address="sender@a.test")
+        campaign = Campaign.objects.create(
+            organization=self.org, name="Polling", status="ACTIVE", connected_account=account,
+        )
+        enrollment = CampaignLead.objects.create(
+            organization=self.org, campaign=campaign, lead=self.own,
+            status="ACTIVE", last_sent_message_id="sent-1",
+        )
+        candidate = {"message_id": "bounce-1", "failed_recipients": [self.own.email]}
+        with (
+            patch("campaigns.tasks.process_active_leads_once", return_value=0),
+            patch("campaigns.tasks.poll_gmail_for_replies", return_value=0),
+            patch("campaigns.tasks.find_gmail_bounce_candidates", return_value=[candidate]) as poll,
+            patch("campaigns.tasks.mark_gmail_message_as_read"),
+            patch("campaigns.tasks.notify_email_bounced"),
+        ):
+            response = self.client.post("/api/v1/cron/tick/", HTTP_X_CRON_SECRET="tick-secret")
+        self.assertEqual(response.status_code, 200)
+        poll.assert_called_once_with(account)
+        enrollment.refresh_from_db()
+        campaign.refresh_from_db()
+        self.assertEqual(enrollment.status, "BOUNCED")
+        self.assertEqual(campaign.bounced_count, 1)
+        self.assertEqual(campaign.status, "COMPLETED")
