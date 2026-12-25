@@ -999,6 +999,7 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
             clead.current_step = None
             clead.next_execution_time = None
             clead.save(update_fields=['status', 'current_step', 'next_execution_time'])
+            _maybe_mark_campaign_completed(clead.campaign)
             return
 
         if step.channel_type != 'EMAIL':
@@ -1147,9 +1148,10 @@ def process_active_leads_once(now=None, time_budget_seconds=None, campaign_id=No
     deadline = time.monotonic() + time_budget_seconds if time_budget_seconds else None
 
     ready_leads = CampaignLead.objects.filter(
+        Q(next_execution_time__isnull=True) | Q(next_execution_time__lte=now),
         status__in=['ENROLLED', 'ACTIVE'],
         campaign__status='ACTIVE',
-    ).select_related('campaign', 'current_step', 'lead')
+    ).select_related('campaign', 'current_step', 'lead').order_by('next_execution_time', 'created_at')
     if campaign_id is not None:
         ready_leads = ready_leads.filter(campaign_id=campaign_id)
 
@@ -1167,6 +1169,7 @@ def process_active_leads_once(now=None, time_budget_seconds=None, campaign_id=No
             clead.current_step = None
             clead.next_execution_time = None
             clead.save(update_fields=['status', 'current_step', 'next_execution_time'])
+            _maybe_mark_campaign_completed(clead.campaign)
             processed += 1
             continue
 
@@ -1196,7 +1199,7 @@ def process_active_leads_once(now=None, time_budget_seconds=None, campaign_id=No
             if clead.current_step.channel_type == 'EMAIL':
                 prev_step_id = clead.current_step_id
                 prev_next_time = clead.next_execution_time
-                send_email_step.delay(clead.id, clead.current_step.id)
+                send_email_step.delay(str(clead.id), str(clead.current_step.id))
                 lead_processed = True
                 if not eager_mode:
                     break
