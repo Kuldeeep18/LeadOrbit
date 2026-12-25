@@ -597,7 +597,7 @@ class CampaignWorkflowTests(APITestCase):
                 CampaignLead.objects.create(organization=self.organization, campaign=copy, lead=lead)
                 result = self.client.post(f'/api/v1/campaigns/{copy.pk}/launch/')
                 self.assertEqual(result.status_code, 400, result.data)
-                self.assertIn('reconnect', result.data['error'])
+                self.assertIn('Select a valid sender account for this campaign', result.data['error'])
                 copy.refresh_from_db()
                 self.assertEqual(copy.status, 'DRAFT')
 

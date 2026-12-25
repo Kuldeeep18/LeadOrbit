@@ -271,7 +271,10 @@ class CampaignViewSet(viewsets.ModelViewSet):
 
     def _activation_error(self, campaign, user):
         if campaign.sender_disconnected:
-            return "Connected email account not found. Please reconnect your sender account in Settings."
+            return (
+                "Select a valid sender account for this campaign. "
+                "If you don't have one, connect an account in Settings."
+            )
         if campaign.connected_account_id and not self._owned_sender(campaign, user):
             return "Choose a connected email account that belongs to you and your organization."
         if not campaign.steps.exists():
