@@ -303,11 +303,14 @@ def _maybe_mark_campaign_completed(campaign):
     if campaign.status == 'COMPLETED':
         return
 
-    if not campaign.enrolled_leads.exists():
+    enrollments = CampaignLead.objects.all_tenants().filter(
+        campaign_id=campaign.id, organization_id=campaign.organization_id,
+    )
+    if not enrollments.exists():
         return
 
     terminal_statuses = ['FINISHED', 'REPLIED', 'BOUNCED', 'SKIPPED']
-    has_unfinished = campaign.enrolled_leads.exclude(status__in=terminal_statuses).exists()
+    has_unfinished = enrollments.exclude(status__in=terminal_statuses).exists()
     if has_unfinished:
         return
 
@@ -1413,7 +1416,7 @@ def check_imap_bounces():
         return "Bounce polling disabled"
 
     accounts = (
-        ConnectedEmailAccount._default_manager.filter(
+        ConnectedEmailAccount.objects.all_tenants().filter(
             campaigns__enrolled_leads__last_sent_message_id__isnull=False,
             campaigns__enrolled_leads__status__in=['ACTIVE', 'ENROLLED', 'FINISHED'],
         )
