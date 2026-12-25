@@ -111,12 +111,16 @@ class CampaignViewSet(viewsets.ModelViewSet):
         name = f'{source.name[:max_length - len(suffix)]}{suffix}'
 
         with transaction.atomic():
+            sender = self._owned_sender(source, request.user)
             duplicate = Campaign.objects.create(
                 organization=source.organization,
                 name=name,
                 status='DRAFT',
                 settings=deepcopy(source.settings),
-                connected_account=self._owned_sender(source, request.user),
+                connected_account=sender,
+                sender_disconnected=(
+                    source.sender_disconnected or (source.connected_account_id is not None and sender is None)
+                ),
             )
             SequenceStep.objects.bulk_create([
                 SequenceStep(
