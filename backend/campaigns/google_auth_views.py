@@ -579,7 +579,7 @@ class ConnectedAccountDetailView(APIView):
             return Response({'detail': 'Connected account not found.'}, status=status.HTTP_404_NOT_FOUND)
 
         with transaction.atomic():
-            accounts = ConnectedEmailAccount.objects.all_tenants().filter(
+            accounts = ConnectedEmailAccount.objects.filter(
                 id=account_id,
                 organization_id=request.user.organization_id,
             ).select_for_update()

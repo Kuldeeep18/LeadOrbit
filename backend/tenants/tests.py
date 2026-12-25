@@ -499,3 +499,18 @@ class JWTIsolationTests(APITestCase):
             self.assertTrue(Lead.objects.all_tenants().exists())
             return HttpResponse('ok')
         TenantMiddleware(view)(RequestFactory().get('/'))
+
+    def test_real_jwt_rejects_foreign_campaign_and_account_mutations(self):
+        from campaigns.models import Campaign, ConnectedEmailAccount
+        from rest_framework_simplejwt.tokens import RefreshToken
+        org_a = Organization.objects.create(name='Mutation A')
+        org_b = Organization.objects.create(name='Mutation B')
+        user = User.objects.create_user(email='mutation-a@example.com', password='StrongPass123!', organization=org_a, role=User.ROLE_ADMIN)
+        campaign = Campaign.objects.create(organization=org_b, name='Private campaign')
+        account = ConnectedEmailAccount.objects.create(organization=org_b, email_address='private@example.com')
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + str(RefreshToken.for_user(user).access_token))
+        self.assertEqual(self.client.get(f'/api/v1/campaigns/{campaign.pk}/').status_code, 404)
+        self.assertEqual(self.client.delete(f'/api/v1/campaigns/{campaign.pk}/').status_code, 404)
+        self.assertEqual(self.client.delete(f'/api/v1/connected-accounts/{account.pk}/').status_code, 404)
+        self.assertTrue(Campaign.objects.all_tenants().filter(pk=campaign.pk).exists())
+        self.assertTrue(ConnectedEmailAccount.objects.all_tenants().filter(pk=account.pk).exists())
