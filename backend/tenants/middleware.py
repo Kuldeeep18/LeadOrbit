@@ -122,6 +122,11 @@ class TenantMiddleware(MiddlewareMixin):
         _thread_locals.tenant = None
         if hasattr(request, 'user') and request.user.is_authenticated:
             _thread_locals.tenant = request.user.organization
+        # DRF's test client supplies an already authenticated principal here.
+        # This is a server-side request attribute, not a client header.
+        forced_user = getattr(request, '_force_auth_user', None)
+        if forced_user is not None and forced_user.is_authenticated:
+            set_current_tenant(forced_user.organization)
 
     def process_response(self, request, response):
         if hasattr(_thread_locals, 'tenant'):
