@@ -111,12 +111,16 @@ class CampaignViewSet(viewsets.ModelViewSet):
         name = f'{source.name[:max_length - len(suffix)]}{suffix}'
 
         with transaction.atomic():
+            sender = self._owned_sender(source, request.user)
             duplicate = Campaign.objects.create(
                 organization=source.organization,
                 name=name,
                 status='DRAFT',
                 settings=deepcopy(source.settings),
-                connected_account=source.connected_account,
+                connected_account=sender,
+                sender_disconnected=(
+                    source.sender_disconnected or (source.connected_account_id is not None and sender is None)
+                ),
             )
             SequenceStep.objects.bulk_create([
                 SequenceStep(
@@ -254,6 +258,29 @@ class CampaignViewSet(viewsets.ModelViewSet):
             status=status.HTTP_200_OK
         )
 
+    @staticmethod
+    def _owned_sender(campaign, user):
+        account = campaign.connected_account
+        if not account or account.organization_id != user.organization_id:
+            return None
+        if account.connected_by_id == user.id or (
+            account.connected_by_id is None and account.email_address.lower() == user.email.lower()
+        ):
+            return account
+        return None
+
+    def _activation_error(self, campaign, user):
+        if campaign.sender_disconnected:
+            return (
+                "Select a valid sender account for this campaign. "
+                "If you don't have one, connect an account in Settings."
+            )
+        if campaign.connected_account_id and not self._owned_sender(campaign, user):
+            return "Choose a connected email account that belongs to you and your organization."
+        if not campaign.steps.exists():
+            return "Campaign has no sequence steps. Add at least one step before activation."
+        return None
+
     @action(detail=True, methods=['post'])
     def launch(self, request, pk=None):
         """
@@ -265,53 +292,10 @@ class CampaignViewSet(viewsets.ModelViewSet):
 
         campaign = self.get_object()
 
-        if campaign.connected_account_id:
-            # Fetch the account using unscoped query to avoid TenantManager hiding it
-            from .models import ConnectedEmailAccount
-            try:
-                account = ConnectedEmailAccount._default_manager.get(id=campaign.connected_account_id)
-            except ConnectedEmailAccount.DoesNotExist:
-                return Response(
-                    {
-                        "error": "Connected email account not found. Please reconnect your sender account in Settings.",
-                        "campaign_id": str(campaign.id),
-                    },
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-
-            # Verify the account belongs to the same organization
-            if account.organization_id != request.user.organization_id:
-                return Response(
-                    {
-                        "error": "Selected sender account belongs to another organization.",
-                        "campaign_id": str(campaign.id),
-                    },
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-
-            # Ownership check: allow if connected_by matches OR if connected_by is not set (legacy)
-            user_email = (request.user.email or '').lower()
-            owned_by_user = (
-                account.connected_by_id == request.user.id
-                or account.connected_by_id is None  # Legacy accounts without per-user tracking
-                or (account.email_address or '').lower() == user_email
-            )
-            if not owned_by_user:
-                return Response(
-                    {
-                        "error": "Selected sender account belongs to another user. "
-                                 "Choose your own connected email account before launch.",
-                        "campaign_id": str(campaign.id),
-                    },
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-
-        if not campaign.steps.exists():
+        error = self._activation_error(campaign, request.user)
+        if error:
             return Response(
-                {
-                    "error": "Campaign has no sequence steps. Add at least one step before launching.",
-                    "campaign_id": str(campaign.id),
-                },
+                {"error": error, "campaign_id": str(campaign.id)},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -393,6 +377,13 @@ class CampaignViewSet(viewsets.ModelViewSet):
                     "campaign_id": str(campaign.id),
                     "status": campaign.status,
                 },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        error = self._activation_error(campaign, request.user)
+        if error:
+            return Response(
+                {"error": error, "campaign_id": str(campaign.id)},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 

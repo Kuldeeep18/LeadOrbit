@@ -53,6 +53,7 @@ class CampaignSerializer(serializers.ModelSerializer):
             'connected_account_id',
             'is_stale',
         ]
+        read_only_fields = ('sent_count', 'open_count', 'reply_count', 'clicked_count', 'bounced_count')
 
     def get_steps(self, obj):
         return SequenceStepSerializer(obj.steps.all(), many=True).data
@@ -129,6 +130,8 @@ class CampaignSerializer(serializers.ModelSerializer):
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
 
+        if has_connected_account and connected_account_id is not None:
+            instance.sender_disconnected = False
         if has_connected_account:
             instance.connected_account_id = connected_account_id
 
@@ -282,6 +285,7 @@ class EmailTemplateSerializer(serializers.ModelSerializer):
     class Meta:
         model = EmailTemplate
         fields = ['id', 'name', 'subject', 'body', 'category', 'usage_count', 'created_at']
+        read_only_fields = ('usage_count', 'created_at')
 
 class CampaignLeadSerializer(serializers.ModelSerializer):
     class Meta:
