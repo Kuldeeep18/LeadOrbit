@@ -25,8 +25,8 @@
 	request_header @direct -CF-Connecting-IP
 	request_header @direct -True-Client-IP
 
-	# API, Django admin and the Google OAuth fallback routes go to Django.
-	@backend path /api/* /admin/* /auth/google/*
+	# Send API, admin, OAuth and custom tracking aliases to Django.
+	@backend path /api/* /admin/* /auth/google/* /track/click /track/click/ /c /c/ /track/open /track/open/ /o /o/
 	handle @backend {
 		reverse_proxy backend:8000
 	}
