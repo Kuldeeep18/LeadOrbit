@@ -58,6 +58,19 @@ test.describe('Auth resilience, timeouts, and form attributes (#881)', () => {
     expect(timeoutMessage).toBe('Request timed out. Check if the backend is running on port 8000.');
   });
 
+  test('email verification removes the token while preserving other URL state', async ({ page }) => {
+    await page.goto('/email-verification.html');
+    await expect(page.locator('#verify-status')).toHaveText('Missing verification token.');
+
+    await page.route('**/auth/verify-email/expired/', route => route.fulfill({
+      status: 400, json: { detail: 'Token expired.' },
+    }));
+    await page.goto('/email-verification.html?token=expired&lang=en#status');
+    await expect(page.locator('#verify-status')).toHaveText('Token expired.');
+    await expect(page).toHaveURL('/email-verification.html?lang=en#status');
+    await expect(page.locator('meta[name="referrer"]')).toHaveAttribute('content', 'no-referrer');
+  });
+
   test('email verification handles non-JSON 5xx responses, network failures, and success', async ({ page }) => {
     await page.route('**/api/v1/auth/verify-email/**', route => route.fulfill({
       status: 502,
