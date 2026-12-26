@@ -1,11 +1,13 @@
 import csv
 import json
 import os
+import re
 import uuid
 
 from django.db.models import CharField, Q, Value
 from django.db.models.functions import Coalesce, Concat
 from django.http import HttpResponse
+from django.utils import timezone
 from django.utils.dateparse import parse_date
 from rest_framework import viewsets, parsers, status
 from rest_framework.views import APIView
@@ -36,6 +38,16 @@ def _normalize_import_filename(raw_name):
     if not base:
         return DEFAULT_IMPORT_FILENAME
     return base[:MAX_IMPORT_FILENAME_LENGTH]
+
+
+def _export_filename(raw_name):
+    """Build a bounded ASCII filename safe for a quoted HTTP header."""
+    stem = re.sub(r'[^A-Za-z0-9 _-]', '', str(raw_name or ''))
+    stem = stem.strip(' _-')[:120].rstrip(' _-')
+    if not stem:
+        timestamp = timezone.now().strftime('%Y%m%d_%H%M%S')
+        return f'leads_export_{timestamp}.csv'
+    return f'{stem}_leads.csv'
 
 
 def sanitize_csv_cell(value):
@@ -180,7 +192,8 @@ class LeadViewSet(viewsets.ModelViewSet):
         leads = self.filter_queryset(self.get_queryset())
 
         response = HttpResponse(content_type='text/csv; charset=utf-8')
-        response['Content-Disposition'] = 'attachment; filename="leads.csv"'
+        filename = _export_filename(request.user.organization.name)
+        response['Content-Disposition'] = f'attachment; filename="{filename}"'
 
         writer = csv.writer(response)
         headers = [
