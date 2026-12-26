@@ -15,10 +15,11 @@ class SecretEncryptionTests(TestCase):
         table = quote(obj._meta.db_table)
         column = quote(obj._meta.get_field(field).column)
         pk = quote(obj._meta.pk.column)
+        prepared_pk = obj._meta.pk.get_db_prep_value(obj.pk, connection)
         with connection.cursor() as cursor:
             if write:
-                cursor.execute(f'UPDATE {table} SET {column} = %s WHERE {pk} = %s', [value, obj.pk])
-            cursor.execute(f'SELECT {column} FROM {table} WHERE {pk} = %s', [obj.pk])
+                cursor.execute(f'UPDATE {table} SET {column} = %s WHERE {pk} = %s', [value, prepared_pk])
+            cursor.execute(f'SELECT {column} FROM {table} WHERE {pk} = %s', [prepared_pk])
             return cursor.fetchone()[0]
 
     def test_storage_and_forward_migrations(self):
