@@ -9,7 +9,7 @@ from django.db import models
 
 
 ENCRYPTED_VALUE_PREFIX = "enc::"
-logger = logging.getLogger(__name__)
+logger = logging.getLogger('campaigns.fields')
 
 
 def _get_mailbox_credentials_fernet():
@@ -113,9 +113,13 @@ class EncryptedTextField(models.TextField):
         return decrypt_mailbox_credential(value)
 
     def to_python(self, value):
-        value = super().to_python(value)
-        return decrypt_mailbox_credential(value)
+        return super().to_python(value)
 
     def get_prep_value(self, value):
+        if isinstance(value, _PreservedEncryptedCredential):
+            return encrypt_mailbox_credential(value)
         value = super().get_prep_value(value)
-        return encrypt_mailbox_credential(value)
+        if value in (None, ''):
+            return value
+        token = _get_mailbox_credentials_fernet().encrypt(str(value).encode('utf-8'))
+        return ENCRYPTED_VALUE_PREFIX + token.decode('utf-8')
