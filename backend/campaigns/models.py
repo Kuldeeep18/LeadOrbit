@@ -28,8 +28,8 @@ class ConnectedEmailAccount(TenantModel):
         blank=True,
         related_name='connected_email_accounts',
     )
-    access_token = models.TextField(blank=True, default='')
-    refresh_token = models.TextField(blank=True, null=True)
+    access_token = EncryptedTextField(blank=True, default='')
+    refresh_token = EncryptedTextField(blank=True, null=True)
     token_expiry = models.DateTimeField(null=True, blank=True)
     oauth_health_status = models.CharField(max_length=20, default='UNKNOWN')
     oauth_health_notified_at = models.DateTimeField(null=True, blank=True)
