@@ -672,7 +672,7 @@ class WebhookView(APIView):
                     tracked_statuses.append('FINISHED')
 
                 # Find active campaign lead matching this email
-                base_qs = CampaignLead.objects.filter(
+                base_qs = CampaignLead.objects.all_tenants().filter(
                     lead__email__iexact=lead_email,
                     status__in=tracked_statuses,
                 )
@@ -992,7 +992,7 @@ def unsubscribe_view(request, lead_id, token):
         )
 
     try:
-        lead = Lead.objects.get(id=lead_id)
+        lead = Lead.objects.all_tenants().get(id=lead_id)
     except Lead.DoesNotExist:
         return HttpResponse(
             "Lead not found",
@@ -1050,7 +1050,7 @@ class ClickTrackingView(APIView):
         campaign_lead_id, _step_id, destination_verified = token
 
         try:
-            lead = CampaignLead.objects.select_related('campaign', 'current_step').get(id=campaign_lead_id)
+            lead = CampaignLead.objects.all_tenants().select_related('campaign', 'current_step').get(id=campaign_lead_id)
             custom_domain_org = getattr(request, 'custom_domain_org', None)
             if custom_domain_org is not None and lead.organization_id != custom_domain_org.id:
                 return HttpResponseBadRequest("Invalid or tampered tracking token.")
@@ -1253,7 +1253,7 @@ class OpenTrackingView(APIView):
 
         campaign_lead_id, _step_id = parsed
         try:
-            lead = CampaignLead.objects.select_related('campaign', 'current_step', 'organization').get(
+            lead = CampaignLead.objects.all_tenants().select_related('campaign', 'current_step', 'organization').get(
                 id=campaign_lead_id
             )
             custom_org = getattr(request, 'custom_domain_org', None)

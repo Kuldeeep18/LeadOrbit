@@ -15,7 +15,7 @@ def _update_campaign_counters(campaign):
     """
     from django.db.models import Count, Q
 
-    stats = CampaignLead.objects.filter(campaign=campaign).aggregate(
+    stats = CampaignLead.objects.all_tenants().filter(campaign=campaign, organization_id=campaign.organization_id).aggregate(
         leads_count=Count('id'),
         sent_count=Count('id', filter=Q(status__in=['ACTIVE', 'FINISHED', 'REPLIED', 'BOUNCED'])),
         open_count=Count('id', filter=Q(last_opened_at__isnull=False)),
@@ -58,7 +58,7 @@ def update_campaign_counters_on_delete(sender, instance, **kwargs):
     We need to check if the campaign still exists (it might have been cascade deleted).
     """
     try:
-        campaign = Campaign.objects.get(id=instance.campaign_id)
+        campaign = Campaign.objects.all_tenants().get(id=instance.campaign_id, organization_id=instance.organization_id)
         _update_campaign_counters(campaign)
     except Campaign.DoesNotExist:
         # Campaign was already deleted, nothing to update

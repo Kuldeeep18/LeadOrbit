@@ -178,7 +178,7 @@ TENANT_AI_RATE_LIMIT_PER_MINUTE = os.getenv('TENANT_AI_RATE_LIMIT_PER_MINUTE', '
 
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
-        'rest_framework_simplejwt.authentication.JWTAuthentication',
+        'tenants.authentication.TenantJWTAuthentication',
     ),
     'DEFAULT_PERMISSION_CLASSES': (
         'rest_framework.permissions.IsAuthenticated',
