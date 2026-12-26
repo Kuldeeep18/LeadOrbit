@@ -1,5 +1,6 @@
 import uuid
 from django.db import models
+from tenants.fields import EncryptedTextField
 from tenants.middleware import get_current_tenant, in_tenant_request
 
 class Organization(models.Model):
@@ -7,14 +8,14 @@ class Organization(models.Model):
     name = models.CharField(max_length=255)
     billing_plan = models.CharField(max_length=50, default='FREE')
     created_at = models.DateTimeField(auto_now_add=True)
-    gemini_api_key = models.CharField(max_length=255, blank=True, null=True)
+    gemini_api_key = EncryptedTextField(blank=True, null=True)
     enable_ai_personalization = models.BooleanField(default=True)
     global_daily_send_limit = models.PositiveIntegerField(
         default=1000,
         help_text="Maximum emails sent per day across all campaigns of this organization",
     )
     webhook_url = models.URLField(blank=True, default='')
-    webhook_secret = models.CharField(max_length=128, blank=True, default='')
+    webhook_secret = EncryptedTextField(blank=True, default='')
     custom_tracking_domain = models.CharField(
         max_length=253,
         blank=True,
