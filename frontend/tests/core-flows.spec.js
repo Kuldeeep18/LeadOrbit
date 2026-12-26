@@ -563,6 +563,36 @@ test.describe('8. Analytics channel breakdown', () => {
       ],
     });
   });
+  test('inspector encodes campaign IDs once and maps colors by channel', async ({ page, mockApi }) => {
+    const id = 'campaign /?&%#';
+    const channels = ['CALL', 'CONDITION_CLICK', 'EMAIL', 'WAIT', 'SMS', 'LINKEDIN',
+      'CONDITION_REPLY', 'MANUAL', 'WHATSAPP', 'CONDITION_OPEN'];
+    const campaign = {
+      id, name: 'Mixed channels', status: 'ACTIVE', enrolled_count: 1,
+      steps: channels.map(channel_type => ({ channel_type })),
+    };
+    await mockApi('**/api/v1/analytics/dashboard/**', DASHBOARD);
+    await mockApi('**/api/v1/auth/me/', PROFILE);
+    await mockApi('**/api/v1/campaigns/', [campaign]);
+    await mockApi('**/api/v1/campaigns/' + encodeURIComponent(id) + '/', campaign);
+    await page.goto('/analytics.html');
+    await expect(page.getByText('Campaign Status Distribution', { exact: true })).toBeVisible();
+    await expect(page.locator('#campaign-select')).toBeEnabled();
+    await page.locator('#campaign-select').selectOption(id);
+    await page.locator('#analyze-campaign-btn').click();
+    const link = page.getByRole('link', { name: 'Open in Builder' });
+    await expect(link).toHaveAttribute('href', '/campaign-builder.html?id=' + encodeURIComponent(id));
+    expect(new URL(await link.getAttribute('href'), page.url()).searchParams.get('id')).toBe(id);
+    await expect.poll(() => page.evaluate(() => {
+      const chart = window.Chart?.getChart(document.getElementById('campaignStepChart'));
+      if (!chart) return null;
+      return { labels: chart.data.labels, colors: chart.data.datasets[0].backgroundColor };
+    })).toEqual({
+      labels: channels,
+      colors: ['#f97316', '#ef4444', '#0d6efd', '#94a3b8', '#16a34a',
+        '#0a66c2', '#f59e0b', '#64748b', '#25d366', '#14b8a6'],
+    });
+  });
 });
 
 test.describe('9. Base64URL JWT decoding and session warning', () => {
