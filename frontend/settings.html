@@ -615,7 +615,7 @@
                 if (res.ok) {
                     const user = await res.json();
                     document.getElementById('profile-email').value = user.email;
-                    document.getElementById('profile-role').value = user.role || 'ADMIN';
+                    document.getElementById('profile-role').value = user.role || 'MEMBER';
                     initTeamMembers(user, showConfirmModal);
                     if (user.organization) {
                         document.getElementById('org-name').value = user.organization.name;
