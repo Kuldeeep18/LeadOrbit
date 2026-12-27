@@ -7,7 +7,8 @@
     <title>Campaigns - LeadOrbit</title>
     <script src="./theme-boot.js"></script>
     <!-- SEO Meta Tags -->
-    <meta name="description" content="LeadOrbit - Campaigns. Create, launch, and manage multi-channel outreach campaigns.">
+    <meta name="description"
+        content="LeadOrbit - Campaigns. Create, launch, and manage multi-channel outreach campaigns.">
     <meta name="keywords" content="campaign management, outreach, email campaigns, SMS, calls">
     <meta name="author" content="LeadOrbit Team">
     <meta property="og:title" content="LeadOrbit - Campaigns">
@@ -89,7 +90,7 @@
 
         <main class="main-area">
             <header class="top-header p-3">
-     
+
                 <div class="d-flex flex-wrap align-items-center justify-content-between gap-3">
                     <button id="hamburger-btn" class="btn d-lg-none p-1" aria-label="Toggle menu">
                         <i class="bi bi-list fs-4" aria-hidden="true"></i>
@@ -106,13 +107,13 @@
                             </div>
                         </div>
                         <a href="/campaign-builder.html" class="btn btn-sm btn-primary px-3">
-                           <i class="bi bi-plus-lg me-1" aria-hidden="true"></i> New Campaign
+                            <i class="bi bi-plus-lg me-1" aria-hidden="true"></i> New Campaign
                         </a>
                         <button id="logout-btn" class="btn btn-sm btn-logout" aria-label="Log out">Logout</button>
                     </div>
                 </div>
             </header>
-            
+
             <nav aria-label="breadcrumb" class="mt-2 px-3">
                 <ol class="breadcrumb small">
                     <li class="breadcrumb-item">
@@ -122,7 +123,7 @@
                         Campaigns
                     </li>
                 </ol>
-            </nav> 
+            </nav>
 
             <section class="content-wrap">
                 <div class="overview-grid">
@@ -149,14 +150,20 @@
                 </div>
 
                 <div class="filter-row" id="filter-row">
-                    <button class="filter-chip active" data-filter="all">All <span class="count" data-count-for="all">0</span></button>
-                    <button class="filter-chip" data-filter="ACTIVE">Active <span class="count" data-count-for="ACTIVE">0</span></button>
-                    <button class="filter-chip" data-filter="DRAFT">Draft <span class="count" data-count-for="DRAFT">0</span></button>
-                    <button class="filter-chip" data-filter="PAUSED">Paused <span class="count" data-count-for="PAUSED">0</span></button>
-                    <button class="filter-chip" data-filter="COMPLETED">Completed <span class="count" data-count-for="COMPLETED">0</span></button>
+                    <button class="filter-chip active" data-filter="all">All <span class="count"
+                            data-count-for="all">0</span></button>
+                    <button class="filter-chip" data-filter="ACTIVE">Active <span class="count"
+                            data-count-for="ACTIVE">0</span></button>
+                    <button class="filter-chip" data-filter="DRAFT">Draft <span class="count"
+                            data-count-for="DRAFT">0</span></button>
+                    <button class="filter-chip" data-filter="PAUSED">Paused <span class="count"
+                            data-count-for="PAUSED">0</span></button>
+                    <button class="filter-chip" data-filter="COMPLETED">Completed <span class="count"
+                            data-count-for="COMPLETED">0</span></button>
                 </div>
 
-                <p id="campaign-results-status" class="small text-muted mb-2" role="status" aria-live="polite" aria-atomic="true">Loading campaigns…</p>
+                <p id="campaign-results-status" class="small text-muted mb-2" role="status" aria-live="polite"
+                    aria-atomic="true">Loading campaigns…</p>
                 <div class="row g-3" id="campaigns-grid" aria-busy="true">
                     <div class="col-12 text-center py-5">
                         <div class="spinner-border text-primary" role="status" aria-label="Loading campaigns"></div>
@@ -167,7 +174,8 @@
         </main>
     </div>
 
-    <div class="modal fade" id="deleteCampaignModal" tabindex="-1" aria-labelledby="deleteCampaignModalLabel" aria-hidden="true">
+    <div class="modal fade" id="deleteCampaignModal" tabindex="-1" aria-labelledby="deleteCampaignModalLabel"
+        aria-hidden="true">
         <div class="modal-dialog modal-dialog-centered">
             <div class="modal-content">
                 <div class="modal-header border-0">
@@ -177,8 +185,10 @@
                     <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
                 </div>
                 <div class="modal-body pt-0">
-                    <p class="mb-2">Are you sure you want to delete <strong id="delete-campaign-name">this campaign</strong>?</p>
-                    <p class="text-muted mb-0">This action cannot be undone. The campaign and its related data will be removed.</p>
+                    <p class="mb-2">Are you sure you want to delete <strong id="delete-campaign-name">this
+                            campaign</strong>?</p>
+                    <p class="text-muted mb-0">This action cannot be undone. The campaign and its related data will be
+                        removed.</p>
                 </div>
                 <div class="modal-footer border-0 pt-0">
                     <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
@@ -238,6 +248,7 @@
             CONDITION_REPLY: 'Replied?',
             CONDITION_CLICK: 'Clicked?',
             SMS: 'SMS',
+            CALL: 'Phone Call',
             WHATSAPP: 'WhatsApp',
         };
 
@@ -362,18 +373,38 @@
                 `Showing ${visibleCampaigns.length} of ${allCampaigns.length} campaigns.`;
 
             if (visibleCampaigns.length === 0) {
-                grid.innerHTML = `
-                    <div class="col-12">
-                        <div class="empty-state text-center">
-                           <i class="bi bi-megaphone display-6 text-muted" aria-hidden="true"></i>
-                            <h5 class="mt-3 mb-2">No campaigns found</h5>
+                if (allCampaigns.length > 0) {
+                    grid.innerHTML = `
+            <div class="col-12">
+                <div class="empty-state text-center">
+                    <i class="bi bi-search display-6 text-muted" aria-hidden="true"></i>
+                    <h5 class="mt-3 mb-2">No matching campaigns</h5>
+                    <p class="text-muted mb-3">Try changing your search or filters.</p>
+                    <button type="button" class="btn btn-outline-primary" id="clear-campaign-filters">
+                        Clear Search &amp; Filters
+                    </button>
+                </div>
+            </div>`;
 
-                            <p class="text-muted mb-3">Build your first outreach sequence!</p>
-                            <a href="/campaign-builder.html" class="btn btn-primary">
-                                <i class="bi bi-plus-lg me-1" aria-hidden="true"></i> Create Campaign
-                            </a>
-                        </div>
-                    </div>`;
+                    document.getElementById('clear-campaign-filters').addEventListener('click', () => {
+                        activeFilter = 'all';
+                        searchQuery = '';
+                        document.getElementById('campaign-search').value = '';
+                        renderApp();
+                    });
+                } else {
+                    grid.innerHTML = `
+            <div class="col-12">
+                <div class="empty-state text-center">
+                    <i class="bi bi-megaphone display-6 text-muted" aria-hidden="true"></i>
+                    <h5 class="mt-3 mb-2">No campaigns found</h5>
+                    <p class="text-muted mb-3">Build your first outreach sequence!</p>
+                    <a href="/campaign-builder.html" class="btn btn-primary">
+                        <i class="bi bi-plus-lg me-1" aria-hidden="true"></i> Create Campaign
+                    </a>
+                </div>
+            </div>`;
+                }
                 return;
             }
 
@@ -553,6 +584,39 @@
             allCampaigns = await res.json();
             renderApp();
         }
+        function renderCampaignLoadError() {
+            const grid = document.getElementById('campaigns-grid');
+
+            grid.setAttribute('aria-busy', 'false');
+            document.getElementById('campaign-results-status').textContent =
+                'Failed to load campaigns. Please try again.';
+
+            grid.innerHTML = `
+        <div class="col-12">
+            <div class="alert alert-danger mb-0">
+                <p class="mb-2">Failed to load campaigns.</p>
+                <button type="button" class="btn btn-sm btn-outline-danger" id="retry-load-campaigns">
+                    Retry
+                </button>
+            </div>
+        </div>`;
+
+            document.getElementById('retry-load-campaigns').addEventListener('click', async (event) => {
+                const button = event.currentTarget;
+                button.disabled = true;
+                button.textContent = 'Retrying...';
+
+                grid.setAttribute('aria-busy', 'true');
+                document.getElementById('campaign-results-status').textContent =
+                    'Loading campaigns...';
+
+                try {
+                    await loadCampaigns();
+                } catch (error) {
+                    renderCampaignLoadError();
+                }
+            });
+        }
 
         async function confirmDeleteCampaign() {
             if (!deleteCampaignId) return;
@@ -625,12 +689,7 @@
             try {
                 await loadCampaigns();
             } catch (error) {
-                document.getElementById('campaigns-grid').setAttribute('aria-busy', 'false');
-                document.getElementById('campaign-results-status').textContent = 'Failed to load campaigns. Please refresh.';
-                document.getElementById('campaigns-grid').innerHTML = `
-                    <div class="col-12">
-                        <div class="alert alert-danger mb-0">Failed to load campaigns. Please refresh.</div>
-                    </div>`;
+                renderCampaignLoadError();
             }
         });
     </script>
