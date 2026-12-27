@@ -1800,7 +1800,7 @@ class LeadExportCsvTests(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response['Content-Type'], 'text/csv; charset=utf-8')
-        self.assertEqual(response['Content-Disposition'], 'attachment; filename="leads.csv"')
+        self.assertEqual(response['Content-Disposition'], 'attachment; filename="Export Org_leads.csv"')
 
         rows = self._parse_csv(response)
         self.assertEqual(rows[0], self.expected_headers)
@@ -1823,6 +1823,37 @@ class LeadExportCsvTests(APITestCase):
 
         bob_row = by_email['bob@example.com']
         self.assertEqual(bob_row[7], 'Unsubscribed')
+
+    def test_export_filename_strips_header_and_path_characters(self):
+        self.client.force_authenticate(self.user)
+        for raw, expected in (
+            ('../Sales\\Team', 'SalesTeam_leads.csv'),
+            ('Sales"\r\nX-Injected: yes', 'SalesX-Injected yes_leads.csv'),
+            ('North\x01Region', 'NorthRegion_leads.csv'),
+        ):
+            with self.subTest(raw=raw):
+                self.org.name = raw
+                self.org.save(update_fields=['name'])
+                response = self.client.get(self.export_url)
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.assertEqual(response['Content-Disposition'], f'attachment; filename="{expected}"')
+                self.assertNotIn('X-Injected', response.headers)
+
+    def test_export_filename_falls_back_when_name_is_empty_after_sanitizing(self):
+        self.client.force_authenticate(self.user)
+        self.org.name = '../\\"' + '\r\n'
+        self.org.save(update_fields=['name'])
+        with patch('leads.views.timezone.now', return_value=timezone.now()) as now:
+            expected = now.return_value.strftime('%Y%m%d_%H%M%S')
+            response = self.client.get(self.export_url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response['Content-Disposition'], f'attachment; filename="leads_export_{expected}.csv"')
+
+    def test_export_filename_is_bounded_and_ascii(self):
+        from leads.views import _export_filename
+
+        self.assertEqual(_export_filename('A' * 300), 'A' * 120 + '_leads.csv')
+        self.assertEqual(_export_filename('Café Sales'), 'Caf Sales_leads.csv')
 
     def test_export_respects_filters(self):
         self.client.force_authenticate(self.user)
