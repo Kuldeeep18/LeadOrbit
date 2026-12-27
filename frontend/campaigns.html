@@ -260,6 +260,7 @@
         };
 
         let allCampaigns = [];
+        let campaignLoadFailed = false;
         let activeFilter = 'all';
         let searchQuery = '';
         let deleteCampaignId = null;
@@ -391,6 +392,7 @@
                         searchQuery = '';
                         document.getElementById('campaign-search').value = '';
                         renderApp();
+                        document.getElementById('campaign-search').focus();
                     });
                 } else {
                     grid.innerHTML = `
@@ -582,9 +584,11 @@
             const res = await fetchWithAuth('/campaigns/');
             if (!res.ok) throw new Error('Failed to load campaigns.');
             allCampaigns = await res.json();
+            campaignLoadFailed = false;
             renderApp();
         }
         function renderCampaignLoadError() {
+            campaignLoadFailed = true;
             const grid = document.getElementById('campaigns-grid');
 
             grid.setAttribute('aria-busy', 'false');
@@ -603,6 +607,7 @@
 
             document.getElementById('retry-load-campaigns').addEventListener('click', async (event) => {
                 const button = event.currentTarget;
+                const focusWasOnRetry = document.activeElement === button;
                 button.disabled = true;
                 button.textContent = 'Retrying...';
 
@@ -612,8 +617,16 @@
 
                 try {
                     await loadCampaigns();
+
+                    if (focusWasOnRetry && document.activeElement === document.body) {
+                        document.getElementById('campaign-search')?.focus();
+                    }
                 } catch (error) {
                     renderCampaignLoadError();
+
+                    if (focusWasOnRetry && document.activeElement === document.body) {
+                        document.getElementById('retry-load-campaigns')?.focus();
+                    }
                 }
             });
         }
@@ -661,6 +674,8 @@
         document.addEventListener('DOMContentLoaded', async () => {
             document.querySelectorAll('.filter-chip').forEach(button => {
                 button.addEventListener('click', () => {
+                    if (campaignLoadFailed) return;
+
                     activeFilter = button.dataset.filter;
                     renderApp();
                 });
@@ -668,6 +683,8 @@
 
             const searchInput = document.getElementById('campaign-search');
             searchInput.addEventListener('input', () => {
+                if (campaignLoadFailed) return;
+
                 searchQuery = searchInput.value || '';
                 renderCampaignGrid();
             });

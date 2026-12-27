@@ -261,6 +261,25 @@ test.describe('4. Campaigns list', () => {
     await expect(page.locator('#campaigns-grid')).toContainText('Spring Outreach');
     expect(attempts).toBe(2);
   });
+  test('search and filters do not hide retry after campaign load failure', async ({ page }) => {
+    await page.route('**/api/v1/campaigns/', route =>
+        route.fulfill({
+            status: 500,
+            contentType: 'application/json',
+            body: JSON.stringify({ detail: 'Temporary failure' }),
+        })
+    );
+
+    await page.goto('/campaigns.html');
+
+    await expect(page.locator('#retry-load-campaigns')).toBeVisible();
+
+    await page.locator('#campaign-search').fill('Spring');
+    await expect(page.locator('#retry-load-campaigns')).toBeVisible();
+
+    await page.locator('.filter-chip[data-filter="PAUSED"]').click();
+    await expect(page.locator('#retry-load-campaigns')).toBeVisible();
+});
 });
 
 test.describe('5. Campaign builder', () => {
