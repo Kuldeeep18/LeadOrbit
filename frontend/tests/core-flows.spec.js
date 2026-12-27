@@ -196,6 +196,90 @@ test.describe('4. Campaigns list', () => {
     await expect(page.locator('#campaigns-grid')).toContainText('Paused Renewal');
     await expect(page.locator('#campaigns-grid')).not.toContainText('Spring Outreach');
   });
+  test('CALL step preview displays Phone Call label', async ({ page }) => {
+    await page.route('**/api/v1/campaigns/', route => route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify([
+        {
+          id: 14,
+          name: 'Call Campaign',
+          status: 'ACTIVE',
+          enrolled_count: 1,
+          steps: [{ type: 'CALL' }],
+        },
+      ]),
+    }));
+
+    await page.goto('/campaigns.html');
+    await expect(page.locator('#campaigns-grid')).toContainText('Phone Call');
+    await expect(page.locator('#campaigns-grid')).not.toContainText('CALL');
+  });
+  test('filtered empty state can clear search and filters', async ({ page }) => {
+    await page.goto('/campaigns.html');
+
+    await page.locator('.filter-chip[data-filter="PAUSED"]').click();
+
+    await page.locator('#campaign-search').fill('Nonexistent Campaign');
+
+    await expect(page.locator('#campaigns-grid')).toContainText('No matching campaigns');
+    await expect(page.locator('#clear-campaign-filters')).toBeVisible();
+
+    await page.locator('#clear-campaign-filters').click();
+
+    await expect(page.locator('#campaign-search')).toHaveValue('');
+    await expect(page.locator('#campaigns-grid')).toContainText('Spring Outreach');
+    await expect(page.locator('#campaigns-grid')).toContainText('Winter Follow-up');
+    await expect(page.locator('#campaigns-grid')).toContainText('Paused Renewal');
+  });
+  test('campaign load error can be retried successfully', async ({ page }) => {
+    let attempts = 0;
+
+    await page.route('**/api/v1/campaigns/', async route => {
+      attempts += 1;
+
+      if (attempts === 1) {
+        return route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ detail: 'Temporary failure' }),
+        });
+      }
+
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(CAMPAIGNS),
+      });
+    });
+
+    await page.goto('/campaigns.html');
+
+    await expect(page.locator('#retry-load-campaigns')).toBeVisible();
+    await page.locator('#retry-load-campaigns').click();
+
+    await expect(page.locator('#campaigns-grid')).toContainText('Spring Outreach');
+    expect(attempts).toBe(2);
+  });
+  test('search and filters do not hide retry after campaign load failure', async ({ page }) => {
+    await page.route('**/api/v1/campaigns/', route =>
+        route.fulfill({
+            status: 500,
+            contentType: 'application/json',
+            body: JSON.stringify({ detail: 'Temporary failure' }),
+        })
+    );
+
+    await page.goto('/campaigns.html');
+
+    await expect(page.locator('#retry-load-campaigns')).toBeVisible();
+
+    await page.locator('#campaign-search').fill('Spring');
+    await expect(page.locator('#retry-load-campaigns')).toBeVisible();
+
+    await page.locator('.filter-chip[data-filter="PAUSED"]').click();
+    await expect(page.locator('#retry-load-campaigns')).toBeVisible();
+});
 });
 
 test.describe('5. Campaign builder', () => {
