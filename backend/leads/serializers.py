@@ -25,6 +25,9 @@ class TagSerializer(serializers.ModelSerializer):
     class Meta:
         model = Tag
         fields = ['id', 'name', 'color']
+        extra_kwargs = {
+            'color': {'trim_whitespace': False},
+        }
 
     def validate_name(self, value):
         value = value.strip()

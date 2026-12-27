@@ -1025,6 +1025,9 @@ class TagColorTests(APITestCase):
             'red',         # CSS-like text
             'rgb(0,0,0)',  # CSS-like text
             '',            # empty
+            '#6366f1\n',   # trailing newline
+            ' #6366f1',    # leading space
+            '#6366f1 ',    # trailing space
         ]
         for index, color in enumerate(invalid_colors):
             with self.subTest(color=color):
@@ -1048,6 +1051,9 @@ class TagColorTests(APITestCase):
             'red',         # CSS-like text
             'rgb(0,0,0)',  # CSS-like text
             '',            # empty
+            '#6366f1\n',   # trailing newline
+            ' #6366f1',    # leading space
+            '#6366f1 ',    # trailing space
         ]
         for color in invalid_colors:
             with self.subTest(color=color):
