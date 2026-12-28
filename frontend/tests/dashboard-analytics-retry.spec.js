@@ -10,6 +10,38 @@ test.beforeEach(async ({ page, mockApi }) => {
     await mockApi('**/api/v1/campaigns/', CAMPAIGNS);
 });
 
+test('KPI info tooltips are accessible on keyboard focus and remain available on hover', async ({ page }) => {
+    await page.goto('/dashboard.html');
+
+    const tooltips = [
+        ['total leads', 'The total number of lead contacts imported into your workspace.'],
+        ['active campaigns', 'Campaigns currently sending emails or processing sequence steps.'],
+        ['leads emailed', 'Leads that have received at least one campaign email.'],
+        ['reply rate', 'Percentage of contacted leads who replied to your outreach.'],
+    ];
+
+    await page.locator('#logout-btn').focus();
+    await page.keyboard.press('Tab');
+
+    for (const [label, text] of tooltips) {
+        const trigger = page.getByRole('button', { name: `More information about ${label}` });
+        await expect(trigger).toHaveAttribute('type', 'button');
+        await expect(trigger).toBeFocused();
+        const tooltip = page.getByRole('tooltip', { name: text });
+        await expect(tooltip).toBeVisible();
+        await expect(tooltip).toHaveText(text);
+        if (label !== 'reply rate') await page.keyboard.press('Tab');
+    }
+
+    const firstTrigger = page.getByRole('button', { name: 'More information about total leads' });
+    await page.evaluate(() => document.activeElement.blur());
+    await page.mouse.move(0, 0);
+    await firstTrigger.hover();
+    const hoverTooltip = page.getByRole('tooltip', { name: tooltips[0][1] });
+    await expect(hoverTooltip).toBeVisible();
+    await expect(hoverTooltip).toHaveText(tooltips[0][1]);
+});
+
 test('dashboard renders all activity events in order as safe text', async ({ page, mockApi }) => {
     const malicious = '<img src=x onerror="window.activityXss=true">';
     const time = '2026-01-01T10:00:00Z';
