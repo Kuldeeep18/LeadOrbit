@@ -1071,7 +1071,7 @@ def _refresh_send_claim(campaign_lead_id, claim_token, *, step_id=None, now=None
     return bool(updated)
 
 
-def _release_send_claim(campaign_lead_id, claim_token, **extra_updates):
+def _release_send_claim(campaign_lead_id, claim_token, *, expected_claimed_at=None, **extra_updates):
     """Release an in-flight send lease only if the row still holds ``claim_token``."""
     if not claim_token:
         return 0
@@ -1080,10 +1080,13 @@ def _release_send_claim(campaign_lead_id, claim_token, **extra_updates):
         'sending_claim_token': None,
         **extra_updates,
     }
-    return CampaignLead.objects.all_tenants().filter(
-        id=campaign_lead_id,
-        sending_claim_token=claim_token,
-    ).update(**updates)
+    filters = {
+        'id': campaign_lead_id,
+        'sending_claim_token': claim_token,
+    }
+    if expected_claimed_at is not None:
+        filters['sending_claimed_at'] = expected_claimed_at
+    return CampaignLead.objects.all_tenants().filter(**filters).update(**updates)
 
 
 def _start_of_next_day(now=None):
@@ -1232,7 +1235,6 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                     f"on step {step.step_order}; aborting duplicate send."
                 )
                 _release_campaign_send(organization, account, quota_now.date())
-                active_claim_token = None
                 return
 
             if account:
@@ -1430,7 +1432,11 @@ def process_active_leads_once(now=None, time_budget_seconds=None, campaign_id=No
                             claim_token=claim_token,
                         )
                     except Exception:
-                        _release_send_claim(clead.id, claim_token)
+                        _release_send_claim(
+                            clead.id,
+                            claim_token,
+                            expected_claimed_at=now,
+                        )
                         raise
                     lead_processed = True
                     break
