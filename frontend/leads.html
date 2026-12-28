@@ -811,6 +811,17 @@
                 : '0.0';
             document.getElementById('avg-score').textContent = avgScore;
         }
+        function formatValidationMessages(value) {
+            if (Array.isArray(value)) {
+                return value.map(formatValidationMessages).filter(Boolean).join(' ');
+            }
+
+            if (value && typeof value === 'object') {
+                return Object.values(value).map(formatValidationMessages).filter(Boolean).join(' ');
+            }
+
+            return String(value ?? '').trim();
+        }
 
         const leadFormFields = [
             { name: 'email', id: 'lead-email', label: 'Email' },
@@ -822,13 +833,49 @@
             { name: 'tag_ids', id: 'lead-tags', label: 'Tags' },
         ];
 
+        let leadFormSummaryEntries = [];
+        function renderLeadFormErrorSummary() {
+            const summary = document.getElementById('lead-form-error');
+            const messages = leadFormSummaryEntries.map(entry => entry.message);
+
+            if (!messages.length) {
+                summary.textContent = '';
+                summary.classList.add('d-none');
+                return;
+            }
+
+            summary.textContent = messages.join(' ');
+            summary.classList.remove('d-none');
+        }
+
+        function clearLeadFieldError(field) {
+            const input = document.getElementById(field.id);
+            const error = document.getElementById(`${field.id}-error`);
+
+            input.classList.remove('is-invalid');
+            input.setAttribute('aria-invalid', 'false');
+            error.textContent = '';
+            error.classList.remove('d-block');
+
+            // Remove only this field's message; preserve other errors.
+            leadFormSummaryEntries = leadFormSummaryEntries.filter(
+                entry => entry.fieldId !== field.id
+            );
+
+            renderLeadFormErrorSummary();
+        }
+
         function clearLeadFormErrors() {
+            leadFormSummaryEntries = [];
+
             const summary = document.getElementById('lead-form-error');
             summary.classList.add('d-none');
             summary.textContent = '';
+
             leadFormFields.forEach(field => {
                 const input = document.getElementById(field.id);
                 const error = document.getElementById(`${field.id}-error`);
+
                 input.classList.remove('is-invalid');
                 input.setAttribute('aria-invalid', 'false');
                 error.textContent = '';
@@ -836,44 +883,49 @@
             });
         }
 
-        function formatValidationMessages(value) {
-            if (Array.isArray(value)) {
-                return value.map(formatValidationMessages).filter(Boolean).join(' ');
-            }
-            if (value && typeof value === 'object') {
-                return Object.values(value).map(formatValidationMessages).filter(Boolean).join(' ');
-            }
-            return String(value ?? '').trim();
-        }
-
         function showLeadFormErrors(payload) {
             clearLeadFormErrors();
-            const summaryMessages = [];
-            const fieldsByName = new Map(leadFormFields.map(field => [field.name, field]));
+
+            const fieldsByName = new Map(
+                leadFormFields.map(field => [field.name, field])
+            );
 
             Object.entries(payload || {}).forEach(([name, value]) => {
                 const message = formatValidationMessages(value);
                 if (!message) return;
 
                 const field = fieldsByName.get(name);
+
                 if (field) {
                     const input = document.getElementById(field.id);
                     const error = document.getElementById(`${field.id}-error`);
+
                     input.classList.add('is-invalid');
                     input.setAttribute('aria-invalid', 'true');
                     error.textContent = message;
                     error.classList.add('d-block');
-                    summaryMessages.push(`${field.label}: ${message}`);
+
+                    leadFormSummaryEntries.push({
+                        fieldId: field.id,
+                        message: `${field.label}: ${message}`
+                    });
                 } else {
-                    summaryMessages.push(message);
+                    // Preserve form-level and unrelated API errors.
+                    leadFormSummaryEntries.push({
+                        fieldId: null,
+                        message
+                    });
                 }
             });
 
-            const summary = document.getElementById('lead-form-error');
-            summary.textContent = summaryMessages.length
-                ? summaryMessages.join(' ')
-                : 'The lead could not be saved. Please review the details and try again.';
-            summary.classList.remove('d-none');
+            if (!leadFormSummaryEntries.length) {
+                leadFormSummaryEntries.push({
+                    fieldId: null,
+                    message: 'The lead could not be saved. Please review the details and try again.'
+                });
+            }
+
+            renderLeadFormErrorSummary();
         }
 
         async function readApiError(response) {
@@ -1503,7 +1555,25 @@
 
             document.getElementById('add-lead-btn').addEventListener('click', event => openLeadModal(null, event.currentTarget));
             document.getElementById('export-csv-btn').addEventListener('click', exportLeadsCsv);
-            document.getElementById('lead-form').addEventListener('submit', submitLeadForm);
+                        const leadForm = document.getElementById('lead-form');
+
+            leadForm.addEventListener('input', event => {
+                const field = leadFormFields.find(item => item.id === event.target.id);
+
+                if (field) {
+                    clearLeadFieldError(field);
+                }
+            });
+
+            leadForm.addEventListener('change', event => {
+                const field = leadFormFields.find(item => item.id === event.target.id);
+
+                if (field) {
+                    clearLeadFieldError(field);
+                }
+            });
+
+            leadForm.addEventListener('submit', submitLeadForm);
             document.getElementById('confirm-delete-lead-btn').addEventListener('click', confirmDeleteLead);
             document.getElementById('retry-lead-mutation-refresh-btn').addEventListener('click', retryLeadMutationRefresh);
             document.getElementById('retry-lead-tags-btn').addEventListener('click', loadTags);

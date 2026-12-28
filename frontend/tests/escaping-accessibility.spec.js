@@ -262,6 +262,23 @@ test('lead form announces save pending and validation failure without injecting 
     release();
     await expect(page.locator('#lead-save-status')).toHaveText('Lead was not saved.');
     await expect(page.locator('#lead-form-error')).toContainText(markup);
+
+    // Verify the invalid email field is accessible.
+    const emailInput = page.locator('#lead-email');
+    const emailError = page.locator('#lead-email-error');
+
+    await expect(emailInput).toHaveAttribute('aria-invalid', 'true');
+    await expect(emailInput).toHaveAttribute('aria-describedby', 'lead-email-error');
+    await expect(emailError).toHaveText(markup);
+
+    // Correct the email and verify the invalid state is cleared.
+    await emailInput.fill('corrected@example.test');
+
+    await expect(emailInput).toHaveAttribute('aria-invalid', 'false');
+    await expect(emailInput).not.toHaveClass(/is-invalid/);
+    await expect(emailError).toBeEmpty();
+    await expect(page.locator('#lead-form-error')).toBeHidden();
+
     await expectNoInjectedMarkup(page);
 });
 
