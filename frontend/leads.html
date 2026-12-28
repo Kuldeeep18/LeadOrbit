@@ -822,7 +822,7 @@
             { name: 'tag_ids', id: 'lead-tags', label: 'Tags' },
         ];
 
-                    function clearLeadFieldError(field) {
+            function clearLeadFieldError(field) {
             const input = document.getElementById(field.id);
             const error = document.getElementById(`${field.id}-error`);
             const summary = document.getElementById('lead-form-error');
@@ -1512,7 +1512,7 @@
 
             document.getElementById('add-lead-btn').addEventListener('click', event => openLeadModal(null, event.currentTarget));
             document.getElementById('export-csv-btn').addEventListener('click', exportLeadsCsv);
-                       const leadForm = document.getElementById('lead-form');
+                        const leadForm = document.getElementById('lead-form');
 
             leadForm.addEventListener('input', event => {
                 const field = leadFormFields.find(item => item.id === event.target.id);
