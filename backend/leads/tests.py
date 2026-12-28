@@ -856,6 +856,8 @@ class LeadIsolationAPITests(APITestCase):
     def test_delete_all_ignores_list_filters_and_reports_lead_count(self):
         tagged = Lead.objects.filter(organization=self.org_a).first()
         self.assertIsNotNone(tagged)
+        tag = _make_tag(self.org_a, 'Cascade')
+        LeadTag.objects.create(lead=tagged, tag=tag, organization=self.org_a)
         org_lead_count = Lead.objects.filter(organization=self.org_a).count()
 
         self.client.force_authenticate(self.user_a)
