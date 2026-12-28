@@ -117,11 +117,11 @@
                         <div class="glass-card p-4">
                             <div class="section-title"><i class="bi bi-person-circle me-2 text-primary" aria-hidden="true"></i>Profile</div>
                             <div class="mb-3">
-                                <label class="form-label small text-muted fw-semibold">Email</label>
+                                <label class="form-label small text-muted fw-semibold" for="profile-email">Email</label>
                                 <input type="email" class="form-control" id="profile-email" disabled>
                             </div>
                             <div class="mb-3">
-                                <label class="form-label small text-muted fw-semibold">Role</label>
+                                <label class="form-label small text-muted fw-semibold" for="profile-role">Role</label>
                                 <input type="text" class="form-control" id="profile-role" disabled>
                             </div>
                             <div class="mb-3">
@@ -146,11 +146,11 @@
                         <div class="glass-card p-4">
                             <div class="section-title"><i class="bi bi-building me-2 text-primary" aria-hidden="true"></i>Organization</div>
                             <div class="mb-3">
-                                <label class="form-label small text-muted fw-semibold">Organization Name</label>
+                                <label class="form-label small text-muted fw-semibold" for="org-name">Organization Name</label>
                                 <input type="text" class="form-control" id="org-name" placeholder="Your Company">
                             </div>
                             <div class="mb-3">
-                                <label class="form-label small text-muted fw-semibold">Organization ID</label>
+                                <label class="form-label small text-muted fw-semibold" for="org-id">Organization ID</label>
                                 <div class="input-group">
                                     <input type="text" class="form-control" id="org-id" disabled>
                                     <button class="btn btn-outline-secondary" id="copy-org-id-btn" aria-label="Copy organization ID">
@@ -159,7 +159,7 @@
                                 </div>
                             </div>
                             <div class="mb-3">
-                                <label class="form-label small text-muted fw-semibold">Gemini API Key</label>
+                                <label class="form-label small text-muted fw-semibold" for="gemini-api-key">Gemini API Key</label>
                                 <input type="password" class="form-control" id="gemini-api-key" placeholder="Enter your Gemini API Key" autocomplete="off">
                                 <div id="gemini-key-status" class="form-text">No Gemini API key saved.</div>
                                 <button type="button" class="btn btn-outline-danger btn-sm mt-2 d-none" id="clear-gemini-key-btn">Clear Key</button>
@@ -268,23 +268,23 @@
                                 </div>
                                 <div class="row g-3">
                                     <div class="col-12">
-                                        <label class="form-label small text-muted fw-semibold">From Email</label>
+                                        <label class="form-label small text-muted fw-semibold" for="custom-email-address">From Email</label>
                                         <input type="email" class="form-control" id="custom-email-address" placeholder="sender@yourdomain.com">
                                     </div>
                                     <div class="col-md-6">
-                                        <label class="form-label small text-muted fw-semibold">SMTP Host</label>
+                                        <label class="form-label small text-muted fw-semibold" for="custom-smtp-host">SMTP Host</label>
                                         <input type="text" class="form-control" id="custom-smtp-host" placeholder="smtp.yourdomain.com">
                                     </div>
                                     <div class="col-md-3">
-                                        <label class="form-label small text-muted fw-semibold">SMTP Port</label>
+                                        <label class="form-label small text-muted fw-semibold" for="custom-smtp-port">SMTP Port</label>
                                         <input type="number" class="form-control" id="custom-smtp-port" value="587" min="1">
                                     </div>
                                     <div class="col-md-3">
-                                        <label class="form-label small text-muted fw-semibold">SMTP Username</label>
+                                        <label class="form-label small text-muted fw-semibold" for="custom-smtp-username">SMTP Username</label>
                                         <input type="text" class="form-control" id="custom-smtp-username" placeholder="Optional">
                                     </div>
                                     <div class="col-md-6">
-                                        <label class="form-label small text-muted fw-semibold">SMTP Password</label>
+                                        <label class="form-label small text-muted fw-semibold" for="custom-smtp-password">SMTP Password</label>
                                         <input type="password" class="form-control" id="custom-smtp-password" placeholder="App password or mailbox password">
                                     </div>
                                     <div class="col-md-3">
@@ -300,19 +300,19 @@
                                         </div>
                                     </div>
                                     <div class="col-md-6">
-                                        <label class="form-label small text-muted fw-semibold">IMAP Host</label>
+                                        <label class="form-label small text-muted fw-semibold" for="custom-imap-host">IMAP Host</label>
                                         <input type="text" class="form-control" id="custom-imap-host" placeholder="imap.yourdomain.com">
                                     </div>
                                     <div class="col-md-3">
-                                        <label class="form-label small text-muted fw-semibold">IMAP Port</label>
+                                        <label class="form-label small text-muted fw-semibold" for="custom-imap-port">IMAP Port</label>
                                         <input type="number" class="form-control" id="custom-imap-port" value="993" min="1">
                                     </div>
                                     <div class="col-md-3">
-                                        <label class="form-label small text-muted fw-semibold">IMAP Username</label>
+                                        <label class="form-label small text-muted fw-semibold" for="custom-imap-username">IMAP Username</label>
                                         <input type="text" class="form-control" id="custom-imap-username" placeholder="Optional">
                                     </div>
                                     <div class="col-md-6">
-                                        <label class="form-label small text-muted fw-semibold">IMAP Password</label>
+                                        <label class="form-label small text-muted fw-semibold" for="custom-imap-password">IMAP Password</label>
                                         <input type="password" class="form-control" id="custom-imap-password" placeholder="Mailbox password">
                                     </div>
                                     <div class="col-md-6">
