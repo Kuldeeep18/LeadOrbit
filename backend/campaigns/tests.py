@@ -5612,3 +5612,88 @@ class SendEmailStepClaimLockRaceTests(APITestCase):
         self.assertIsNotNone(clead.next_execution_time)
         self.assertGreater(clead.next_execution_time, timezone.now())
 
+    @override_settings(CELERY_TASK_ALWAYS_EAGER=False)
+    def test_dispatch_token_is_single_use_across_duplicate_worker_deliveries(self):
+        campaign, step, clead = self._create_enrolled_email_lead('dup-delivery@claim.test')
+        with patch('campaigns.tasks.send_email_step.delay') as mocked_delay:
+            self.assertEqual(process_active_leads_once(campaign_id=campaign.id), 1)
+        dispatch_token = mocked_delay.call_args.kwargs['claim_token']
+
+        nested_ran = {'done': False}
+
+        def slow_personalize(subject, body, lead):
+            if not nested_ran['done']:
+                nested_ran['done'] = True
+                # Simulate Celery redelivering the exact same queued task concurrently.
+                send_email_step(str(clead.id), str(step.id), claim_token=dispatch_token)
+            return subject, body
+
+        with patch('campaigns.tasks.personalize_email', side_effect=slow_personalize), \
+             patch('campaigns.tasks.send_gmail', return_value='msg-single-use') as mock_send:
+            send_email_step(str(clead.id), str(step.id), claim_token=dispatch_token)
+
+        mock_send.assert_called_once()
+
+    @override_settings(CELERY_TASK_ALWAYS_EAGER=False)
+    def test_delayed_queued_task_remains_executable_after_lease_recovery(self):
+        from campaigns.tasks import SEND_CLAIM_LEASE_SECONDS
+
+        campaign, step, clead = self._create_enrolled_email_lead('delayed-queue@claim.test')
+        t0 = timezone.now()
+        with patch('campaigns.tasks.send_email_step.delay') as mocked_delay:
+            self.assertEqual(process_active_leads_once(now=t0, campaign_id=campaign.id), 1)
+            original_token = mocked_delay.call_args.kwargs['claim_token']
+
+            # Queue lags past the lease TTL; scheduler re-dispatches with stable per-step token.
+            t1 = t0 + timedelta(seconds=SEND_CLAIM_LEASE_SECONDS + 15)
+            self.assertEqual(process_active_leads_once(now=t1, campaign_id=campaign.id), 1)
+            recovery_token = mocked_delay.call_args.kwargs['claim_token']
+
+        self.assertEqual(original_token, recovery_token)
+
+        # Original delayed task reaches a worker first -> executes and sends once.
+        with patch('campaigns.tasks.send_gmail', return_value='msg-delayed-ok') as mock_send:
+            send_email_step(str(clead.id), str(step.id), claim_token=original_token)
+            # Recovery duplicate arrives later -> rejected cleanly.
+            send_email_step(str(clead.id), str(step.id), claim_token=recovery_token)
+        mock_send.assert_called_once()
+
+    def test_expired_worker_aborts_before_provider_after_lease_takeover(self):
+        _, step, clead = self._create_enrolled_email_lead('takeover@claim.test')
+
+        def slow_personalize_with_takeover(subject, body, lead):
+            # Another worker took over the lease while personalization was slow.
+            CampaignLead.objects.all_tenants().filter(pk=clead.pk).update(
+                sending_claimed_at=timezone.now(),
+                sending_claim_token='run:replacement-worker-token',
+            )
+            return subject, body
+
+        with patch('campaigns.tasks.personalize_email', side_effect=slow_personalize_with_takeover), \
+             patch('campaigns.tasks.send_gmail', return_value='msg-should-not-send') as mock_send:
+            send_email_step(str(clead.id), str(step.id))
+
+        mock_send.assert_not_called()
+        clead.refresh_from_db()
+        # Replacement worker's claim must remain untouched.
+        self.assertEqual(clead.sending_claim_token, 'run:replacement-worker-token')
+        self.assertEqual(clead.status, 'ACTIVE')
+
+    def test_post_send_db_write_failure_retains_claim_to_prevent_immediate_resend(self):
+        campaign, step, clead = self._create_enrolled_email_lead('post-write-fail@claim.test')
+
+        with patch('campaigns.tasks.send_gmail', return_value='msg-accepted') as mock_send, \
+             patch('campaigns.tasks._advance_to_next_step', side_effect=RuntimeError('db write failed')):
+            send_email_step(str(clead.id), str(step.id))
+            mock_send.assert_called_once()
+
+            clead.refresh_from_db()
+            self.assertIsNotNone(clead.sending_claimed_at)
+            self.assertIsNotNone(clead.sending_claim_token)
+
+            # Immediate next scheduler tick must NOT resend the already-accepted step.
+            processed = process_active_leads_once(campaign_id=campaign.id)
+            self.assertEqual(processed, 0)
+            mock_send.assert_called_once()
+
+

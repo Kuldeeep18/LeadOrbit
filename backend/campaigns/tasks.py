@@ -976,6 +976,40 @@ def _has_active_send_claim(clead, now=None):
     return clead.sending_claimed_at > _send_claim_expiry_cutoff(now)
 
 
+def _queued_claim_token_for_step(step_id):
+    return f"queued:{step_id}"
+
+
+def _new_execution_claim_token():
+    return f"run:{uuid.uuid4().hex}"
+
+
+def _claim_campaign_lead_for_dispatch(campaign_lead_id, step_id, *, now=None):
+    """Atomically claim a CampaignLead for queued dispatch using a stable per-step token.
+
+    Using a stable ``queued:<step_id>`` token allows lease recovery under high
+    queue latency to refresh the lease without invalidating already-queued work
+    that is closest to executing.
+    """
+    now = now or timezone.now()
+    stale_cutoff = _send_claim_expiry_cutoff(now)
+    dispatch_token = _queued_claim_token_for_step(step_id)
+    updated = (
+        CampaignLead.objects.all_tenants()
+        .filter(
+            id=campaign_lead_id,
+            current_step_id=step_id,
+            status__in=['ENROLLED', 'ACTIVE'],
+            next_execution_time__isnull=False,
+            next_execution_time__lte=now,
+        )
+        .filter(Q(sending_claimed_at__isnull=True) | Q(sending_claimed_at__lte=stale_cutoff))
+        .filter(Exists(Campaign.objects.all_tenants().filter(pk=OuterRef('campaign_id'), status='ACTIVE')))
+        .update(sending_claimed_at=now, sending_claim_token=dispatch_token)
+    )
+    return dispatch_token if updated else None
+
+
 def _claim_campaign_lead_for_send(
     campaign_lead_id,
     step_id,
@@ -984,11 +1018,12 @@ def _claim_campaign_lead_for_send(
     is_manual=False,
     expected_token=None,
 ):
-    """Atomically acquire or verify an in-flight sending lease on a CampaignLead.
+    """Atomically acquire a single-use running execution lease on a CampaignLead.
 
-    When ``expected_token`` is provided (e.g. claimed at dispatch time in
-    non-eager Celery mode), verifies the lead still holds that exact token and
-    refreshes ``sending_claimed_at``. Otherwise acquires a fresh lease only when
+    When ``expected_token`` is provided (e.g. a ``queued:<step_id>`` dispatch
+    token), atomically consumes it by rotating ``sending_claim_token`` to a
+    fresh ``run:<uuid>`` execution token so duplicate deliveries cannot both
+    proceed. Otherwise acquires a fresh ``run:<uuid>`` lease only when
     unclaimed or when the previous lease has expired.
     """
     now = now or timezone.now()
@@ -1006,14 +1041,34 @@ def _claim_campaign_lead_for_send(
     )
     if expected_token is not None:
         qs = qs.filter(sending_claim_token=expected_token)
-        token = expected_token
     else:
         stale_cutoff = _send_claim_expiry_cutoff(now)
         qs = qs.filter(Q(sending_claimed_at__isnull=True) | Q(sending_claimed_at__lte=stale_cutoff))
-        token = uuid.uuid4().hex
 
-    updated = qs.update(sending_claimed_at=now, sending_claim_token=token)
-    return token if updated else None
+    execution_token = _new_execution_claim_token()
+    updated = qs.update(sending_claimed_at=now, sending_claim_token=execution_token)
+    return execution_token if updated else None
+
+
+def _refresh_send_claim(campaign_lead_id, claim_token, *, step_id=None, now=None):
+    """Verify the worker still owns ``claim_token`` and refresh its lease timestamp."""
+    if not claim_token:
+        return False
+    now = now or timezone.now()
+    filters = {
+        'id': campaign_lead_id,
+        'sending_claim_token': claim_token,
+        'status__in': ['ENROLLED', 'ACTIVE'],
+    }
+    if step_id is not None:
+        filters['current_step_id'] = step_id
+    updated = (
+        CampaignLead.objects.all_tenants()
+        .filter(**filters)
+        .filter(Exists(Campaign.objects.all_tenants().filter(pk=OuterRef('campaign_id'), status='ACTIVE')))
+        .update(sending_claimed_at=now)
+    )
+    return bool(updated)
 
 
 def _release_send_claim(campaign_lead_id, claim_token, **extra_updates):
@@ -1043,6 +1098,7 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
     """
     active_claim_token = None
     keep_claim_for_retry = False
+    provider_accepted = False
     try:
         clead = CampaignLead.objects.all_tenants().select_related('lead', 'campaign__connected_account').get(id=campaign_lead_id)
         step = SequenceStep.objects.all_tenants().get(id=step_id)
@@ -1124,9 +1180,9 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                 raise self.retry(countdown=min(window, 10), queue=target_queue)
             return
 
-        # Atomic guard: acquire or verify an explicit in-flight lease without
-        # nullifying next_execution_time, so overlapping scheduler ticks cannot
-        # treat an in-flight lead as uninitialized and re-dispatch it.
+        # Atomic guard: consume any dispatch token (rotating to a single-use
+        # run:<uuid> execution token) or acquire a fresh execution lease
+        # without nullifying next_execution_time.
         claimed_token = _claim_campaign_lead_for_send(
             campaign_lead_id,
             step_id,
@@ -1167,6 +1223,18 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
             if _campaign_tracking_enabled(clead.campaign, 'track_opens'):
                 body = inject_open_tracking_pixel(body, campaign_lead_id, step_id, organization=clead.organization)
 
+            # Re-verify and extend lease right before calling the external provider
+            # so a worker whose lease expired during slow AI personalization never
+            # sends after another worker has taken over.
+            if not _refresh_send_claim(clead.id, active_claim_token, step_id=step.id):
+                logger.warning(
+                    f"Lost sending lease before provider dispatch for {clead.lead.email} "
+                    f"on step {step.step_order}; aborting duplicate send."
+                )
+                _release_campaign_send(organization, account, quota_now.date())
+                active_claim_token = None
+                return
+
             if account:
                 history = clead.message_ids()
                 if account.provider == 'GOOGLE':
@@ -1183,6 +1251,7 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                         references=clead.gmail_references,
                         return_metadata=True,
                     )
+                    provider_accepted = True
                     # Older adapters and existing test doubles return only the API ID.
                     if isinstance(result, dict):
                         message_id = result['id']
@@ -1202,10 +1271,12 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                         unsubscribe_url=build_unsubscribe_url(clead.lead),
                         references=history,
                     )
+                    provider_accepted = True
                     logger.info(f"SMTP SENT to {clead.lead.email} | msg_id={message_id}")
                 else:
                     raise RuntimeError(f"Unsupported email provider: {account.provider}")
             else:
+                provider_accepted = True
                 logger.info(f"Mock SENDING EMAIL to {clead.lead.email} | Subject: {subject}")
         except Exception as send_err:
             logger.error(f"Email send failed for {clead.lead.email}: {send_err}")
@@ -1214,6 +1285,20 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                 clead.id,
                 active_claim_token,
                 next_execution_time=timezone.now() + timedelta(minutes=15),
+            )
+            active_claim_token = None
+            return
+
+        # Conditional finalization: only mutate lead state and advance step if
+        # this worker still owns the execution token, preventing an expired
+        # worker from clearing a replacement worker's claim.
+        if not CampaignLead.objects.all_tenants().filter(
+            pk=clead.id,
+            sending_claim_token=active_claim_token,
+        ).exists():
+            logger.warning(
+                f"Skipping post-send finalization for {clead.lead.email} on step {step.step_order}; "
+                f"sending lease was taken over."
             )
             active_claim_token = None
             return
@@ -1236,7 +1321,10 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
             raise
         logger.error(f"Failed to send email step: {e}")
     finally:
-        if active_claim_token and not keep_claim_for_retry:
+        # Never release the claim if the provider already accepted the email
+        # and a post-send DB write failed; doing so would cause the next
+        # scheduler tick to resend the same step immediately.
+        if active_claim_token and not keep_claim_for_retry and not provider_accepted:
             _release_send_claim(campaign_lead_id, active_claim_token)
 
 
@@ -1328,7 +1416,7 @@ def process_active_leads_once(now=None, time_budget_seconds=None, campaign_id=No
                 prev_step_id = clead.current_step_id
                 prev_next_time = clead.next_execution_time
                 if not eager_mode:
-                    claim_token = _claim_campaign_lead_for_send(
+                    claim_token = _claim_campaign_lead_for_dispatch(
                         clead.id,
                         clead.current_step_id,
                         now=now,
