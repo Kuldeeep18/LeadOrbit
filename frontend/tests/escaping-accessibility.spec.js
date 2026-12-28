@@ -261,7 +261,7 @@ test('lead form announces save pending and validation failure without injecting 
     await expect(page.locator('#lead-save-status')).toHaveText('Saving lead…');
     release();
     await expect(page.locator('#lead-save-status')).toHaveText('Lead was not saved.');
-       await expect(page.locator('#lead-form-error')).toContainText(markup);
+           await expect(page.locator('#lead-form-error')).toContainText(markup);
 
     // Verify the invalid email field is accessible.
     const emailInput = page.locator('#lead-email');
