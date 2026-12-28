@@ -990,6 +990,81 @@ class TagColorTests(APITestCase):
         names = {t['name'] for t in resp.data}
         self.assertNotIn('Hidden Tag', names)
 
+    def test_create_tag_accepts_valid_hex_colors(self):
+        self.client.force_authenticate(self.user)
+        for index, color in enumerate(['#ef4444', '#6366F1']):
+            with self.subTest(color=color):
+                resp = self.client.post(
+                    '/api/v1/tags/',
+                    {'name': f'Valid Color {index}', 'color': color},
+                    format='json',
+                )
+                self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+                self.assertEqual(resp.data['color'], color)
+
+    def test_update_tag_accepts_valid_hex_colors(self):
+        tag = _make_tag(self.org, 'Update Valid Color', color='#000000')
+        self.client.force_authenticate(self.user)
+        for color in ['#ef4444', '#6366F1']:
+            with self.subTest(color=color):
+                resp = self.client.patch(
+                    f'/api/v1/tags/{tag.id}/', {'color': color}, format='json'
+                )
+                self.assertEqual(resp.status_code, status.HTTP_200_OK)
+                self.assertEqual(resp.data['color'], color)
+                tag.refresh_from_db()
+                self.assertEqual(tag.color, color)
+
+    def test_create_tag_rejects_invalid_colors(self):
+        self.client.force_authenticate(self.user)
+        invalid_colors = [
+            'ef4444',      # missing #
+            '#fff',        # 3-digit
+            '#12345',      # 5-digit
+            '#zzzzzz',     # non-hex
+            'red',         # CSS-like text
+            'rgb(0,0,0)',  # CSS-like text
+            '',            # empty
+            '#6366f1\n',   # trailing newline
+            ' #6366f1',    # leading space
+            '#6366f1 ',    # trailing space
+        ]
+        for index, color in enumerate(invalid_colors):
+            with self.subTest(color=color):
+                resp = self.client.post(
+                    '/api/v1/tags/',
+                    {'name': f'Invalid Color {index}', 'color': color},
+                    format='json',
+                )
+                self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('color', resp.data)
+        self.assertEqual(Tag.objects.filter(organization=self.org).count(), 0)
+
+    def test_update_tag_rejects_invalid_colors(self):
+        tag = _make_tag(self.org, 'Keep Color', color='#6366f1')
+        self.client.force_authenticate(self.user)
+        invalid_colors = [
+            'ef4444',      # missing #
+            '#fff',        # 3-digit
+            '#12345',      # 5-digit
+            '#zzzzzz',     # non-hex
+            'red',         # CSS-like text
+            'rgb(0,0,0)',  # CSS-like text
+            '',            # empty
+            '#6366f1\n',   # trailing newline
+            ' #6366f1',    # leading space
+            '#6366f1 ',    # trailing space
+        ]
+        for color in invalid_colors:
+            with self.subTest(color=color):
+                resp = self.client.patch(
+                    f'/api/v1/tags/{tag.id}/', {'color': color}, format='json'
+                )
+                self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('color', resp.data)
+                tag.refresh_from_db()
+                self.assertEqual(tag.color, '#6366f1')
+
 
 class LeadTagAssignTests(APITestCase):
     """POST /api/v1/leads/{id}/tags/ should reconcile the lead's tag set."""
