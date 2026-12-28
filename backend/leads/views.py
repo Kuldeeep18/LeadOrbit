@@ -175,12 +175,14 @@ class LeadViewSet(viewsets.ModelViewSet):
                 | Q(lead_tags__tag__name__icontains=search)
             )
 
-        ordering = params.get('ordering')
-        if ordering is not None:
+        ordering = (params.get('ordering') or '').strip()
+        if ordering:
             field = ordering[1:] if ordering.startswith('-') else ordering
             if field not in LEAD_ORDERING_FIELDS:
                 raise ValidationError({'ordering': 'Unsupported ordering field.'})
             qs = qs.order_by(ordering, 'pk')
+        else:
+            qs = qs.order_by('-created_at', 'pk')
 
         return qs.distinct()
 
@@ -234,7 +236,8 @@ class LeadViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['delete'], url_path='delete-all')
     def delete_all(self, request):
-        deleted_count, _ = self.get_queryset().delete()
+        _, deleted = Lead.objects.filter(organization=request.user.organization).delete()
+        deleted_count = deleted.get(Lead._meta.label, 0)
         return Response(
             {"message": f"Successfully deleted {deleted_count} leads."},
             status=status.HTTP_200_OK,
