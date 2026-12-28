@@ -1247,3 +1247,58 @@ class AccountDeactivationTests(APITestCase):
 
         res_after = self.client.get('/api/v1/auth/me/')
         self.assertEqual(res_after.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def _promote_user_to_admin(self):
+        self.user.role = User.ROLE_ADMIN
+        self.user.is_email_verified = True
+        self.user.save(update_fields=['role', 'is_email_verified'])
+
+    def _deactivate_user(self):
+        self.client.force_authenticate(self.user)
+        return self.client.delete(
+            '/api/v1/auth/account/', {'email': self.user.email}, format='json'
+        )
+
+    def test_last_active_verified_admin_cannot_deactivate_with_active_members(self):
+        self._promote_user_to_admin()
+        User.objects.create_user(
+            email='unverified-admin@example.com', organization=self.organization,
+            role=User.ROLE_ADMIN, is_email_verified=False,
+        )
+        User.objects.create_user(
+            email='inactive-admin@example.com', organization=self.organization,
+            role=User.ROLE_ADMIN, is_email_verified=True, is_active=False,
+        )
+        response = self._deactivate_user()
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('last active admin', response.data['detail'])
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.is_active)
+        self.assertIsNone(self.user.deletion_scheduled_at)
+
+    def test_admin_can_deactivate_when_another_active_verified_admin_remains(self):
+        self._promote_user_to_admin()
+        self.other_user.role = User.ROLE_ADMIN
+        self.other_user.is_email_verified = True
+        self.other_user.save(update_fields=['role', 'is_email_verified'])
+        response = self._deactivate_user()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.user.refresh_from_db()
+        self.assertFalse(self.user.is_active)
+
+    def test_solo_admin_can_deactivate(self):
+        self._promote_user_to_admin()
+        self.other_user.delete()
+        response = self._deactivate_user()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.user.refresh_from_db()
+        self.assertFalse(self.user.is_active)
+
+    def test_last_admin_can_deactivate_when_other_members_are_inactive(self):
+        self._promote_user_to_admin()
+        self.other_user.is_active = False
+        self.other_user.save(update_fields=['is_active'])
+        response = self._deactivate_user()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.user.refresh_from_db()
+        self.assertFalse(self.user.is_active)
