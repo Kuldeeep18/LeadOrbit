@@ -163,6 +163,12 @@ def verify_oauth_tokens_health():
                 raise ValueError("OAuth refresh token is missing")
             _build_service(account).users().getProfile(userId="me").execute()
         except Exception as exc:
+            expected_snapshot = {
+                **snapshot,
+                "access_token": account.access_token,
+                "refresh_token": account.refresh_token,
+                "token_expiry": account.token_expiry,
+            }
             disconnected += 1
             # Do not log exception text: provider errors can contain request
             # details. Never log access or refresh token values.
@@ -173,46 +179,74 @@ def verify_oauth_tokens_health():
                 type(exc).__name__,
             )
             if snapshot["oauth_health_status"] != "DISCONNECTED":
+                # Revalidate and atomically claim the notification before SMTP delivery.
+                claimed_at = timezone.now()
+                with transaction.atomic():
+                    current = (
+                        ConnectedEmailAccount._default_manager.select_for_update()
+                        .only(
+                            "pk",
+                            "access_token",
+                            "refresh_token",
+                            "token_expiry",
+                            "oauth_health_status",
+                            "oauth_health_notified_at",
+                        )
+                        .filter(pk=account_id)
+                        .first()
+                    )
+                    if current is None or not _snapshot_matches(current, expected_snapshot):
+                        logger.info(
+                            "Skipping stale OAuth disconnect warning for account %s.",
+                            account_id,
+                        )
+                        continue
+                    ConnectedEmailAccount._default_manager.filter(pk=account_id).update(
+                        oauth_health_status="DISCONNECTED",
+                        oauth_health_notified_at=claimed_at,
+                    )
+
+                sent = False
                 try:
-                    sent = _send_reconnect_warning(account)
+                    sent = bool(_send_reconnect_warning(account))
                 except Exception as email_exc:
                     logger.error(
                         "Could not send OAuth reconnect warning for account %s (%s).",
                         account.pk,
                         type(email_exc).__name__,
                     )
-                    continue
                 if sent:
-                    # Stage C: Conditional atomic update.
+                    notified += 1
+                else:
+                    # Restore the previous status if SMTP did not deliver, keeping it retryable.
                     with transaction.atomic():
                         current = (
                             ConnectedEmailAccount._default_manager.select_for_update()
                             .only(
                                 "pk",
-                                "access_token",
-                                "refresh_token",
-                                "token_expiry",
                                 "oauth_health_status",
                                 "oauth_health_notified_at",
                             )
                             .filter(pk=account_id)
                             .first()
                         )
-                        if current is not None and _snapshot_matches(current, snapshot):
-                            ConnectedEmailAccount._default_manager.filter(
-                                pk=account_id
-                            ).update(
-                                oauth_health_status="DISCONNECTED",
-                                oauth_health_notified_at=timezone.now(),
-                            )
-                            notified += 1
-                        else:
-                            logger.info(
-                                "Skipping stale OAuth disconnect update for account %s.",
-                                account_id,
+                        if (
+                            current is not None
+                            and current.oauth_health_status == "DISCONNECTED"
+                            and current.oauth_health_notified_at == claimed_at
+                        ):
+                            ConnectedEmailAccount._default_manager.filter(pk=account_id).update(
+                                oauth_health_status=snapshot["oauth_health_status"],
+                                oauth_health_notified_at=snapshot["oauth_health_notified_at"],
                             )
             continue
 
+        expected_snapshot = {
+            **snapshot,
+            "access_token": account.access_token,
+            "refresh_token": account.refresh_token,
+            "token_expiry": account.token_expiry,
+        }
         if (
             snapshot["oauth_health_status"] != "HEALTHY"
             or snapshot["oauth_health_notified_at"] is not None
@@ -232,7 +266,7 @@ def verify_oauth_tokens_health():
                     .filter(pk=account_id)
                     .first()
                 )
-                if current is not None and _snapshot_matches(current, snapshot):
+                if current is not None and _snapshot_matches(current, expected_snapshot):
                     ConnectedEmailAccount._default_manager.filter(
                         pk=account_id
                     ).update(
