@@ -822,18 +822,27 @@
             { name: 'tag_ids', id: 'lead-tags', label: 'Tags' },
         ];
 
+                    function clearLeadFieldError(field) {
+            const input = document.getElementById(field.id);
+            const error = document.getElementById(`${field.id}-error`);
+            const summary = document.getElementById('lead-form-error');
+
+            input.classList.remove('is-invalid');
+            input.setAttribute('aria-invalid', 'false');
+            error.textContent = '';
+            error.classList.remove('d-block');
+
+            // Remove stale validation messages from the summary.
+            summary.classList.add('d-none');
+            summary.textContent = '';
+        }
+
         function clearLeadFormErrors() {
             const summary = document.getElementById('lead-form-error');
             summary.classList.add('d-none');
             summary.textContent = '';
-            leadFormFields.forEach(field => {
-                const input = document.getElementById(field.id);
-                const error = document.getElementById(`${field.id}-error`);
-                input.classList.remove('is-invalid');
-                input.setAttribute('aria-invalid', 'false');
-                error.textContent = '';
-                error.classList.remove('d-block');
-            });
+
+            leadFormFields.forEach(clearLeadFieldError);
         }
 
         function formatValidationMessages(value) {
@@ -1503,7 +1512,25 @@
 
             document.getElementById('add-lead-btn').addEventListener('click', event => openLeadModal(null, event.currentTarget));
             document.getElementById('export-csv-btn').addEventListener('click', exportLeadsCsv);
-            document.getElementById('lead-form').addEventListener('submit', submitLeadForm);
+                       const leadForm = document.getElementById('lead-form');
+
+            leadForm.addEventListener('input', event => {
+                const field = leadFormFields.find(item => item.id === event.target.id);
+
+                if (field) {
+                    clearLeadFieldError(field);
+                }
+            });
+
+            leadForm.addEventListener('change', event => {
+                const field = leadFormFields.find(item => item.id === event.target.id);
+
+                if (field) {
+                    clearLeadFieldError(field);
+                }
+            });
+
+            leadForm.addEventListener('submit', submitLeadForm);
             document.getElementById('confirm-delete-lead-btn').addEventListener('click', confirmDeleteLead);
             document.getElementById('retry-lead-mutation-refresh-btn').addEventListener('click', retryLeadMutationRefresh);
             document.getElementById('retry-lead-tags-btn').addEventListener('click', loadTags);
