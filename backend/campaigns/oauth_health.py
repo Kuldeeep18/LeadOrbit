@@ -1,4 +1,5 @@
 """Health checks for connected OAuth mailboxes."""
+from datetime import timedelta
 import logging
 
 from django.conf import settings
@@ -14,6 +15,8 @@ from .models import ConnectedEmailAccount
 logger = logging.getLogger(__name__)
 
 RECONNECT_SUBJECT = "Action Required: Reconnect your mailbox"
+PENDING_STATUS = "DISCONNECTED_PENDING"
+CLAIM_TTL = timedelta(minutes=5)
 
 
 def _get_reconnect_recipients(account):
@@ -179,8 +182,16 @@ def verify_oauth_tokens_health():
                 type(exc).__name__,
             )
             if snapshot["oauth_health_status"] != "DISCONNECTED":
-                # Revalidate and atomically claim the notification before SMTP delivery.
-                claimed_at = timezone.now()
+                now = timezone.now()
+                if (
+                    snapshot["oauth_health_status"] == PENDING_STATUS
+                    and snapshot["oauth_health_notified_at"] is not None
+                    and snapshot["oauth_health_notified_at"] > now - CLAIM_TTL
+                ):
+                    continue
+
+                # Revalidate and atomically claim the notification with an expiring pending state.
+                claimed_at = now
                 with transaction.atomic():
                     current = (
                         ConnectedEmailAccount._default_manager.select_for_update()
@@ -202,7 +213,7 @@ def verify_oauth_tokens_health():
                         )
                         continue
                     ConnectedEmailAccount._default_manager.filter(pk=account_id).update(
-                        oauth_health_status="DISCONNECTED",
+                        oauth_health_status=PENDING_STATUS,
                         oauth_health_notified_at=claimed_at,
                     )
 
@@ -216,6 +227,26 @@ def verify_oauth_tokens_health():
                         type(email_exc).__name__,
                     )
                 if sent:
+                    with transaction.atomic():
+                        current = (
+                            ConnectedEmailAccount._default_manager.select_for_update()
+                            .only(
+                                "pk",
+                                "oauth_health_status",
+                                "oauth_health_notified_at",
+                            )
+                            .filter(pk=account_id)
+                            .first()
+                        )
+                        if (
+                            current is not None
+                            and current.oauth_health_status == PENDING_STATUS
+                            and current.oauth_health_notified_at == claimed_at
+                        ):
+                            ConnectedEmailAccount._default_manager.filter(pk=account_id).update(
+                                oauth_health_status="DISCONNECTED",
+                                oauth_health_notified_at=timezone.now(),
+                            )
                     notified += 1
                 else:
                     # Restore the previous status if SMTP did not deliver, keeping it retryable.
@@ -232,7 +263,7 @@ def verify_oauth_tokens_health():
                         )
                         if (
                             current is not None
-                            and current.oauth_health_status == "DISCONNECTED"
+                            and current.oauth_health_status == PENDING_STATUS
                             and current.oauth_health_notified_at == claimed_at
                         ):
                             ConnectedEmailAccount._default_manager.filter(pk=account_id).update(
