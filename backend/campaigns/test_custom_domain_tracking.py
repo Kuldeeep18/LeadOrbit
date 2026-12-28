@@ -69,3 +69,19 @@ class CustomDomainTrackingTests(TestCase):
         )
         self.assertEqual(ok_res.status_code, 302)
         self.assertEqual(ok_res['Location'], dest)
+
+    def test_verified_custom_domain_blocks_non_tracking_endpoints_with_404(self):
+        for path in (
+            '/admin/',
+            '/api/v1/token/',
+            '/api/v1/auth/register/',
+            '/api/v1/webhooks/email/',
+            '/api/v1/campaigns/',
+        ):
+            with self.subTest(path=path):
+                res = self.client.get(path, HTTP_HOST=self.verified_org.custom_tracking_domain)
+                self.assertEqual(res.status_code, 404)
+
+    def test_primary_host_non_tracking_endpoints_remain_accessible(self):
+        res = self.client.get('/api/v1/campaigns/', HTTP_HOST='testserver')
+        self.assertEqual(res.status_code, 401)  # Reaches DRF auth, not blocked with 404
