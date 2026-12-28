@@ -156,6 +156,8 @@ class CampaignLead(TenantModel):
     current_step = models.ForeignKey(SequenceStep, on_delete=models.SET_NULL, null=True, blank=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='ENROLLED')
     next_execution_time = models.DateTimeField(null=True, blank=True)
+    sending_claimed_at = models.DateTimeField(null=True, blank=True)
+    sending_claim_token = models.CharField(max_length=64, null=True, blank=True)
     last_sent_message_id = models.CharField(max_length=255, null=True, blank=True)
     sent_message_ids = models.JSONField(default=list, blank=True)
     processed_reply_ids = models.JSONField(default=list, blank=True)
