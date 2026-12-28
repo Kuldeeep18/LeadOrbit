@@ -309,3 +309,24 @@ class OAuthTokenHealthTests(TestCase):
         self.assertEqual(_get_reconnect_recipients(account), [])
         self.assertFalse(_send_reconnect_warning(account))
         send_mail_mock.assert_not_called()
+
+    @patch("campaigns.oauth_health._build_service", side_effect=RuntimeError("invalid_grant"))
+    @patch("campaigns.oauth_health.send_mail", return_value=1)
+    def test_expired_pending_claim_is_retried_and_completed_warning_is_not_resent(
+        self, send_mail_mock, build_service_mock
+    ):
+        from datetime import timedelta
+
+        # Simulate an interrupted worker that left an expired pending claim.
+        self.account.oauth_health_status = "DISCONNECTED_PENDING"
+        self.account.oauth_health_notified_at = timezone.now() - timedelta(minutes=10)
+        self.account.save(update_fields=["oauth_health_status", "oauth_health_notified_at"])
+
+        first = verify_oauth_tokens_health()
+        second = verify_oauth_tokens_health()
+
+        self.account.refresh_from_db()
+        self.assertEqual(first, {"checked": 1, "disconnected": 1, "notified": 1})
+        self.assertEqual(second, {"checked": 1, "disconnected": 1, "notified": 0})
+        self.assertEqual(send_mail_mock.call_count, 1)
+        self.assertEqual(self.account.oauth_health_status, "DISCONNECTED")
