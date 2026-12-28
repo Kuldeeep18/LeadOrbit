@@ -264,7 +264,9 @@ class OAuthTokenHealthTests(TestCase):
         result = verify_oauth_tokens_health()
 
         self.assertEqual(result["notified"], 1)
-        self.assertEqual(send_mail_mock.call_args.args[3], [admin.email])
+        self.assertCountEqual(
+            send_mail_mock.call_args.args[3], [self.user.email, admin.email]
+        )
 
     @patch("campaigns.oauth_health._build_service", side_effect=RuntimeError("invalid_grant"))
     @patch("campaigns.oauth_health.send_mail", return_value=1)
