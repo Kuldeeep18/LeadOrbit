@@ -454,3 +454,4 @@ class AuthViewSet(viewsets.GenericViewSet):
             {'message': 'Account scheduled for deletion in 30 days.'},
             status=status.HTTP_200_OK,
         )
+
