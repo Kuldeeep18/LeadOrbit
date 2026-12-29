@@ -13,6 +13,17 @@ specifies multipart form data. For authenticated requests, send
 | `POST token/` | `email`, `password` | 200 with `access` and `refresh` |
 | `POST token/refresh/` | `refresh` | 200 with a new `access` token |
 
+Email verification is required before accessing protected endpoints.
+After registration, follow the verification link sent to your email.
+
+- `GET auth/verify-email/{token}/` verifies the email address.
+  Invalid or expired tokens return 400.
+- If `verification_email_sent` is false or the verification email
+  was not received, use `POST auth/resend-verification/` with
+  `{"email":"sam@example.org"}`.
+- The resend endpoint returns 200 with a generic confirmation
+  message. A missing email returns 400.
+
 ## Leads and CSV imports
 
 - `GET leads/` returns a JSON array. Use `status=active` or
@@ -22,7 +33,10 @@ specifies multipart form data. For authenticated requests, send
   `{"email":"sam@example.org","first_name":"Sam","custom_data":{"role":"CEO"}}`
   and returns the created lead (201).
 - `POST leads/import_csv/` accepts multipart form data with a CSV in `file`
-  and an optional JSON object encoded as text in `mapping`. Include a header
+  and an optional JSON object encoded as text in `mapping`, for example
+  `{"headers":["Work Email"],"fields":["email"]}`.
+  The headers must match the CSV headers in order, with one mapping per column.
+  Include a header
   and at least one data row. A 202 response confirms receipt, for example
   `{"message":"File received. Processing in background.","filename":"leads.csv","job_id":"<uuid>"}`.
   Poll `GET lead-import-jobs/{job_id}/` for the import result.
@@ -50,8 +64,10 @@ Both return the campaign object. For example, create a one-step campaign with:
 ```
 
 The array determines step order. When replacing a sequence, send the full
-list with existing step IDs for retained steps. Omit the array to leave the
-sequence unchanged. The serializer also accepts `settings.steps`.
+list with existing step IDs for retained steps and explicitly set `"id": null`
+for newly added steps. Omitting a step ID may reuse an existing step by
+position for legacy compatibility. Omit the array to leave the sequence
+unchanged. The same rules apply when using `settings.steps`.
 
 - `POST campaigns/{id}/enroll/` accepts `{"lead_ids":["<lead-uuid>"]}`.
   The response has a `message` describing newly enrolled leads and
