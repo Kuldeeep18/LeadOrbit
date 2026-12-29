@@ -1,20 +1,64 @@
 import logging
+import os
+import runpy
+import sys
 import uuid
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from django.core.cache import cache
 from django.http import HttpResponse
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from rest_framework.test import APITestCase
 
+from backend import settings as backend_settings
 from campaigns.views import CampaignViewSet
 from leads.models import Lead
 from tenants.middleware import TenantIsolationMiddleware
 from tenants.models import Organization
 from tenants.security import RateLimitMiddleware, SecurityHeadersMiddleware, get_client_ip
-from tenants.throttles import TenantAIThrottle, TenantRateThrottle
+from tenants.throttles import CampaignTestSendThrottle, TenantAIThrottle, TenantRateThrottle
 from users.models import User
+
+
+class CacheSettingsTests(SimpleTestCase):
+    def cache_config(self, testing=False, **env):
+        argv = ['manage.py', 'test' if testing else 'runserver']
+        with patch.dict(os.environ, {'DEBUG': 'True', **env}, clear=True), \
+                patch.object(sys, 'argv', argv), patch('dotenv.load_dotenv'):
+            return runpy.run_path(backend_settings.__file__)['CACHES']['default']
+
+    def test_explicit_cache_wins_even_with_eager_tasks(self):
+        for eager in ('true', 'false'):
+            with self.subTest(eager=eager):
+                config = self.cache_config(
+                    CACHE_URL='rediss://cache:6379/2',
+                    CELERY_BROKER_URL='redis://broker:6379/0',
+                    CELERY_TASK_ALWAYS_EAGER=eager,
+                )
+                self.assertEqual(config['BACKEND'], 'django.core.cache.backends.redis.RedisCache')
+                self.assertEqual(config['LOCATION'], 'rediss://cache:6379/2')
+                self.assertEqual(config['OPTIONS']['socket_connect_timeout'], 1)
+                self.assertEqual(config['OPTIONS']['socket_timeout'], 1)
+
+    def test_non_eager_workers_share_configured_redis_broker(self):
+        config = self.cache_config(
+            CELERY_BROKER_URL='redis://broker:6379/0', CELERY_TASK_ALWAYS_EAGER='false',
+        )
+        self.assertEqual(config['BACKEND'], 'django.core.cache.backends.redis.RedisCache')
+        self.assertEqual(config['LOCATION'], 'redis://broker:6379/0')
+
+    def test_local_cache_without_redis_or_during_tests(self):
+        for env in (
+            {},
+            {'CELERY_TASK_ALWAYS_EAGER': 'false'},
+            {'CELERY_BROKER_URL': 'redis://broker:6379/0', 'CELERY_TASK_ALWAYS_EAGER': 'true'},
+            {'CELERY_BROKER_URL': 'amqp://broker', 'CELERY_TASK_ALWAYS_EAGER': 'false'},
+            {'testing': True, 'CACHE_URL': 'redis://cache:6379/2'},
+        ):
+            with self.subTest(env=env):
+                config = self.cache_config(**env)
+                self.assertEqual(config['BACKEND'], 'django.core.cache.backends.locmem.LocMemCache')
 
 
 class ClientIpTests(SimpleTestCase):
@@ -72,6 +116,32 @@ class RedisRateLimitMiddlewareTests(TestCase):
         cache.clear()
         RateLimitMiddleware._requests.clear()
 
+    @override_settings(
+        API_RATE_LIMIT_PER_MINUTE=1,
+        CACHES={'default': {
+            'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+            'LOCATION': 'redis://localhost/2',
+        }},
+    )
+    def test_expired_redis_counter_starts_a_new_timed_window(self):
+        middleware = RateLimitMiddleware(lambda request: None)
+        request = RequestFactory().get('/api/v1/leads/')
+        with patch.object(cache._cache, 'get_client') as get_client:
+            client = get_client.return_value
+            transaction = client.pipeline.return_value.__enter__.return_value
+            # SET NX succeeds again once the previous window has expired.
+            transaction.execute.side_effect = [[None, 2], [True, 1]]
+            self.assertEqual(middleware.process_request(request).status_code, 429)
+            self.assertIsNone(middleware.process_request(request))
+
+        key = get_client.call_args.args[0]
+        self.assertEqual(client.pipeline.call_args_list, [call(transaction=True)] * 2)
+        self.assertEqual(transaction.method_calls, [
+            call.set(key, 0, ex=middleware.WINDOW_SECONDS, nx=True),
+            call.incr(key),
+            call.execute(),
+        ] * 2)
+
     def test_per_endpoint_rate_limits(self):
         from django.test import RequestFactory, override_settings
         from tenants.security import RateLimitMiddleware
@@ -112,6 +182,20 @@ class TenantThrottleKeyTests(SimpleTestCase):
         request = RequestFactory().get('/api/v1/leads/')
         request.user = user
         return request
+
+    def test_redis_failure_keeps_local_throttle_history(self):
+        from redis.exceptions import ConnectionError
+
+        for throttle in (TenantRateThrottle, TenantAIThrottle, CampaignTestSendThrottle):
+            for operation in ('get', 'set'):
+                with self.subTest(throttle=throttle, operation=operation):
+                    user = SimpleNamespace(is_authenticated=True, organization_id=uuid.uuid4(), pk=uuid.uuid4())
+                    request = self._request_for(user)
+                    with patch.object(throttle, 'rate', '1/minute', create=True), patch.object(
+                        cache, operation, side_effect=ConnectionError('Redis down')
+                    ):
+                        self.assertTrue(throttle().allow_request(request, None))
+                        self.assertFalse(throttle().allow_request(request, None))
 
     def test_same_tenant_uses_the_same_bucket(self):
         organization_id = uuid.uuid4()
