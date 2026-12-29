@@ -380,6 +380,45 @@ class LeadImportTests(APITestCase):
         self.assertEqual(job.error_log[0]['error'], 'Failed to save lead record')
         self.assertNotIn('raw postgres', json.dumps(job.error_log))
 
+    def test_import_handles_malformed_linkedin_urls_and_continues_valid_rows(self):
+        job = self._make_job('malformed-urls.csv')
+        csv_data = (
+            'email,first_name,last_name,company,linkedin_url,phone\n'
+            'badipv6@example.com,Jane,Doe,Acme,https://[invalid-ipv6,+12345\n'
+            'nohost@example.com,Jane,Doe,Acme,https:///in/jane,+12345\n'
+            'onlyport@example.com,Jane,Doe,Acme,https://:8080/in/jane,+12345\n'
+            'badport1@example.com,Jane,Doe,Acme,https://linkedin.com:abc/in/jane,+12345\n'
+            'badport2@example.com,Jane,Doe,Acme,https://linkedin.com:99999/in/jane,+12345\n'
+            'valid@example.com,Valid,User,Acme,https://www.linkedin.com/in/valid-user,+1234567890\n'
+        )
+
+        import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+        job.refresh_from_db()
+        self.assertEqual(job.total_rows, 6)
+        self.assertEqual(job.imported_count, 1)
+        self.assertEqual(job.failed_count, 5)
+        self.assertEqual(len(job.error_log), 5)
+        self.assertTrue(all(entry['error'] == 'Invalid LinkedIn URL' for entry in job.error_log))
+        self.assertTrue(Lead.objects.filter(organization=self.organization, email='valid@example.com').exists())
+
+    def test_import_caps_error_log_at_100_and_bounds_stored_error_details(self):
+        job = self._make_job('error-cap.csv')
+        oversized_email = ('a' * 400) + '@example.com'
+        rows = [f'{oversized_email},Jane,Doe']
+        rows.extend(f'bad{i}@,Jane,Doe' for i in range(119))
+        csv_data = 'email,first_name,last_name\n' + '\n'.join(rows) + '\n'
+
+        import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+        job.refresh_from_db()
+        self.assertEqual(job.total_rows, 120)
+        self.assertEqual(job.imported_count, 0)
+        self.assertEqual(job.failed_count, 120)
+        self.assertEqual(len(job.error_log), 100)
+        self.assertLessEqual(len(job.error_log[0]['email']), 254)
+        self.assertTrue(all('data' not in entry for entry in job.error_log))
+
     def test_blocked_idna2008_domain_distinguishes_sharp_s_from_ss(self):
         self._block_domain('xn--strae-oqa.de')
         job = self._make_job('blocked-idna2008.csv')

@@ -15,6 +15,8 @@ import logging
 logger = logging.getLogger(__name__)
 
 MAX_IMPORT_ERROR_LOG = 100
+MAX_IMPORT_ERROR_EMAIL_LEN = 254
+MAX_IMPORT_ERROR_MSG_LEN = 255
 
 LEAD_FIELD_MAX_LENGTHS = {
     'email': 254,
@@ -30,16 +32,26 @@ def _append_import_error(error_log, row_number, email, error_message):
     if len(error_log) < MAX_IMPORT_ERROR_LOG:
         error_log.append({
             'row': row_number,
-            'email': email,
-            'error': error_message,
+            'email': (email or '')[:MAX_IMPORT_ERROR_EMAIL_LEN],
+            'error': (error_message or '')[:MAX_IMPORT_ERROR_MSG_LEN],
         })
 
 
 def _validate_linkedin_url(url):
     if not url:
         return True
-    parsed = urlparse(url)
-    return parsed.scheme.lower() in {'http', 'https'} and bool(parsed.netloc)
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in {'http', 'https'}:
+        return False
+    if not parsed.hostname:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    return True
 
 def _normalize_custom_variable_key(value):
     return re.sub(r'[^a-z0-9]+', '_', (value or '').strip().lower()).strip('_')
