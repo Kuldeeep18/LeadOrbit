@@ -4,7 +4,7 @@ import runpy
 import sys
 import uuid
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from django.core.cache import cache
 from django.http import HttpResponse
@@ -121,20 +121,24 @@ class RedisRateLimitMiddlewareTests(TestCase):
             'LOCATION': 'redis://localhost/2',
         }},
     )
-    def test_redis_initializes_and_increments_in_one_transaction(self):
+    def test_expired_redis_counter_starts_a_new_timed_window(self):
         middleware = RateLimitMiddleware(lambda request: None)
+        request = RequestFactory().get('/api/v1/leads/')
         with patch.object(cache._cache, 'get_client') as get_client:
             client = get_client.return_value
             transaction = client.pipeline.return_value.__enter__.return_value
-            transaction.execute.return_value = [None, 2]
-            response = middleware.process_request(RequestFactory().get('/api/v1/leads/'))
+            # SET NX succeeds again once the previous window has expired.
+            transaction.execute.side_effect = [[None, 2], [True, 1]]
+            self.assertEqual(middleware.process_request(request).status_code, 429)
+            self.assertIsNone(middleware.process_request(request))
 
         key = get_client.call_args.args[0]
-        client.pipeline.assert_called_once_with(transaction=True)
-        transaction.set.assert_called_once_with(key, 0, ex=middleware.WINDOW_SECONDS, nx=True)
-        transaction.incr.assert_called_once_with(key)
-        transaction.execute.assert_called_once_with()
-        self.assertEqual(response.status_code, 429)
+        self.assertEqual(client.pipeline.call_args_list, [call(transaction=True)] * 2)
+        self.assertEqual(transaction.method_calls, [
+            call.set(key, 0, ex=middleware.WINDOW_SECONDS, nx=True),
+            call.incr(key),
+            call.execute(),
+        ] * 2)
 
     def test_per_endpoint_rate_limits(self):
         from django.test import RequestFactory, override_settings
