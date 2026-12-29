@@ -217,6 +217,7 @@ if not TESTING and _cache_url.startswith(('redis://', 'rediss://')):
     CACHES = {'default': {
         'BACKEND': 'django.core.cache.backends.redis.RedisCache',
         'LOCATION': _cache_url,
+        'OPTIONS': {'socket_connect_timeout': 1, 'socket_timeout': 1},
     }}
 else:
     CACHES = {'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'}}

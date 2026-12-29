@@ -17,6 +17,7 @@ from django.conf import settings as django_settings
 from django.db import transaction
 from django.db.models import Exists, F, OuterRef, Q
 from django.utils import timezone
+from redis.exceptions import RedisError
 
 from tenants.security import increment_window_counter
 from .ai import analyze_reply, _fallback_classify_reply, personalize_email, VALID_REPLY_CLASSIFICATIONS
@@ -867,7 +868,11 @@ def _check_org_email_rate_limit(organization_id, campaign_id=None):
 
     scope_id = organization_id if organization_id is not None else f"campaign:{campaign_id}"
     key = f"email_rate_limit:org:{scope_id}"
-    return increment_window_counter(key, window) <= limit
+    try:
+        return increment_window_counter(key, window) <= limit
+    except RedisError:
+        logger.warning("Redis unavailable for email rate limit on %s", scope_id)
+        return False
 
 
 @shared_task
@@ -1166,7 +1171,7 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
 
         if not _check_org_email_rate_limit(clead.campaign.organization_id, clead.campaign_id):
             logger.warning(
-                f"Rate limit exceeded for organization {clead.campaign.organization_id}; "
+                f"Rate limit blocked send for organization {clead.campaign.organization_id}; "
                 f"deferring email to {clead.lead.email}"
             )
             if not getattr(django_settings, 'CELERY_TASK_ALWAYS_EAGER', False):

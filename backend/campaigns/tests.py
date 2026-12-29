@@ -3747,6 +3747,13 @@ class MultiTenantQueueAndRateLimitTests(APITestCase):
             {'queue': 'bulk', 'routing_key': 'bulk'},
         )
 
+    def test_org_rate_limit_defers_when_redis_is_unavailable(self):
+        from redis.exceptions import TimeoutError
+        from campaigns.tasks import _check_org_email_rate_limit
+
+        with patch('campaigns.tasks.increment_window_counter', side_effect=TimeoutError):
+            self.assertFalse(_check_org_email_rate_limit(101))
+
     def test_org_rate_limit_isolates_tenants(self):
         from django.test import override_settings
         from campaigns.tasks import _check_org_email_rate_limit

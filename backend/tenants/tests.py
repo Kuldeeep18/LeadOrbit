@@ -38,6 +38,8 @@ class CacheSettingsTests(SimpleTestCase):
                 )
                 self.assertEqual(config['BACKEND'], 'django.core.cache.backends.redis.RedisCache')
                 self.assertEqual(config['LOCATION'], 'rediss://cache:6379/2')
+                self.assertEqual(config['OPTIONS']['socket_connect_timeout'], 1)
+                self.assertEqual(config['OPTIONS']['socket_timeout'], 1)
 
     def test_non_eager_workers_share_configured_redis_broker(self):
         config = self.cache_config(
