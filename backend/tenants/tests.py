@@ -1,4 +1,7 @@
 import logging
+import os
+import runpy
+import sys
 import uuid
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -8,6 +11,7 @@ from django.http import HttpResponse
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from rest_framework.test import APITestCase
 
+from backend import settings as backend_settings
 from campaigns.views import CampaignViewSet
 from leads.models import Lead
 from tenants.middleware import TenantIsolationMiddleware
@@ -15,6 +19,44 @@ from tenants.models import Organization
 from tenants.security import RateLimitMiddleware, SecurityHeadersMiddleware, get_client_ip
 from tenants.throttles import TenantAIThrottle, TenantRateThrottle
 from users.models import User
+
+
+class CacheSettingsTests(SimpleTestCase):
+    def cache_config(self, testing=False, **env):
+        argv = ['manage.py', 'test' if testing else 'runserver']
+        with patch.dict(os.environ, {'DEBUG': 'True', **env}, clear=True), \
+                patch.object(sys, 'argv', argv), patch('dotenv.load_dotenv'):
+            return runpy.run_path(backend_settings.__file__)['CACHES']['default']
+
+    def test_explicit_cache_wins_even_with_eager_tasks(self):
+        for eager in ('true', 'false'):
+            with self.subTest(eager=eager):
+                config = self.cache_config(
+                    CACHE_URL='rediss://cache:6379/2',
+                    CELERY_BROKER_URL='redis://broker:6379/0',
+                    CELERY_TASK_ALWAYS_EAGER=eager,
+                )
+                self.assertEqual(config['BACKEND'], 'django.core.cache.backends.redis.RedisCache')
+                self.assertEqual(config['LOCATION'], 'rediss://cache:6379/2')
+
+    def test_non_eager_workers_share_configured_redis_broker(self):
+        config = self.cache_config(
+            CELERY_BROKER_URL='redis://broker:6379/0', CELERY_TASK_ALWAYS_EAGER='false',
+        )
+        self.assertEqual(config['BACKEND'], 'django.core.cache.backends.redis.RedisCache')
+        self.assertEqual(config['LOCATION'], 'redis://broker:6379/0')
+
+    def test_local_cache_without_redis_or_during_tests(self):
+        for env in (
+            {},
+            {'CELERY_TASK_ALWAYS_EAGER': 'false'},
+            {'CELERY_BROKER_URL': 'redis://broker:6379/0', 'CELERY_TASK_ALWAYS_EAGER': 'true'},
+            {'CELERY_BROKER_URL': 'amqp://broker', 'CELERY_TASK_ALWAYS_EAGER': 'false'},
+            {'testing': True, 'CACHE_URL': 'redis://cache:6379/2'},
+        ):
+            with self.subTest(env=env):
+                config = self.cache_config(**env)
+                self.assertEqual(config['BACKEND'], 'django.core.cache.backends.locmem.LocMemCache')
 
 
 class ClientIpTests(SimpleTestCase):

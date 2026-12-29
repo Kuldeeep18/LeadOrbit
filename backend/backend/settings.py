@@ -208,6 +208,19 @@ CELERY_TASK_ALWAYS_EAGER = os.getenv(
 ).lower() in ('true', '1', 'yes')
 CELERY_TASK_EAGER_PROPAGATES = True
 
+# Celery's default localhost URL does not imply Redis is installed.
+_cache_url = os.getenv('CACHE_URL', '').strip()
+if not _cache_url and not CELERY_TASK_ALWAYS_EAGER:
+    _cache_url = os.getenv('CELERY_BROKER_URL', '').strip()
+
+if not TESTING and _cache_url.startswith(('redis://', 'rediss://')):
+    CACHES = {'default': {
+        'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+        'LOCATION': _cache_url,
+    }}
+else:
+    CACHES = {'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'}}
+
 CELERY_BEAT_SCHEDULE = {
     'update-mailbox-warmup-limits-daily': {
         'task': 'campaigns.tasks.update_warmup_limits',
