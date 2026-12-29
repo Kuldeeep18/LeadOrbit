@@ -3683,6 +3683,7 @@ class CampaignWorkflowTests(APITestCase):
         dispatch.assert_called_once()
         self.assertEqual(dispatch.call_args.args[1], 'lead.replied')
 
+@override_settings(AUTH_RATE_LIMIT_PER_MINUTE=0)
 class GoogleOAuthStateTests(APITestCase):
     def setUp(self):
         self.organization = Organization.objects.create(name='OAuth Org')
@@ -4856,6 +4857,7 @@ class SequenceIdentityTests(APITestCase):
             self.assertEqual(self.campaign.steps.count(), 2)
 
 
+@override_settings(AUTH_RATE_LIMIT_PER_MINUTE=0)
 class OAuthAndConnectedAccountEmailVerificationTests(APITestCase):
     def setUp(self):
         self.org = Organization.objects.create(name='Verified Org')

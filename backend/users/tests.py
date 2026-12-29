@@ -397,6 +397,7 @@ class RegistrationAndLoginTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
 
 
+@override_settings(AUTH_RATE_LIMIT_PER_MINUTE=0)
 class EmailVerificationFlowTests(APITestCase):
     def test_full_email_verification_flow(self):
         with override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend'):
@@ -670,6 +671,7 @@ class EmailVerificationFlowTests(APITestCase):
         self.assertFalse(org.custom_tracking_domain_verified)
 
 
+@override_settings(AUTH_RATE_LIMIT_PER_MINUTE=0)
 class ResendVerificationTests(APITestCase):
     ENDPOINT = '/api/v1/auth/resend-verification/'
     GENERIC_RESPONSE = {
