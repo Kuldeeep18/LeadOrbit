@@ -14,11 +14,11 @@ from datetime import timedelta
 from bs4 import BeautifulSoup
 from celery import shared_task
 from django.conf import settings as django_settings
-from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Exists, F, OuterRef, Q
 from django.utils import timezone
 
+from tenants.security import increment_window_counter
 from .ai import analyze_reply, _fallback_classify_reply, personalize_email, VALID_REPLY_CLASSIFICATIONS
 from .email_rendering import plain_text_to_html
 from .gmail_service import (
@@ -867,13 +867,7 @@ def _check_org_email_rate_limit(organization_id, campaign_id=None):
 
     scope_id = organization_id if organization_id is not None else f"campaign:{campaign_id}"
     key = f"email_rate_limit:org:{scope_id}"
-    cache.add(key, 0, timeout=window)
-    try:
-        count = cache.incr(key)
-    except ValueError:
-        cache.set(key, 1, timeout=window)
-        count = 1
-    return count <= limit
+    return increment_window_counter(key, window) <= limit
 
 
 @shared_task
