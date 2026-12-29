@@ -1908,6 +1908,7 @@
                             document.querySelectorAll('.scrape-source-cb').forEach(checkbox => {
                                 checkbox.checked = job.sources.includes(checkbox.value);
                             });
+                            clearScrapeSourceErrorIfSelected();
                         }
                         document.getElementById('scrape-new-tab').click();
                     });
@@ -1938,18 +1939,27 @@
             if (sourceError) sourceError.classList.add('d-none');
             startScrape(query, limit, sources);
         });
+        function clearScrapeSourceErrorIfSelected() {
+            const sourceError = document.getElementById('scrape-source-error');
+            if (sourceError && document.querySelectorAll('.scrape-source-cb:checked').length > 0) {
+                sourceError.classList.add('d-none');
+            }
+        }
+
         document.addEventListener('change', (event) => {
             if (event.target.classList?.contains('scrape-source-cb')) {
-                const sourceError = document.getElementById('scrape-source-error');
-                if (sourceError && document.querySelectorAll('.scrape-source-cb:checked').length > 0) {
-                    sourceError.classList.add('d-none');
-                }
+                clearScrapeSourceErrorIfSelected();
             }
         });
         document.addEventListener('hidden.bs.modal', (event) => {
             if (event.target.id === 'aiScrapeModal') {
                 stopScrapePolling();
                 scrapeStartBtn.disabled = false;
+                if (scrapeStatusText.textContent === 'Submitting scrape job...') {
+                    scrapeProgressBar.classList.remove('progress-bar-animated');
+                    scrapeStatusText.className = 'small text-muted';
+                    scrapeStatusText.textContent = 'Previous submission may still be running. Check Scrape History.';
+                }
             }
         });
         scrapeRetryBtn.addEventListener('click', () => scrapeForm.dispatchEvent(new Event('submit')));
