@@ -325,6 +325,10 @@ class LeadImportTests(APITestCase):
     def test_import_handles_missing_organization_gracefully(self):
         result = import_leads_from_csv('email,first_name\na@example.com,A\n', str(uuid.uuid4()))
         self.assertEqual(result, 'Organization not found')
+        self.assertEqual(
+            import_leads_from_csv('email,first_name\na@example.com,A\n', 'not-a-uuid'),
+            'Organization not found',
+        )
 
     def test_import_fails_fast_and_bounds_error_log_on_missing_email_header(self):
         job = self._make_job('missing-email-header.csv')
@@ -346,11 +350,13 @@ class LeadImportTests(APITestCase):
         long_first = 'A' * 101
         long_company = 'C' * 256
         long_phone = '1' * 55
+        long_linkedin = 'https://www.linkedin.com/in/' + ('x' * 240)
         csv_data = (
             'email,first_name,last_name,company,linkedin_url,phone\n'
             f'longfirst@example.com,{long_first},Doe,Acme,https://linkedin.com/in/ok,+12345\n'
             f'longcomp@example.com,Jane,Doe,{long_company},https://linkedin.com/in/ok,+12345\n'
             f'longphone@example.com,Jane,Doe,Acme,https://linkedin.com/in/ok,{long_phone}\n'
+            f'longli@example.com,Jane,Doe,Acme,{long_linkedin},+12345\n'
             'badurl1@example.com,Jane,Doe,Acme,javascript:alert(1),+12345\n'
             'badurl2@example.com,Jane,Doe,Acme,ftp://linkedin.com/in/jane,+12345\n'
             'ok@example.com,Jane,Doe,Acme,https://linkedin.com/in/jane,+1234567890\n'
@@ -359,11 +365,12 @@ class LeadImportTests(APITestCase):
         import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
 
         job.refresh_from_db()
-        self.assertEqual(job.total_rows, 6)
+        self.assertEqual(job.total_rows, 7)
         self.assertEqual(job.imported_count, 1)
-        self.assertEqual(job.failed_count, 5)
-        self.assertEqual(len(job.error_log), 5)
+        self.assertEqual(job.failed_count, 6)
+        self.assertEqual(len(job.error_log), 6)
         self.assertTrue(all('data' not in entry for entry in job.error_log))
+        self.assertIn('linkedin_url', job.error_log[3]['error'])
         self.assertTrue(Lead.objects.filter(organization=self.organization, email='ok@example.com').exists())
 
     def test_import_sanitizes_unexpected_save_errors_without_exposing_raw_db_error(self):
@@ -380,6 +387,61 @@ class LeadImportTests(APITestCase):
         self.assertEqual(job.error_log[0]['error'], 'Failed to save lead record')
         self.assertNotIn('raw postgres', json.dumps(job.error_log))
 
+    def test_validate_linkedin_url_edge_cases(self):
+        from leads.tasks import _validate_linkedin_url
+
+        valid_urls = [
+            '',
+            'https://linkedin.com/in/jane',
+            'http://linkedin.com/in/jane',
+            'https://www.linkedin.com/in/jane-doe/',
+            'https://uk.linkedin.com/in/jane-doe?trk=123',
+            'https://www.linkedin.com:443/company/acme',
+            'HTTPS://WWW.LINKEDIN.COM/in/jane',
+        ]
+        for url in valid_urls:
+            with self.subTest(valid=url):
+                self.assertTrue(_validate_linkedin_url(url))
+
+        invalid_urls = [
+            'https://[invalid-ipv6',
+            'https:///in/jane',
+            'https://:8080/in/jane',
+            'http://',
+            'https://linkedin.com:/in/jane',
+            'https://linkedin.com:0/in/jane',
+            'https://linkedin.com:-1/in/jane',
+            'https://linkedin.com:abc/in/jane',
+            'https://linkedin.com:99999/in/jane',
+            'https://linkedin.com:80:80/in/jane',
+            'https://user:pass@linkedin.com/in/jane',
+            'https://linkedin.com@evil.com/in/jane',
+            'https://@linkedin.com/in/jane',
+            'https://127.0.0.1/in/jane',
+            'https://[::1]/in/jane',
+            'https://evil-linkedin.com/in/jane',
+            'https://linkedin.com.evil.com/in/jane',
+            'https://example.com/in/jane',
+            'https://linkedin.com./in/jane',
+            'https://.linkedin.com/in/jane',
+            'https://www..linkedin.com/in/jane',
+            'https://-bad.linkedin.com/in/jane',
+            'https://linkedin.com/in/jane doe',
+            'https://linkedin.com/in/jane\ndoe',
+            'https://linkedin.com/in/jane\tdoe',
+            'https://linkedin.com\\@evil.com/in/jane',
+            'javascript:alert(1)',
+            'ftp://linkedin.com/in/jane',
+            '//linkedin.com/in/jane',
+            'linkedin.com/in/jane',
+            f"https://{'a' * 64}.linkedin.com/in/jane",
+            f"https://{'.'.join(['a' * 60] * 4)}.linkedin.com/in/jane",
+            f"https://www.linkedin.com/in/{'a' * 2030}",
+        ]
+        for url in invalid_urls:
+            with self.subTest(invalid=url):
+                self.assertFalse(_validate_linkedin_url(url))
+
     def test_import_handles_malformed_linkedin_urls_and_continues_valid_rows(self):
         job = self._make_job('malformed-urls.csv')
         csv_data = (
@@ -387,20 +449,32 @@ class LeadImportTests(APITestCase):
             'badipv6@example.com,Jane,Doe,Acme,https://[invalid-ipv6,+12345\n'
             'nohost@example.com,Jane,Doe,Acme,https:///in/jane,+12345\n'
             'onlyport@example.com,Jane,Doe,Acme,https://:8080/in/jane,+12345\n'
+            'emptyport@example.com,Jane,Doe,Acme,https://linkedin.com:/in/jane,+12345\n'
+            'zeroport@example.com,Jane,Doe,Acme,https://linkedin.com:0/in/jane,+12345\n'
             'badport1@example.com,Jane,Doe,Acme,https://linkedin.com:abc/in/jane,+12345\n'
             'badport2@example.com,Jane,Doe,Acme,https://linkedin.com:99999/in/jane,+12345\n'
-            'valid@example.com,Valid,User,Acme,https://www.linkedin.com/in/valid-user,+1234567890\n'
+            'userinfo@example.com,Jane,Doe,Acme,https://user:pass@linkedin.com/in/jane,+12345\n'
+            'ipliteral@example.com,Jane,Doe,Acme,https://127.0.0.1/in/jane,+12345\n'
+            'spoof1@example.com,Jane,Doe,Acme,https://evil-linkedin.com/in/jane,+12345\n'
+            'spoof2@example.com,Jane,Doe,Acme,https://linkedin.com.evil.com/in/jane,+12345\n'
+            'spaceurl@example.com,Jane,Doe,Acme,https://linkedin.com/in/jane doe,+12345\n'
+            'valid1@example.com,Valid,One,Acme,https://www.linkedin.com/in/valid-user,+1234567890\n'
+            'valid2@example.com,Valid,Two,Acme,https://uk.linkedin.com/in/uk-user,+1234567890\n'
+            'valid3@example.com,Valid,Three,Acme,,+1234567890\n'
         )
 
         import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
 
         job.refresh_from_db()
-        self.assertEqual(job.total_rows, 6)
-        self.assertEqual(job.imported_count, 1)
-        self.assertEqual(job.failed_count, 5)
-        self.assertEqual(len(job.error_log), 5)
+        self.assertEqual(job.total_rows, 15)
+        self.assertEqual(job.imported_count, 3)
+        self.assertEqual(job.failed_count, 12)
+        self.assertEqual(len(job.error_log), 12)
         self.assertTrue(all(entry['error'] == 'Invalid LinkedIn URL' for entry in job.error_log))
-        self.assertTrue(Lead.objects.filter(organization=self.organization, email='valid@example.com').exists())
+        self.assertEqual(
+            set(Lead.objects.filter(organization=self.organization).values_list('email', flat=True)),
+            {'valid1@example.com', 'valid2@example.com', 'valid3@example.com'},
+        )
 
     def test_import_caps_error_log_at_100_and_bounds_stored_error_details(self):
         job = self._make_job('error-cap.csv')
@@ -417,7 +491,43 @@ class LeadImportTests(APITestCase):
         self.assertEqual(job.failed_count, 120)
         self.assertEqual(len(job.error_log), 100)
         self.assertLessEqual(len(job.error_log[0]['email']), 254)
+        self.assertTrue(job.error_log[0]['email'].endswith('...'))
         self.assertTrue(all('data' not in entry for entry in job.error_log))
+
+    def test_import_error_log_sanitizes_control_chars_and_bounds_total_payload_bytes(self):
+        from leads.tasks import _append_import_error
+
+        error_log = []
+        _append_import_error(error_log, 2, 'bad\x00user\n@example.com', 'Err\x00\r\n' + ('x' * 400))
+        self.assertEqual(len(error_log), 1)
+        self.assertNotIn('\x00', error_log[0]['email'])
+        self.assertNotIn('\n', error_log[0]['email'])
+        self.assertNotIn('\x00', error_log[0]['error'])
+        self.assertLessEqual(len(error_log[0]['error']), 255)
+        self.assertTrue(error_log[0]['error'].endswith('...'))
+
+        job = self._make_job('byte-cap.csv')
+        rows = '\n'.join(f'invalid-email-{i}@,Jane,Doe' for i in range(25))
+        csv_data = f'email,first_name,last_name\n{rows}\n'
+        with patch('leads.tasks.MAX_IMPORT_ERROR_LOG_BYTES', 512):
+            import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+        job.refresh_from_db()
+        self.assertEqual(job.total_rows, 25)
+        self.assertEqual(job.failed_count, 25)
+        self.assertLess(len(job.error_log), 25)
+        self.assertLessEqual(
+            len(json.dumps(job.error_log, separators=(',', ':')).encode('utf-8')),
+            512,
+        )
+
+    def test_mapped_import_handles_empty_csv_without_crashing(self):
+        job = self._make_job('empty-mapped.csv')
+        import_leads_from_csv('', str(self.organization.id), str(job.id), column_mapping=['email'])
+        job.refresh_from_db()
+        self.assertEqual(job.total_rows, 0)
+        self.assertEqual(job.imported_count, 0)
+        self.assertEqual(job.failed_count, 0)
 
     def test_blocked_idna2008_domain_distinguishes_sharp_s_from_ss(self):
         self._block_domain('xn--strae-oqa.de')

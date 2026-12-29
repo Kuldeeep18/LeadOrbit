@@ -1,4 +1,6 @@
 import idna
+import ipaddress
+import json
 import re
 from urllib.parse import urlparse
 from celery import shared_task
@@ -17,6 +19,9 @@ logger = logging.getLogger(__name__)
 MAX_IMPORT_ERROR_LOG = 100
 MAX_IMPORT_ERROR_EMAIL_LEN = 254
 MAX_IMPORT_ERROR_MSG_LEN = 255
+MAX_IMPORT_ERROR_LOG_BYTES = 65536
+MAX_LINKEDIN_URL_INPUT_LEN = 2048
+LINKEDIN_HOSTNAME_LABEL_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$')
 
 LEAD_FIELD_MAX_LENGTHS = {
     'email': 254,
@@ -28,18 +33,40 @@ LEAD_FIELD_MAX_LENGTHS = {
 }
 
 
+def _sanitize_error_text(value, max_length):
+    """Strip control characters and truncate error payload fields to max_length."""
+    text = re.sub(r'[\x00-\x1f\x7f]+', ' ', str(value or '')).strip()
+    if len(text) <= max_length:
+        return text
+    if max_length <= 3:
+        return text[:max_length]
+    return f'{text[:max_length - 3]}...'
+
+
 def _append_import_error(error_log, row_number, email, error_message):
-    if len(error_log) < MAX_IMPORT_ERROR_LOG:
-        error_log.append({
-            'row': row_number,
-            'email': (email or '')[:MAX_IMPORT_ERROR_EMAIL_LEN],
-            'error': (error_message or '')[:MAX_IMPORT_ERROR_MSG_LEN],
-        })
+    if len(error_log) >= MAX_IMPORT_ERROR_LOG:
+        return False
+    entry = {
+        'row': row_number,
+        'email': _sanitize_error_text(email, MAX_IMPORT_ERROR_EMAIL_LEN),
+        'error': _sanitize_error_text(error_message, MAX_IMPORT_ERROR_MSG_LEN),
+    }
+    serialized_size = len(
+        json.dumps([*error_log, entry], separators=(',', ':')).encode('utf-8')
+    )
+    if serialized_size > MAX_IMPORT_ERROR_LOG_BYTES:
+        return False
+    error_log.append(entry)
+    return True
 
 
 def _validate_linkedin_url(url):
     if not url:
         return True
+    if not isinstance(url, str) or len(url) > MAX_LINKEDIN_URL_INPUT_LEN:
+        return False
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        return False
     try:
         parsed = urlparse(url)
         port = parsed.port
@@ -47,9 +74,26 @@ def _validate_linkedin_url(url):
         return False
     if parsed.scheme.lower() not in {'http', 'https'}:
         return False
-    if not parsed.hostname:
+    if not parsed.netloc or '\\' in parsed.netloc:
+        return False
+    if parsed.username is not None or parsed.password is not None or '@' in parsed.netloc:
+        return False
+    if ':' in parsed.netloc and port is None:
         return False
     if port is not None and not (1 <= port <= 65535):
+        return False
+    hostname = (parsed.hostname or '').lower()
+    if not hostname or len(hostname) > 253:
+        return False
+    try:
+        ipaddress.ip_address(hostname)
+        return False
+    except ValueError:
+        pass
+    labels = hostname.split('.')
+    if any(not LINKEDIN_HOSTNAME_LABEL_RE.match(label) for label in labels):
+        return False
+    if hostname != 'linkedin.com' and not hostname.endswith('.linkedin.com'):
         return False
     return True
 
@@ -107,7 +151,9 @@ def _canonical_domain(value):
 
 def _mapped_rows(file_contents, fields):
     reader = read_csv(file_contents)
-    headers = next(reader)
+    headers = next(reader, None)
+    if not headers:
+        return
     for values in reader:
         if not values:
             continue
@@ -128,14 +174,14 @@ def _mapped_rows(file_contents, fields):
 def import_leads_from_csv(file_contents, organization_id, job_id=None, column_mapping=None):
     try:
         org = Organization.objects.get(id=organization_id)
-    except Organization.DoesNotExist:
+    except (Organization.DoesNotExist, ValidationError, ValueError):
         logger.warning("Organization %s was not found for lead import", organization_id)
         return 'Organization not found'
     job = None
     if job_id:
         try:
             job = LeadImportJob.objects.all_tenants().get(id=job_id, organization=org)
-        except LeadImportJob.DoesNotExist:
+        except (LeadImportJob.DoesNotExist, ValidationError, ValueError):
             logger.warning("Lead import job %s was not found for organization %s", job_id, organization_id)
 
     if column_mapping is None:
