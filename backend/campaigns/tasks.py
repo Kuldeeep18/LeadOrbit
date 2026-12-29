@@ -1670,13 +1670,14 @@ def check_imap_bounces():
     if not getattr(django_settings, 'ENABLE_AUTO_BOUNCE_DETECTION', True):
         return "Bounce polling disabled"
 
-    accounts = (
-        ConnectedEmailAccount.objects.all_tenants().filter(
-            campaigns__enrolled_leads__last_sent_message_id__isnull=False,
-            campaigns__enrolled_leads__status__in=['ACTIVE', 'ENROLLED', 'FINISHED'],
-        )
-        .distinct()
+    # Exists keeps every condition on the same lead. A negated filter across the join
+    # would drop accounts that also have a lead with no sent messages.
+    sent_leads = CampaignLead.objects.all_tenants().filter(
+        Q(last_sent_message_id__isnull=False) | ~Q(sent_message_ids=[]),
+        campaign__connected_account=OuterRef('pk'),
+        status__in=['ACTIVE', 'ENROLLED', 'FINISHED'],
     )
+    accounts = ConnectedEmailAccount.objects.all_tenants().filter(Exists(sent_leads))
 
     total_bounced = 0
     scanned_messages = 0
@@ -1684,11 +1685,11 @@ def check_imap_bounces():
         try:
             if account.provider == 'GOOGLE':
                 candidates = find_gmail_bounce_candidates(account)
-            elif account.provider == 'CUSTOM':
+            elif account.provider in ('CUSTOM', 'SMTP') and account.imap_host:
                 candidates = find_imap_bounce_candidates(account)
             else:
                 logger.info(
-                    f"Skipping bounce polling for {account.email_address}: provider {account.provider} is not supported yet."
+                    f"Skipping bounce polling for {account.email_address}: no supported inbox for provider {account.provider}."
                 )
                 continue
         except Exception as exc:

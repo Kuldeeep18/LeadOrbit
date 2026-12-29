@@ -1,5 +1,6 @@
 import itertools
 import logging
+import re
 import uuid
 from base64 import urlsafe_b64decode
 from datetime import datetime, time, timedelta, timezone as dt_timezone
@@ -24,7 +25,12 @@ from campaigns.fields import decrypt_mailbox_credential, encrypt_mailbox_credent
 from campaigns.ai import _apply_merge_tags, personalize_email
 from campaigns.email_rendering import html_to_text, plain_text_to_html
 from campaigns.gmail_service import check_for_replies, send_gmail
-from campaigns.mailbox_service import find_imap_bounce_candidates, send_smtp_email
+from campaigns.mailbox_service import (
+    BOUNCE_FROM_KEYWORDS,
+    BOUNCE_SUBJECT_KEYWORDS,
+    find_imap_bounce_candidates,
+    send_smtp_email,
+)
 from campaigns.tasks import (
     _detect_reply_for_campaign_lead,
     _execute_condition_event_step,
@@ -2401,6 +2407,55 @@ class CampaignWorkflowTests(APITestCase):
         self.assertIn('marked 1 campaign leads as BOUNCED', result)
         mocked_find.assert_called_once_with(account)
         mocked_mark_read.assert_called_once_with(account, 'imap-bounce-1')
+
+    def _polled_accounts(self, provider, leads, **account_fields):
+        """Enroll one lead per dict in `leads` and return the account plus the ones polled over IMAP."""
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='poll-target@acme.test',
+            provider=provider,
+            **{'imap_host': 'imap.acme.test', 'imap_port': 993, **account_fields},
+        )
+        campaign = Campaign.objects.create(
+            organization=self.organization, name='Bounce selection', status='ACTIVE', connected_account=account,
+        )
+        for index, fields in enumerate(leads):
+            lead = Lead.objects.create(organization=self.organization, email=f'poll-lead-{index}@acme.test')
+            CampaignLead.objects.create(
+                organization=self.organization, campaign=campaign, lead=lead, **{'status': 'ACTIVE', **fields},
+            )
+        with (
+            self.settings(ENABLE_AUTO_BOUNCE_DETECTION=True),
+            patch('campaigns.tasks.find_imap_bounce_candidates', return_value=[]) as mocked_find,
+        ):
+            check_imap_bounces()
+        return account, [call.args[0] for call in mocked_find.call_args_list]
+
+    def test_check_imap_bounces_polls_account_with_only_sent_message_ids(self):
+        # The unsent lead must not hide the account: both conditions apply to the same lead.
+        account, polled = self._polled_accounts('CUSTOM', [{'sent_message_ids': ['mid-1']}, {}])
+        self.assertEqual(polled, [account])
+
+    def test_check_imap_bounces_polls_account_once_for_many_sent_leads(self):
+        account, polled = self._polled_accounts(
+            'CUSTOM', [{'sent_message_ids': ['mid-1']}, {'last_sent_message_id': 'mid-2'}],
+        )
+        self.assertEqual(polled, [account])
+
+    def test_check_imap_bounces_skips_account_without_an_open_sent_lead(self):
+        _, polled = self._polled_accounts('CUSTOM', [{'sent_message_ids': ['mid-1'], 'status': 'BOUNCED'}, {}])
+        self.assertEqual(polled, [])
+
+    def test_check_imap_bounces_polls_smtp_accounts(self):
+        account, polled = self._polled_accounts('SMTP', [{'last_sent_message_id': 'mid-1'}])
+        self.assertEqual(polled, [account])
+
+    def test_check_imap_bounces_skips_smtp_account_without_imap(self):
+        _, polled = self._polled_accounts(
+            'SMTP', [{'last_sent_message_id': 'mid-1'}], imap_host=None, imap_port=None,
+        )
+        self.assertEqual(polled, [])
 
     @override_settings(ENABLE_AUTO_BOUNCE_DETECTION=True)
     def test_check_imap_bounces_keeps_message_unread_when_processing_fails(self):
@@ -5697,3 +5752,94 @@ class SendEmailStepClaimLockRaceTests(APITestCase):
             mock_send.assert_called_once()
 
 
+class FakeImapInbox:
+    """An IMAP inbox of unread messages that answers SEARCH by header, as RFC 3501 describes."""
+
+    def __init__(self, messages, search_status='OK'):
+        self.messages = messages
+        self.search_status = search_status
+        self.fetched = []
+        self.empty_uids = set()
+        self.close = MagicMock()
+        self.logout = MagicMock()
+
+    def select(self, mailbox):
+        return 'OK', [str(len(self.messages)).encode()]
+
+    def uid(self, command, *args):
+        if command == 'search':
+            self.criteria = ' '.join(args[1:])
+            keys = re.findall(r'(FROM|SUBJECT) "([^"]*)"', self.criteria)
+            hits = [
+                uid for uid, raw in self.messages.items()
+                if not keys or any(
+                    text.lower() in str(message_from_bytes(raw).get(header, '')).lower() for header, text in keys
+                )
+            ]
+            return self.search_status, [' '.join(hits).encode()]
+        uid, parts = args
+        self.fetched.append((uid, parts))
+        if uid in self.empty_uids:
+            return 'OK', [None]
+        return 'OK', [(f'{uid} (UID {uid} BODY[] {{0}}'.encode(), self.messages[uid]), b')']
+
+
+class FindImapBounceCandidatesTests(SimpleTestCase):
+    account = MagicMock(email_address='sender@acme.test')
+    ordinary = b'From: friend@acme.test\r\nSubject: Lunch\r\n\r\nHello\r\n'
+
+    @staticmethod
+    def bounce(recipient, sender='MAILER-DAEMON@mx.test', subject='Undelivered Mail Returned to Sender'):
+        return (
+            f'From: {sender}\r\nSubject: {subject}\r\nX-Failed-Recipients: {recipient}\r\n\r\nFailed\r\n'
+        ).encode()
+
+    def find(self, inbox, **kwargs):
+        with patch('campaigns.mailbox_service._connect_imap', return_value=inbox):
+            return find_imap_bounce_candidates(self.account, **kwargs)
+
+    def test_finds_old_bounce_behind_ordinary_unread_mail_without_downloading_it(self):
+        messages = {'1': self.bounce('gone@acme.test')}
+        messages.update({str(uid): self.ordinary for uid in range(2, 42)})
+        inbox = FakeImapInbox(messages)
+
+        found = self.find(inbox)
+
+        self.assertEqual([item['message_id'] for item in found], ['1'])
+        self.assertEqual(found[0]['failed_recipients'], ['gone@acme.test'])
+        # Only the bounce is downloaded, and PEEK keeps it unread.
+        self.assertEqual(inbox.fetched, [('1', '(BODY.PEEK[])')])
+        inbox.logout.assert_called_once()
+
+    def test_matches_every_bounce_keyword(self):
+        by_subject = [{'sender': 'mx@mx.test', 'subject': keyword.title()} for keyword in BOUNCE_SUBJECT_KEYWORDS]
+        by_sender = [{'sender': f'{keyword}@mx.test', 'subject': 'Hi'} for keyword in BOUNCE_FROM_KEYWORDS]
+        for fields in by_subject + by_sender:
+            with self.subTest(**fields):
+                found = self.find(FakeImapInbox({'7': self.bounce('gone@acme.test', **fields)}))
+                self.assertEqual([item['message_id'] for item in found], ['7'])
+
+    def test_search_joins_all_keywords_with_prefix_or(self):
+        inbox = FakeImapInbox({})
+        self.find(inbox)
+        # IMAP reads adjacent keys as AND, so n keywords need exactly n - 1 leading ORs.
+        joins = len(BOUNCE_SUBJECT_KEYWORDS) + len(BOUNCE_FROM_KEYWORDS) - 1
+        self.assertTrue(inbox.criteria.startswith('UNSEEN ' + 'OR ' * joins + 'SUBJECT "'), inbox.criteria)
+
+    def test_max_results_limits_bounces_to_the_newest(self):
+        inbox = FakeImapInbox({str(uid): self.bounce(f'gone-{uid}@acme.test') for uid in range(1, 6)})
+        found = self.find(inbox, max_results=2)
+        self.assertEqual([item['message_id'] for item in found], ['4', '5'])
+
+    def test_unusable_newer_matches_do_not_hide_an_older_bounce(self):
+        # An empty body is skipped on every poll, so it must not use up max_results.
+        inbox = FakeImapInbox({str(uid): self.bounce(f'gone-{uid}@acme.test') for uid in range(1, 5)})
+        inbox.empty_uids = {'3', '4'}
+        found = self.find(inbox, max_results=2)
+        self.assertEqual([item['message_id'] for item in found], ['1', '2'])
+
+    def test_rejected_search_is_logged(self):
+        inbox = FakeImapInbox({'1': self.bounce('gone@acme.test')}, search_status='NO')
+        with self.assertLogs('campaigns.mailbox_service', 'WARNING'):
+            self.assertEqual(self.find(inbox), [])
+        self.assertEqual(inbox.fetched, [])
