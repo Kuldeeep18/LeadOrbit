@@ -1,69 +1,79 @@
-# API Contracts
-The platform uses semantic REST principles built via Django REST Framework. Authentication is managed via JWT.
+# API contracts
 
-## General Principles
-- **Base Path**: `/api/v1/`
-- **Auth**: `Header: Authorization: Bearer <token>`
-- **Response Structure (Success)**: 200/201 HTTP Status Code, raw JSON object or array.
-- **Response Structure (Error)**: 4xx/5xx HTTP Status Code, `{"detail": "Error message explanation"}`
+Use the base path `/api/v1/` for all routes below. Send JSON unless a route
+specifies multipart form data. For authenticated requests, send
+`Authorization: Bearer <access>`. Depending on the endpoint, errors contain
+`detail`, `error`, or a mapping of field names to validation messages.
 
-## Endpoints
+## Accounts and tokens
 
-### 1. Authentication
-**`POST /api/v1/auth/login/`**
-- **Req**: `{"email": "user@co.com", "password": "xyz"}`
-- **Res**: `{"access_token": "jwt...", "refresh_token": "jwt..."}`
+| Method and path | Request fields | Success response |
+| --- | --- | --- |
+| `POST auth/register/` | `email`, `password`, `organization_name` | 201 with `user`, `access`, `refresh` and boolean `verification_email_sent` |
+| `POST token/` | `email`, `password` | 200 with `access` and `refresh` |
+| `POST token/refresh/` | `refresh` | 200 with a new `access` token |
 
-**`POST /api/v1/auth/register/`**
-- **Req**: `{"email": "...", "password": "...", "organization_name": "..."}`
-- **Res**: `{"access_token": "...", "organization_id": "..."}`
+## Leads and CSV imports
 
-### 2. Leads
-**`GET /api/v1/leads/`**
-- **Query Params**: `?page=1&page_size=50&status=active&search=smith`
-- **Res**: `{"count": 12, "next": null, "previous": null, "results": [...]}`
+- `GET leads/` returns a JSON array. Use `status=active` or
+  `status=unsubscribed`, comma-separated tag IDs in `tags`, or
+  `created_after` and `created_before` to narrow the results.
+- `POST leads/` accepts a lead such as
+  `{"email":"sam@example.org","first_name":"Sam","custom_data":{"role":"CEO"}}`
+  and returns the created lead (201).
+- `POST leads/import_csv/` accepts multipart form data with a CSV in `file`
+  and an optional JSON object encoded as text in `mapping`. Include a header
+  and at least one data row. A 202 response confirms receipt, for example
+  `{"message":"File received. Processing in background.","filename":"leads.csv","job_id":"<uuid>"}`.
+  Poll `GET lead-import-jobs/{job_id}/` for the import result.
 
-**`POST /api/v1/leads/`**
-- **Req**: `{"email": "...", "first_name": "...", "custom_data": {"role": "CEO"}}`
-- **Res**: Lead Object
+## Campaigns and sequences
 
-**`POST /api/v1/leads/import/`**
-- **Req**: `multipart/form-data` with `file` (CSV), plus JSON configuration mapping CSV columns to Lead fields.
-- **Res**: `{"task_id": "uuid", "message": "Import queued successfully"}`
+`GET campaigns/` returns an array of campaigns including `steps`,
+`enrolled_count` and delivery counters. Create a campaign with
+`POST campaigns/` (201) or update it with `PATCH campaigns/{id}/` (200).
+Both return the campaign object. For example, create a one-step campaign with:
 
-### 3. Campaigns
-**`GET /api/v1/campaigns/`**
-- **Res**: List of Campaigns with aggregated active counts (paginated).
-
-**`POST /api/v1/campaigns/`**
-- **Req**: `{"name": "Q3 Outreach", "settings": {"schedule": "..."}}`
-- **Res**: Campaign Object
-
-**`POST /api/v1/campaigns/{id}/enroll/`**
-- **Req**: `{"lead_ids": ["uuid", "uuid"], "tag_ids": ["uuid"]}`
-- **Res**: `{"enrolled_count": 50}`
-
-### 4. Sequences
-**`POST /api/v1/campaigns/{id}/steps/`**
-- **Req**: `{"step_order": 1, "channel_type": "EMAIL", "delay_minutes": 0, "template_subject": "Hello {{first_name}}", "template_body": "..."}`
-- **Res**: SequenceStep Object
-
-### 5. Analytics
-**`GET /api/v1/campaigns/{id}/analytics/`**
-- **Res**: 
 ```json
 {
-  "total_enrolled": 500,
-  "metrics": {
-    "sent": 450,
-    "opened": 200,
-    "clicked": 50,
-    "replied": 25,
-    "bounced": 5
-  },
-  "rates": {
-    "open_rate": 0.44,
-    "reply_rate": 0.05
-  }
+  "name": "Q3 outreach",
+  "settings": {},
+  "steps": [
+    {
+      "channel_type": "EMAIL",
+      "delay_minutes": 0,
+      "template_subject": "Welcome",
+      "template_body": "Hello {{first_name}}"
+    }
+  ]
 }
 ```
+
+The array determines step order. When replacing a sequence, send the full
+list with existing step IDs for retained steps. Omit the array to leave the
+sequence unchanged. The serializer also accepts `settings.steps`.
+
+- `POST campaigns/{id}/enroll/` accepts `{"lead_ids":["<lead-uuid>"]}`.
+  The response has a `message` describing newly enrolled leads and
+  `total_enrolled` for the whole campaign.
+- `GET campaigns/{id}/leads/` accepts `status`, `limit` (default 50, range
+  1–200) and `offset` (default 0). It returns `campaign_id`, `total_leads`,
+  `offset`, `limit` and a `leads` array.
+
+## Analytics
+
+`GET campaigns/{id}/metrics/` returns flat counts and percentages. An empty
+campaign returns:
+
+```json
+{
+  "total_leads": 0, "active": 0, "replied": 0, "bounced": 0,
+  "opened": 0, "clicked": 0, "engagement_rate": 0,
+  "conversion_rate": 0, "click_through_rate": 0
+}
+```
+
+Nonempty results also include `campaign_id` and `campaign_name`.
+`GET analytics/dashboard/?days=30` returns organization totals and rates,
+`time_series` (labels, sent, opened and replied arrays), `campaign_stats`
+and `recent_activity`.
