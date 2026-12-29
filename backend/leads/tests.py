@@ -853,6 +853,24 @@ class LeadIsolationAPITests(APITestCase):
         self.assertFalse(Lead.objects.filter(id=self.lead_a.id).exists())
         self.assertTrue(Lead.objects.filter(id=self.lead_b.id).exists())
 
+    def test_delete_all_ignores_list_filters_and_reports_lead_count(self):
+        tagged = Lead.objects.filter(organization=self.org_a).first()
+        self.assertIsNotNone(tagged)
+        tag = _make_tag(self.org_a, 'Cascade')
+        LeadTag.objects.create(lead=tagged, tag=tag, organization=self.org_a)
+        org_lead_count = Lead.objects.filter(organization=self.org_a).count()
+
+        self.client.force_authenticate(self.user_a)
+        response = self.client.delete('/api/v1/leads/delete-all/?status=active&search=nobody')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.data['message'],
+            f'Successfully deleted {org_lead_count} leads.',
+        )
+        self.assertFalse(Lead.objects.filter(organization=self.org_a).exists())
+        self.assertTrue(Lead.objects.filter(id=self.lead_b.id).exists())
+
     def test_member_can_list_but_cannot_create_leads(self):
         self.client.force_authenticate(self.member_a)
 
@@ -1296,11 +1314,26 @@ class LeadFilterTests(APITestCase):
                                      [str(pk) for pk in expected])
 
     def test_invalid_ordering_returns_400(self):
-        for field in ('password', 'organization__name', '--score', '', 'email,score'):
+        for field in ('password', 'organization__name', '--score', 'email,score'):
             with self.subTest(field=field):
                 response = self._get(ordering=field)
                 self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
                 self.assertIn('ordering', response.data)
+
+    def test_blank_ordering_uses_default_created_at_order(self):
+        expected = list(
+            Lead.objects.filter(organization=self.org)
+            .order_by('-created_at', 'pk')
+            .values_list('pk', flat=True)
+        )
+        for blank in ('', '   '):
+            with self.subTest(ordering=blank):
+                response = self._get(ordering=blank)
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.assertEqual(
+                    [str(item['id']) for item in response.data],
+                    [str(pk) for pk in expected],
+                )
 
     def test_multi_tag_ordering_query_count(self):
         LeadTag.objects.create(lead=self.lead_vip, tag=self.tag_cold, organization=self.org)
