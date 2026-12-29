@@ -213,12 +213,12 @@ class AuthViewSet(viewsets.GenericViewSet):
                 )
             new_password = payload.get('new_password')
             current_password = payload.get('current_password')
-            if new_password is not None and not isinstance(new_password, str):
+            if 'new_password' in payload and not isinstance(new_password, str):
                 return Response(
                     {'new_password': ['This field must be a string.']},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-            if current_password is not None and not isinstance(current_password, str):
+            if 'current_password' in payload and not isinstance(current_password, str):
                 return Response(
                     {'current_password': ['This field must be a string.']},
                     status=status.HTTP_400_BAD_REQUEST,

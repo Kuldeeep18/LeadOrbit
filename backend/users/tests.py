@@ -145,6 +145,8 @@ class AuthMeViewTests(APITestCase):
             ('new_password', ['EvenStronger123!']),
             ('current_password', 12345678),
             ('current_password', {'password': 'StrongPass123!'}),
+            ('new_password', None),
+            ('current_password', None),
         ):
             with self.subTest(field=field, value=value):
                 payload = {
