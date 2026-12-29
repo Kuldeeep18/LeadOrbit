@@ -137,6 +137,29 @@ class AuthMeViewTests(APITestCase):
                 self.assertEqual(response.status_code, 400)
                 self.assertEqual(response.json(), {'detail': 'Request body must be a JSON object.'})
 
+    def test_patch_me_rejects_non_string_passwords_without_saving(self):
+        before_hash = self.user.password
+        for field, value in (
+            ('new_password', 12345678),
+            ('new_password', True),
+            ('new_password', ['EvenStronger123!']),
+            ('current_password', 12345678),
+            ('current_password', {'password': 'StrongPass123!'}),
+        ):
+            with self.subTest(field=field, value=value):
+                payload = {
+                    'organization_name': 'Should Not Stick',
+                    'current_password': 'StrongPass123!',
+                    'new_password': 'EvenStronger123!',
+                    field: value,
+                }
+                response = self.client.patch('/api/v1/auth/me/', payload, format='json')
+                self.user.refresh_from_db()
+                self.organization.refresh_from_db()
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertEqual(self.user.password, before_hash)
+                self.assertNotEqual(self.organization.name, 'Should Not Stick')
+
     def test_me_get_and_supported_patch_formats(self):
         url = '/api/v1/auth/me/'
         response = self.client.get(url)
