@@ -185,7 +185,9 @@ def find_imap_bounce_candidates(account, max_results=25):
 
         message_ids = [item.decode('utf-8') for item in (data[0] or b'').split() if item]
         candidates = []
-        for message_id in message_ids[-max_results:]:
+        for message_id in reversed(message_ids):
+            if len(candidates) >= max_results:
+                break
             # BODY.PEEK leaves the \Seen flag alone; fetching RFC822 would mark every
             # unread message in the user's inbox as read, bounce or not.
             status, fetch_data = client.uid('fetch', message_id, '(BODY.PEEK[])')
@@ -216,7 +218,7 @@ def find_imap_bounce_candidates(account, max_results=25):
                 logger.warning(f"Skipping IMAP bounce candidate {message_id}: {exc}")
                 continue
 
-        return candidates
+        return candidates[::-1]
     finally:
         try:
             client.close()

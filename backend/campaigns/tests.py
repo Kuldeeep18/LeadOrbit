@@ -2425,7 +2425,10 @@ class CampaignWorkflowTests(APITestCase):
             CampaignLead.objects.create(
                 organization=self.organization, campaign=campaign, lead=lead, **{'status': 'ACTIVE', **fields},
             )
-        with patch('campaigns.tasks.find_imap_bounce_candidates', return_value=[]) as mocked_find:
+        with (
+            self.settings(ENABLE_AUTO_BOUNCE_DETECTION=True),
+            patch('campaigns.tasks.find_imap_bounce_candidates', return_value=[]) as mocked_find,
+        ):
             check_imap_bounces()
         return account, [call.args[0] for call in mocked_find.call_args_list]
 
@@ -5756,6 +5759,7 @@ class FakeImapInbox:
         self.messages = messages
         self.search_status = search_status
         self.fetched = []
+        self.empty_uids = set()
         self.close = MagicMock()
         self.logout = MagicMock()
 
@@ -5775,6 +5779,8 @@ class FakeImapInbox:
             return self.search_status, [' '.join(hits).encode()]
         uid, parts = args
         self.fetched.append((uid, parts))
+        if uid in self.empty_uids:
+            return 'OK', [None]
         return 'OK', [(f'{uid} (UID {uid} BODY[] {{0}}'.encode(), self.messages[uid]), b')']
 
 
@@ -5824,6 +5830,13 @@ class FindImapBounceCandidatesTests(SimpleTestCase):
         inbox = FakeImapInbox({str(uid): self.bounce(f'gone-{uid}@acme.test') for uid in range(1, 6)})
         found = self.find(inbox, max_results=2)
         self.assertEqual([item['message_id'] for item in found], ['4', '5'])
+
+    def test_unusable_newer_matches_do_not_hide_an_older_bounce(self):
+        # An empty body is skipped on every poll, so it must not use up max_results.
+        inbox = FakeImapInbox({str(uid): self.bounce(f'gone-{uid}@acme.test') for uid in range(1, 5)})
+        inbox.empty_uids = {'3', '4'}
+        found = self.find(inbox, max_results=2)
+        self.assertEqual([item['message_id'] for item in found], ['1', '2'])
 
     def test_rejected_search_is_logged(self):
         inbox = FakeImapInbox({'1': self.bounce('gone@acme.test')}, search_status='NO')
