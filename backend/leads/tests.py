@@ -72,6 +72,20 @@ class LeadImportTests(APITestCase):
         self.assertEqual(lead.linkedin_url, 'https://linkedin.com/in/alice')
         self.assertEqual(lead.phone, '+123456789')
 
+    def test_import_preserves_escaped_quotes_after_dialect_sample(self):
+        for mapping in (None, ['email', 'company', 'first_name']):
+            with self.subTest(mapping=mapping):
+                email = 'mapped@example.com' if mapping else 'auto@example.com'
+                data = 'email,company,first_name\n'
+                data += ''.join(f'u{i}@example.org,Acme,Sam\n' for i in range(100))
+                data += f'{email},"The ""Hello"", Company",Rae\n'
+
+                import_leads_from_csv(data, str(self.organization.id), column_mapping=mapping)
+
+                lead = Lead.objects.get(organization=self.organization, email=email)
+                self.assertEqual(lead.company, 'The "Hello", Company')
+                self.assertEqual(lead.first_name, 'Rae')
+
     def test_import_stores_non_standard_headers_as_custom_variables(self):
         csv_data = (
             "email,first_name,Industry,Meeting Time,Lead Source\n"

@@ -46,8 +46,8 @@ def read_csv(contents, *, as_dict=False, strict=False):
             dialect = csv.excel
     stream = io.StringIO(contents, newline='')
     if as_dict:
-        return csv.DictReader(stream, dialect=dialect)
-    return csv.reader(stream, dialect=dialect, strict=strict)
+        return csv.DictReader(stream, dialect=dialect, doublequote=True)
+    return csv.reader(stream, dialect=dialect, doublequote=True, strict=strict)
 
 
 def read_headers(contents):
