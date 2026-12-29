@@ -118,7 +118,8 @@ class CampaignViewSet(viewsets.ModelViewSet):
                 settings=deepcopy(source.settings),
                 connected_account=source.connected_account,
             )
-            SequenceStep.objects.bulk_create([
+            source_steps = list(source.steps.all().order_by('step_order', 'id'))
+            copied_steps = [
                 SequenceStep(
                     organization=source.organization,
                     campaign=duplicate,
@@ -128,8 +129,30 @@ class CampaignViewSet(viewsets.ModelViewSet):
                     template_subject=step.template_subject,
                     template_body=step.template_body,
                 )
-                for step in source.steps.all().order_by('step_order', 'id')
-            ])
+                for step in source_steps
+            ]
+            SequenceStep.objects.bulk_create(copied_steps)
+
+            step_id_map = {
+                source_step.pk: copied_step.pk
+                for source_step, copied_step in zip(source_steps, copied_steps)
+            }
+            settings = duplicate.settings
+            if isinstance(settings, dict) and isinstance(settings.get('steps'), list):
+                settings_changed = False
+                for configured_step in settings['steps']:
+                    if not isinstance(configured_step, dict) or configured_step.get('id') is None:
+                        continue
+                    try:
+                        source_step_id = uuid.UUID(str(configured_step['id']))
+                    except (ValueError, TypeError, AttributeError):
+                        continue
+                    copied_step_id = step_id_map.get(source_step_id)
+                    if copied_step_id is not None:
+                        configured_step['id'] = str(copied_step_id)
+                        settings_changed = True
+                if settings_changed:
+                    duplicate.save(update_fields=['settings'])
 
         return Response(self.get_serializer(duplicate).data, status=status.HTTP_201_CREATED)
 

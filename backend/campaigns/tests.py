@@ -622,6 +622,101 @@ class CampaignWorkflowTests(APITestCase):
         self.assertFalse(copied.steps.exists())
         self.assertEqual(copied.status, 'DRAFT')
 
+    def test_duplicate_campaign_remaps_settings_step_ids_for_updates(self):
+        source = Campaign.objects.create(
+            organization=self.organization,
+            name='Remapped sequence',
+            settings={'timezone': 'UTC'},
+        )
+        originals = [
+            SequenceStep.objects.create(
+                organization=self.organization,
+                campaign=source,
+                step_order=order,
+                channel_type=channel,
+                delay_minutes=delay,
+                template_subject=subject,
+                template_body=body,
+            )
+            for order, channel, delay, subject, body in [
+                (1, 'EMAIL', 0, 'Welcome', 'Hello'),
+                (2, 'WAIT', 1440, '', ''),
+            ]
+        ]
+        source_settings = {
+            'timezone': 'UTC',
+            'steps': [
+                {'id': str(originals[0].id), 'type': 'EMAIL', 'subject': 'Welcome', 'custom': 'keep'},
+                {'id': str(originals[1].id), 'type': 'WAIT', 'delay_value': 1, 'custom': 'also keep'},
+            ],
+        }
+        source.settings = source_settings
+        source.save(update_fields=['settings'])
+        original_step_values = list(
+            source.steps.order_by('step_order').values_list(
+                'id', 'step_order', 'channel_type', 'delay_minutes', 'template_subject', 'template_body',
+            )
+        )
+
+        duplicate_response = self.client.post(f'/api/v1/campaigns/{source.id}/duplicate/')
+        self.assertEqual(duplicate_response.status_code, status.HTTP_201_CREATED, duplicate_response.data)
+        duplicate_id = duplicate_response.data['id']
+        serialized_step_ids = [step['id'] for step in duplicate_response.data['steps']]
+        settings_step_ids = [step['id'] for step in duplicate_response.data['settings']['steps']]
+        self.assertEqual(settings_step_ids, serialized_step_ids)
+        self.assertEqual(
+            settings_step_ids,
+            [
+                str(step_id)
+                for step_id in Campaign.objects.get(pk=duplicate_id).steps.order_by(
+                    'step_order',
+                ).values_list('id', flat=True)
+            ],
+        )
+        self.assertEqual(
+            [step['custom'] for step in duplicate_response.data['settings']['steps']],
+            ['keep', 'also keep'],
+        )
+
+        update_response = self.client.patch(
+            f'/api/v1/campaigns/{duplicate_id}/',
+            {'settings': duplicate_response.data['settings']},
+            format='json',
+        )
+        self.assertEqual(update_response.status_code, status.HTTP_200_OK, update_response.data)
+        self.assertEqual(
+            [step['id'] for step in update_response.data['settings']['steps']],
+            [step['id'] for step in update_response.data['steps']],
+        )
+
+        source.refresh_from_db()
+        self.assertEqual(source.settings, source_settings)
+        self.assertEqual(
+            list(
+                source.steps.order_by('step_order').values_list(
+                    'id', 'step_order', 'channel_type', 'delay_minutes', 'template_subject', 'template_body',
+                )
+            ),
+            original_step_values,
+        )
+
+    def test_duplicate_campaign_leaves_malformed_settings_steps_unchanged(self):
+        malformed_settings = (
+            ['not', 'an', 'object'],
+            {'steps': {'id': 'not-a-list'}},
+            {'steps': [None, 'not-an-object', {'id': 'not-a-uuid'}]},
+        )
+        for index, settings in enumerate(malformed_settings):
+            with self.subTest(settings=settings):
+                source = Campaign.objects.create(
+                    organization=self.organization,
+                    name=f'Malformed settings {index}',
+                    settings=settings,
+                )
+                response = self.client.post(f'/api/v1/campaigns/{source.id}/duplicate/')
+                self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+                self.assertEqual(response.data['settings'], settings)
+
     def test_duplicate_requires_manager_permission_and_post(self):
         original = Campaign.objects.create(organization=self.organization, name='Restricted')
         url = f'/api/v1/campaigns/{original.id}/duplicate/'
