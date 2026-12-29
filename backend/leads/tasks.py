@@ -1,5 +1,6 @@
 import idna
 import re
+from urllib.parse import urlparse
 from celery import shared_task
 from django.conf import settings
 from campaigns.ai import _get_gemini_api_key
@@ -12,6 +13,33 @@ from tenants.models import Organization
 import logging
 
 logger = logging.getLogger(__name__)
+
+MAX_IMPORT_ERROR_LOG = 100
+
+LEAD_FIELD_MAX_LENGTHS = {
+    'email': 254,
+    'first_name': 100,
+    'last_name': 100,
+    'company': 255,
+    'linkedin_url': 255,
+    'phone': 50,
+}
+
+
+def _append_import_error(error_log, row_number, email, error_message):
+    if len(error_log) < MAX_IMPORT_ERROR_LOG:
+        error_log.append({
+            'row': row_number,
+            'email': email,
+            'error': error_message,
+        })
+
+
+def _validate_linkedin_url(url):
+    if not url:
+        return True
+    parsed = urlparse(url)
+    return parsed.scheme.lower() in {'http', 'https'} and bool(parsed.netloc)
 
 def _normalize_custom_variable_key(value):
     return re.sub(r'[^a-z0-9]+', '_', (value or '').strip().lower()).strip('_')
@@ -86,7 +114,11 @@ def _mapped_rows(file_contents, fields):
 
 @shared_task
 def import_leads_from_csv(file_contents, organization_id, job_id=None, column_mapping=None):
-    org = Organization.objects.get(id=organization_id)
+    try:
+        org = Organization.objects.get(id=organization_id)
+    except Organization.DoesNotExist:
+        logger.warning("Organization %s was not found for lead import", organization_id)
+        return 'Organization not found'
     job = None
     if job_id:
         try:
@@ -115,51 +147,40 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None, column_ma
         .values_list('domain', flat=True)
     } - {''}
 
+    if not has_email_header:
+        failed_count = 1
+        _append_import_error(error_log, 1, '', 'Missing required column: email')
+        if job:
+            job.total_rows = 0
+            job.imported_count = 0
+            job.failed_count = failed_count
+            job.error_log = error_log
+            job.save()
+        summary = f"Processed 0 new, 0 updated, {failed_count} failed for organization {org.name}"
+        logger.info(summary)
+        return summary
+
     for row_number, (normalized_row, custom_variables) in enumerate(rows, start=2):
         total_rows += 1
 
-        if not has_email_header:
-            failed_count += 1
-            error_log.append({
-                'row': row_number,
-                'email': '',
-                'error': 'Missing required column: email',
-                'data': normalized_row,
-            })
-            continue
         email = _get_field(normalized_row, *STANDARD_FIELD_ALIASES['email'])
         if not email:
             failed_count += 1
-            error_log.append({
-                'row': row_number,
-                'email': '',
-                'error': 'Missing email address',
-                'data': normalized_row,
-            })
+            _append_import_error(error_log, row_number, '', 'Missing email address')
             continue
 
         try:
             validate_email(email)
         except ValidationError:
             failed_count += 1
-            error_log.append({
-                'row': row_number,
-                'email': email,
-                'error': 'Invalid email format',
-                'data': normalized_row,
-            })
+            _append_import_error(error_log, row_number, email, 'Invalid email format')
             continue
 
         if blocked_domains:
             email_domain = _canonical_domain(email.rsplit('@', 1)[1])
             if not email_domain:
                 failed_count += 1
-                error_log.append({
-                    'row': row_number,
-                    'email': email,
-                    'error': 'Invalid email format',
-                    'data': normalized_row,
-                })
+                _append_import_error(error_log, row_number, email, 'Invalid email format')
                 continue
             domain_parts = email_domain.split('.')
             if any(
@@ -167,24 +188,14 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None, column_ma
                 for i in range(len(domain_parts) - 1)
             ):
                 failed_count += 1
-                error_log.append({
-                    'row': row_number,
-                    'email': email,
-                    'error': 'Blocked domain',
-                    'data': normalized_row,
-                })
+                _append_import_error(error_log, row_number, email, 'Blocked domain')
                 continue
 
         # Reject duplicate email addresses within this CSV file.
         email_key = email.strip().lower()
         if email_key in seen_emails:
             failed_count += 1
-            error_log.append({
-                'row': row_number,
-                'email': email,
-                'error': 'Duplicate email address',
-                'data': normalized_row,
-            })
+            _append_import_error(error_log, row_number, email, 'Duplicate email address')
             continue
 
         seen_emails.add(email_key)
@@ -213,6 +224,33 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None, column_ma
                 elif phone:
                     phone = '+' + phone  # best-effort prefix
 
+        if not _validate_linkedin_url(linkedin_url):
+            failed_count += 1
+            _append_import_error(error_log, row_number, email, 'Invalid LinkedIn URL')
+            continue
+
+        field_values = {
+            'email': email,
+            'first_name': first_name,
+            'last_name': last_name,
+            'company': company,
+            'linkedin_url': linkedin_url,
+            'phone': phone,
+        }
+        oversized_fields = [
+            name for name, val in field_values.items()
+            if val and len(val) > LEAD_FIELD_MAX_LENGTHS[name]
+        ]
+        if oversized_fields:
+            failed_count += 1
+            _append_import_error(
+                error_log,
+                row_number,
+                email,
+                f"Field exceeds maximum length: {', '.join(oversized_fields)}",
+            )
+            continue
+
         try:
             # Create or update the Lead for this organization. Matching is case-insensitive
             # so "John@Acme.com" and "john@acme.com" stay one lead and get one email.
@@ -237,14 +275,9 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None, column_ma
                 incoming_custom = {key: value for key, value in custom_variables.items() if value}
                 lead.custom_variables = {**existing_custom, **incoming_custom}
                 lead.save()
-        except Exception as exc:
+        except Exception:
             failed_count += 1
-            error_log.append({
-                'row': row_number,
-                'email': email,
-                'error': str(exc),
-                'data': normalized_row,
-            })
+            _append_import_error(error_log, row_number, email, 'Failed to save lead record')
             logger.exception("Failed to import lead row %s for organization %s", row_number, org.id)
             continue
 

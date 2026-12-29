@@ -322,6 +322,64 @@ class LeadImportTests(APITestCase):
         )
         self.assertEqual([entry['error'] for entry in job.error_log], ['Blocked domain'] * 4)
 
+    def test_import_handles_missing_organization_gracefully(self):
+        result = import_leads_from_csv('email,first_name\na@example.com,A\n', str(uuid.uuid4()))
+        self.assertEqual(result, 'Organization not found')
+
+    def test_import_fails_fast_and_bounds_error_log_on_missing_email_header(self):
+        job = self._make_job('missing-email-header.csv')
+        rows = '\n'.join(f'Alice{i},Smith{i},Acme' for i in range(150))
+        csv_data = f'first_name,last_name,company\n{rows}\n'
+
+        import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+        job.refresh_from_db()
+        self.assertEqual(job.total_rows, 0)
+        self.assertEqual(job.imported_count, 0)
+        self.assertEqual(job.failed_count, 1)
+        self.assertEqual(len(job.error_log), 1)
+        self.assertEqual(job.error_log[0]['error'], 'Missing required column: email')
+        self.assertNotIn('data', job.error_log[0])
+
+    def test_import_enforces_field_max_length_bounds_and_linkedin_url_scheme(self):
+        job = self._make_job('bounds-and-urls.csv')
+        long_first = 'A' * 101
+        long_company = 'C' * 256
+        long_phone = '1' * 55
+        csv_data = (
+            'email,first_name,last_name,company,linkedin_url,phone\n'
+            f'longfirst@example.com,{long_first},Doe,Acme,https://linkedin.com/in/ok,+12345\n'
+            f'longcomp@example.com,Jane,Doe,{long_company},https://linkedin.com/in/ok,+12345\n'
+            f'longphone@example.com,Jane,Doe,Acme,https://linkedin.com/in/ok,{long_phone}\n'
+            'badurl1@example.com,Jane,Doe,Acme,javascript:alert(1),+12345\n'
+            'badurl2@example.com,Jane,Doe,Acme,ftp://linkedin.com/in/jane,+12345\n'
+            'ok@example.com,Jane,Doe,Acme,https://linkedin.com/in/jane,+1234567890\n'
+        )
+
+        import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+        job.refresh_from_db()
+        self.assertEqual(job.total_rows, 6)
+        self.assertEqual(job.imported_count, 1)
+        self.assertEqual(job.failed_count, 5)
+        self.assertEqual(len(job.error_log), 5)
+        self.assertTrue(all('data' not in entry for entry in job.error_log))
+        self.assertTrue(Lead.objects.filter(organization=self.organization, email='ok@example.com').exists())
+
+    def test_import_sanitizes_unexpected_save_errors_without_exposing_raw_db_error(self):
+        job = self._make_job('db-error.csv')
+        csv_data = 'email,first_name\nsafe@example.com,Alice\n'
+
+        with patch('leads.tasks.Lead.objects.all_tenants') as mock_mgr:
+            mock_mgr.return_value.filter.return_value.first.return_value = None
+            mock_mgr.return_value.create.side_effect = RuntimeError('DETAIL: raw postgres constraint secret')
+            import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+        job.refresh_from_db()
+        self.assertEqual(job.failed_count, 1)
+        self.assertEqual(job.error_log[0]['error'], 'Failed to save lead record')
+        self.assertNotIn('raw postgres', json.dumps(job.error_log))
+
     def test_blocked_idna2008_domain_distinguishes_sharp_s_from_ss(self):
         self._block_domain('xn--strae-oqa.de')
         job = self._make_job('blocked-idna2008.csv')
