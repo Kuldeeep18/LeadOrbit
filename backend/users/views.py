@@ -6,6 +6,7 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from django.conf import settings
+from django.db import transaction
 from django.contrib.auth.password_validation import validate_password
 from django.core import signing
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -417,17 +418,40 @@ class AuthViewSet(viewsets.GenericViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        user = request.user
-        update_fields = ['is_active']
-        user.is_active = False
-
-        if not user.deletion_scheduled_at:
-            user.deletion_scheduled_at = timezone.now() + timedelta(days=30)
-            update_fields.append('deletion_scheduled_at')
-
-        user.save(update_fields=update_fields)
+        with transaction.atomic():
+            if request.user.organization_id:
+                Organization.objects.select_for_update().filter(
+                    pk=request.user.organization_id
+                ).first()
+            user = User.objects.select_for_update().get(pk=request.user.pk)
+            if (
+                user.is_active
+                and user.is_email_verified
+                and user.role == User.ROLE_ADMIN
+                and user.organization_id
+                and not User.objects.filter(
+                    organization_id=user.organization_id,
+                    role=User.ROLE_ADMIN,
+                    is_active=True,
+                    is_email_verified=True,
+                ).exclude(pk=user.pk).exists()
+                and User.objects.filter(
+                    organization_id=user.organization_id, is_active=True
+                ).exclude(pk=user.pk).exists()
+            ):
+                return Response(
+                    {'detail': 'You are the last active admin of this organization. Transfer admin rights to another member or delete the organization before deactivating your account.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            update_fields = ['is_active']
+            user.is_active = False
+            if not user.deletion_scheduled_at:
+                user.deletion_scheduled_at = timezone.now() + timedelta(days=30)
+                update_fields.append('deletion_scheduled_at')
+            user.save(update_fields=update_fields)
 
         return Response(
             {'message': 'Account scheduled for deletion in 30 days.'},
             status=status.HTTP_200_OK,
         )
+
