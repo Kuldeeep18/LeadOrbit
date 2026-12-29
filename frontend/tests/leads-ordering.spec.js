@@ -57,3 +57,27 @@ test('re-run replaces default sources with only the saved choices', async ({ pag
   await expect(page.locator('#src-web')).not.toBeChecked();
   await expect(page.locator('#scrape-history-list img')).toHaveCount(0);
 });
+
+test('CSV export honors Content-Disposition filename and sanitizes unsafe values', async ({ page }) => {
+  const cases = [
+    { header: 'attachment; filename="q4-leads.csv"', expected: 'q4-leads.csv' },
+    { header: "attachment; filename*=UTF-8''my%20leads%202026.csv", expected: 'my leads 2026.csv' },
+    { header: 'attachment; filename="../../evil:name?.csv"', expected: 'evil_name_.csv' },
+    { header: null, expected: 'leads.csv' },
+  ];
+
+  for (const { header, expected } of cases) {
+    await page.unroute('**/api/v1/leads/export-csv/**');
+    await page.route('**/api/v1/leads/export-csv/**', route => {
+      const headers = header ? { 'Content-Disposition': header } : {};
+      return route.fulfill({ status: 200, contentType: 'text/csv', headers, body: 'email\na@b.test\n' });
+    });
+
+    await page.goto('/leads.html');
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page.locator('#export-csv-btn').click(),
+    ]);
+    expect(download.suggestedFilename()).toBe(expected);
+  }
+});
