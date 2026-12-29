@@ -26,11 +26,19 @@ If `TRACKING_CNAME_TARGET` is not set, CNAME verification fails safely with an a
 
 LeadOrbit queries the `CNAME` record directly for your custom tracking domain and requires it to point directly to `TRACKING_CNAME_TARGET`. Chained CNAMEs (e.g. `track.company.com -> alias.company.com -> target`) are not followed.
 
-## 5. HTTPS / TLS Certificate Requirements
+## 5. Endpoint Isolation
+
+Verified custom tracking domains are strictly isolated to click-tracking and open-tracking endpoints only:
+
+- Allowed paths: `/api/v1/clicks/track/`, `/api/v1/opens/track/`, and their rewritten aliases (`/track/click`, `/c`, `/track/open`, `/o`).
+- All other paths (such as `/admin/`, `/api/v1/token/`, `/api/v1/auth/register/`, `/api/v1/webhooks/email/`, `/api/v1/unsubscribe/...`, and application API routes) return `404 Not Found` when accessed via a verified custom tracking domain.
+- Primary application and API hosts (`request.custom_domain_org is None`) remain unaffected.
+
+## 6. HTTPS / TLS Certificate Requirements
 
 DNS CNAME verification does **not** provision TLS certificates. Your reverse proxy / edge infrastructure (such as Caddy with on-demand TLS) must be configured to terminate HTTPS for verified customer tracking domains and forward `X-Forwarded-Proto: https` and the original `Host` header.
 
-## 6. Troubleshooting
+## 7. Troubleshooting
 
 - **DNS propagation**: New or updated CNAME records may take several minutes to propagate.
 - **Proxied DNS (e.g., Cloudflare orange cloud)**: Proxying may flatten the CNAME into an `A` record; set the record to **DNS only** during verification.

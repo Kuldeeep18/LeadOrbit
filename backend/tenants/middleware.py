@@ -6,6 +6,7 @@ from django.apps import apps
 from django.conf import settings
 from django.core.exceptions import DisallowedHost
 from django.db import connection
+from django.http import HttpResponseNotFound
 from django.utils.deprecation import MiddlewareMixin
 
 logger = logging.getLogger(__name__)
@@ -80,11 +81,12 @@ def in_tenant_request():
 
 class CustomDomainMiddleware(MiddlewareMixin):
     """
-    Resolve verified custom tracking domains to their Organization and
-    internally route tracking paths to the click-tracking endpoint.
+    Resolve verified custom tracking domains to their Organization,
+    internally route tracking aliases, and block all non-tracking paths.
     """
     _CLICK_ALIASES = {'/track/click', '/track/click/', '/c', '/c/'}
     _OPEN_ALIASES = {'/track/open', '/track/open/', '/o', '/o/'}
+    _ALLOWED_TRACKING_PATHS = {'/api/v1/clicks/track/', '/api/v1/opens/track/'}
 
     def process_request(self, request):
         request.custom_domain_org = None
@@ -111,6 +113,9 @@ class CustomDomainMiddleware(MiddlewareMixin):
             request.path_info = '/api/v1/clicks/track/'
         elif request.path_info in self._OPEN_ALIASES:
             request.path_info = '/api/v1/opens/track/'
+
+        if request.path_info not in self._ALLOWED_TRACKING_PATHS:
+            return HttpResponseNotFound()
         return None
 
 class TenantMiddleware:

@@ -138,6 +138,49 @@ class CustomDomainMiddlewareTests(TestCase):
     def test_unverified_or_unrelated_host_does_not_attach_org_or_rewrite(self):
         for host in ('track.unverified.example.com', 'evil.example.com'):
             request = self.factory.get('/track/click/?t=abc', HTTP_HOST=host)
-            self.middleware.process_request(request)
+            response = self.middleware.process_request(request)
+            self.assertIsNone(response)
             self.assertIsNone(request.custom_domain_org)
             self.assertEqual(request.path_info, '/track/click/')
+
+    def test_verified_domain_permits_tracking_endpoints_and_aliases(self):
+        cases = [
+            ('/api/v1/clicks/track/', '/api/v1/clicks/track/'),
+            ('/api/v1/opens/track/', '/api/v1/opens/track/'),
+            ('/track/click', '/api/v1/clicks/track/'),
+            ('/c/', '/api/v1/clicks/track/'),
+            ('/track/open', '/api/v1/opens/track/'),
+            ('/o/', '/api/v1/opens/track/'),
+        ]
+        for path, expected_path in cases:
+            with self.subTest(path=path):
+                request = self.factory.get(path, HTTP_HOST='track.verified.example.com')
+                response = self.middleware.process_request(request)
+                self.assertIsNone(response)
+                self.assertEqual(request.custom_domain_org, self.verified_org)
+                self.assertEqual(request.path_info, expected_path)
+
+    def test_verified_domain_returns_404_for_non_tracking_paths(self):
+        blocked_paths = [
+            '/',
+            '/admin/',
+            '/api/v1/token/',
+            '/api/v1/auth/register/',
+            '/api/v1/webhooks/email/',
+            '/api/v1/unsubscribe/123/token/',
+            '/api/v1/campaigns/',
+        ]
+        for path in blocked_paths:
+            with self.subTest(path=path):
+                request = self.factory.get(path, HTTP_HOST='track.verified.example.com')
+                response = self.middleware.process_request(request)
+                self.assertIsNotNone(response)
+                self.assertEqual(response.status_code, 404)
+
+    def test_primary_host_is_unaffected_for_non_tracking_paths(self):
+        for path in ('/admin/', '/api/v1/token/', '/api/v1/campaigns/'):
+            with self.subTest(path=path):
+                request = self.factory.get(path, HTTP_HOST='api.leadorbit.example.com')
+                response = self.middleware.process_request(request)
+                self.assertIsNone(response)
+                self.assertIsNone(request.custom_domain_org)
