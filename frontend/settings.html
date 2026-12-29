@@ -524,6 +524,11 @@
         }
 
         function copyToClipboard(text, button) {
+            const failMessage = 'Could not copy. Please copy the text manually.';
+            if (!navigator.clipboard?.writeText) {
+                showToast(failMessage, true);
+                return;
+            }
             navigator.clipboard.writeText(text).then(() => {
                 const icon = button.querySelector('i');
                 icon.classList.remove('bi-clipboard');
@@ -532,7 +537,7 @@
                     icon.classList.remove('bi-check');
                     icon.classList.add('bi-clipboard');
                 }, 2000);
-            });
+            }).catch(() => showToast(failMessage, true));
         }
 
         function accountIcon(provider) {
@@ -1201,4 +1206,3 @@
 </body>
 
 </html>
-
