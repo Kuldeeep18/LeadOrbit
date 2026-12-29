@@ -8,7 +8,7 @@ from django.conf import settings
 from campaigns.ai import _get_gemini_api_key
 from campaigns.gemini import generate_text
 from django.core.exceptions import ValidationError
-from django.core.validators import validate_email
+from django.core.validators import URLValidator, validate_email
 from .csv_mapping import STANDARD_FIELD_ALIASES, normalize_header, read_csv
 from .models import BlockedDomain, Lead, LeadImportJob, normalize_domain
 from tenants.models import Organization
@@ -21,7 +21,8 @@ MAX_IMPORT_ERROR_EMAIL_LEN = 254
 MAX_IMPORT_ERROR_MSG_LEN = 255
 MAX_IMPORT_ERROR_LOG_BYTES = 65536
 MAX_LINKEDIN_URL_INPUT_LEN = 2048
-LINKEDIN_HOSTNAME_LABEL_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$')
+HOSTNAME_LABEL_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$')
+_LINKEDIN_URL_VALIDATOR = URLValidator(schemes=['http', 'https'])
 
 LEAD_FIELD_MAX_LENGTHS = {
     'email': 254,
@@ -78,7 +79,12 @@ def _validate_linkedin_url(url):
         return False
     if parsed.username is not None or parsed.password is not None or '@' in parsed.netloc:
         return False
-    if ':' in parsed.netloc and port is None:
+    host_port = (
+        parsed.netloc.rsplit(']', 1)[-1]
+        if parsed.netloc.startswith('[')
+        else parsed.netloc
+    )
+    if ':' in host_port and port is None:
         return False
     if port is not None and not (1 <= port <= 65535):
         return False
@@ -87,13 +93,22 @@ def _validate_linkedin_url(url):
         return False
     try:
         ipaddress.ip_address(hostname)
-        return False
+        is_ip_literal = True
     except ValueError:
-        pass
-    labels = hostname.split('.')
-    if any(not LINKEDIN_HOSTNAME_LABEL_RE.match(label) for label in labels):
-        return False
-    if hostname != 'linkedin.com' and not hostname.endswith('.linkedin.com'):
+        is_ip_literal = False
+    if not is_ip_literal:
+        try:
+            ascii_hostname = idna.encode(hostname).decode('ascii').lower()
+        except idna.IDNAError:
+            return False
+        if len(ascii_hostname) > 253:
+            return False
+        labels = ascii_hostname.split('.')
+        if any(not HOSTNAME_LABEL_RE.match(label) for label in labels):
+            return False
+    try:
+        _LINKEDIN_URL_VALIDATOR(url)
+    except ValidationError:
         return False
     return True
 

@@ -398,6 +398,11 @@ class LeadImportTests(APITestCase):
             'https://uk.linkedin.com/in/jane-doe?trk=123',
             'https://www.linkedin.com:443/company/acme',
             'HTTPS://WWW.LINKEDIN.COM/in/jane',
+            'https://lnkd.in/dQw4w9Wg',
+            'https://profiles.example.com/in/jane-doe',
+            'https://example.org:8443/team/jane',
+            'https://[2001:db8::1]/in/jane',
+            'https://192.0.2.10/in/jane',
         ]
         for url in valid_urls:
             with self.subTest(valid=url):
@@ -405,6 +410,8 @@ class LeadImportTests(APITestCase):
 
         invalid_urls = [
             'https://[invalid-ipv6',
+            'https://2001:db8::1/in/jane',
+            'https://[::1]:/in/jane',
             'https:///in/jane',
             'https://:8080/in/jane',
             'http://',
@@ -417,15 +424,11 @@ class LeadImportTests(APITestCase):
             'https://user:pass@linkedin.com/in/jane',
             'https://linkedin.com@evil.com/in/jane',
             'https://@linkedin.com/in/jane',
-            'https://127.0.0.1/in/jane',
-            'https://[::1]/in/jane',
-            'https://evil-linkedin.com/in/jane',
-            'https://linkedin.com.evil.com/in/jane',
-            'https://example.com/in/jane',
+            'https://singlelabel/in/jane',
             'https://linkedin.com./in/jane',
             'https://.linkedin.com/in/jane',
             'https://www..linkedin.com/in/jane',
-            'https://-bad.linkedin.com/in/jane',
+            'https://-bad.example.com/in/jane',
             'https://linkedin.com/in/jane doe',
             'https://linkedin.com/in/jane\ndoe',
             'https://linkedin.com/in/jane\tdoe',
@@ -434,8 +437,8 @@ class LeadImportTests(APITestCase):
             'ftp://linkedin.com/in/jane',
             '//linkedin.com/in/jane',
             'linkedin.com/in/jane',
-            f"https://{'a' * 64}.linkedin.com/in/jane",
-            f"https://{'.'.join(['a' * 60] * 4)}.linkedin.com/in/jane",
+            f"https://{'a' * 64}.example.com/in/jane",
+            f"https://{'.'.join(['a' * 60] * 4)}.example.com/in/jane",
             f"https://www.linkedin.com/in/{'a' * 2030}",
         ]
         for url in invalid_urls:
@@ -447,6 +450,7 @@ class LeadImportTests(APITestCase):
         csv_data = (
             'email,first_name,last_name,company,linkedin_url,phone\n'
             'badipv6@example.com,Jane,Doe,Acme,https://[invalid-ipv6,+12345\n'
+            'unbracketedv6@example.com,Jane,Doe,Acme,https://2001:db8::1/in/jane,+12345\n'
             'nohost@example.com,Jane,Doe,Acme,https:///in/jane,+12345\n'
             'onlyport@example.com,Jane,Doe,Acme,https://:8080/in/jane,+12345\n'
             'emptyport@example.com,Jane,Doe,Acme,https://linkedin.com:/in/jane,+12345\n'
@@ -454,26 +458,26 @@ class LeadImportTests(APITestCase):
             'badport1@example.com,Jane,Doe,Acme,https://linkedin.com:abc/in/jane,+12345\n'
             'badport2@example.com,Jane,Doe,Acme,https://linkedin.com:99999/in/jane,+12345\n'
             'userinfo@example.com,Jane,Doe,Acme,https://user:pass@linkedin.com/in/jane,+12345\n'
-            'ipliteral@example.com,Jane,Doe,Acme,https://127.0.0.1/in/jane,+12345\n'
-            'spoof1@example.com,Jane,Doe,Acme,https://evil-linkedin.com/in/jane,+12345\n'
-            'spoof2@example.com,Jane,Doe,Acme,https://linkedin.com.evil.com/in/jane,+12345\n'
+            'singlelabel@example.com,Jane,Doe,Acme,https://not-a-domain/in/jane,+12345\n'
+            'badscheme@example.com,Jane,Doe,Acme,javascript:alert(1),+12345\n'
             'spaceurl@example.com,Jane,Doe,Acme,https://linkedin.com/in/jane doe,+12345\n'
             'valid1@example.com,Valid,One,Acme,https://www.linkedin.com/in/valid-user,+1234567890\n'
-            'valid2@example.com,Valid,Two,Acme,https://uk.linkedin.com/in/uk-user,+1234567890\n'
-            'valid3@example.com,Valid,Three,Acme,,+1234567890\n'
+            'valid2@example.com,Valid,Two,Acme,https://lnkd.in/dQw4w9Wg,+1234567890\n'
+            'valid3@example.com,Valid,Three,Acme,https://profiles.example.com/team/three,+1234567890\n'
+            'valid4@example.com,Valid,Four,Acme,,+1234567890\n'
         )
 
         import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
 
         job.refresh_from_db()
-        self.assertEqual(job.total_rows, 15)
-        self.assertEqual(job.imported_count, 3)
+        self.assertEqual(job.total_rows, 16)
+        self.assertEqual(job.imported_count, 4)
         self.assertEqual(job.failed_count, 12)
         self.assertEqual(len(job.error_log), 12)
         self.assertTrue(all(entry['error'] == 'Invalid LinkedIn URL' for entry in job.error_log))
         self.assertEqual(
             set(Lead.objects.filter(organization=self.organization).values_list('email', flat=True)),
-            {'valid1@example.com', 'valid2@example.com', 'valid3@example.com'},
+            {'valid1@example.com', 'valid2@example.com', 'valid3@example.com', 'valid4@example.com'},
         )
 
     def test_import_caps_error_log_at_100_and_bounds_stored_error_details(self):
