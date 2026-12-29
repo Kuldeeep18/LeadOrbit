@@ -141,6 +141,14 @@ def _connect_imap(account):
     return client
 
 
+def _bounce_search_criteria():
+    """IMAP SEARCH keys matching the unread messages `_looks_like_bounce` accepts."""
+    keys = [f'SUBJECT "{keyword}"' for keyword in BOUNCE_SUBJECT_KEYWORDS]
+    keys += [f'FROM "{keyword}"' for keyword in BOUNCE_FROM_KEYWORDS]
+    # OR is a prefix operator that takes exactly two keys, so n keys need n - 1 of them.
+    return f"UNSEEN {'OR ' * (len(keys) - 1)}{' '.join(keys)}"
+
+
 def _looks_like_bounce(message):
     """Heuristically identify common bounce messages from subject or sender."""
     subject = str(message.get('Subject', '') or '').lower()
@@ -168,8 +176,11 @@ def find_imap_bounce_candidates(account, max_results=25):
         if status != 'OK':
             return []
 
-        status, data = client.uid('search', None, 'UNSEEN')
+        # The server filters by header, so ordinary unread mail is never downloaded and
+        # cannot push an older bounce out of the max_results window.
+        status, data = client.uid('search', None, _bounce_search_criteria())
         if status != 'OK':
+            logger.warning(f"IMAP bounce search was rejected for {account.email_address}: {status}")
             return []
 
         message_ids = [item.decode('utf-8') for item in (data[0] or b'').split() if item]
