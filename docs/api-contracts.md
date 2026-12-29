@@ -67,7 +67,10 @@ The array determines step order. When replacing a sequence, send the full
 list with existing step IDs for retained steps and explicitly set `"id": null`
 for newly added steps. Omitting a step ID may reuse an existing step by
 position for legacy compatibility. Omit the array to leave the sequence
-unchanged. The same rules apply when using `settings.steps`.
+unchanged. The same rules apply when using `settings.steps`. Read saved IDs
+from the top-level `steps` array in the campaign response, not from
+`settings.steps`, which may contain the original submitted null IDs. Match
+retained steps to their saved IDs by `step_order` before reordering them.
 
 - `POST campaigns/{id}/enroll/` accepts `{"lead_ids":["<lead-uuid>"]}`.
   The response has a `message` describing newly enrolled leads and
