@@ -160,6 +160,30 @@ class RedisRateLimitMiddlewareTests(TestCase):
             # General API endpoint still has its own quota
             self.assertIsNone(mw.process_request(rf.get('/api/v1/leads/')))
 
+    def test_public_auth_endpoints_use_the_auth_rate_limit(self):
+        from django.test import RequestFactory, override_settings
+        from tenants.security import RateLimitMiddleware
+
+        rf = RequestFactory()
+        mw = RateLimitMiddleware(lambda req: None)
+        paths = (
+            '/api/v1/auth/resend-verification/',
+            '/api/v1/auth/verify-email/',
+            '/api/v1/auth/google/login',
+            '/api/v1/auth/google/callback',
+        )
+        with override_settings(API_RATE_LIMIT_PER_MINUTE=5, AUTH_RATE_LIMIT_PER_MINUTE=2):
+            for path in paths:
+                with self.subTest(path=path):
+                    from django.core.cache import cache
+                    cache.clear()
+                    RateLimitMiddleware._requests.clear()
+                    self.assertIsNone(mw.process_request(rf.post(path)))
+                    self.assertIsNone(mw.process_request(rf.post(path)))
+                    blocked = mw.process_request(rf.post(path))
+                    self.assertIsNotNone(blocked)
+                    self.assertEqual(blocked.status_code, 429)
+
     def test_graceful_fallback_when_cache_unavailable(self):
         from unittest.mock import patch
         from django.test import RequestFactory, override_settings

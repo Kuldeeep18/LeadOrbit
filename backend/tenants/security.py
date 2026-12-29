@@ -99,6 +99,10 @@ class RateLimitMiddleware(MiddlewareMixin):
         '/api/v1/auth/register/',
         '/api/v1/auth/accept-invite/',
         '/api/v1/auth/login/',
+        '/api/v1/auth/resend-verification/',
+        '/api/v1/auth/verify-email/',
+        '/api/v1/auth/google/login',
+        '/api/v1/auth/google/callback',
     )
     # Fallback in-memory store used only when cache/Redis is unavailable
     _requests = {}

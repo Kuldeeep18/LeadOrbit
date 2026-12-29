@@ -212,6 +212,17 @@ class AuthViewSet(viewsets.GenericViewSet):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             new_password = payload.get('new_password')
+            current_password = payload.get('current_password')
+            if 'new_password' in payload and not isinstance(new_password, str):
+                return Response(
+                    {'new_password': ['This field must be a string.']},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if 'current_password' in payload and not isinstance(current_password, str):
+                return Response(
+                    {'current_password': ['This field must be a string.']},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             organization_name = payload.get('organization_name')
             updates_made = False
             gemini_api_key = payload.get('gemini_api_key')
@@ -314,7 +325,7 @@ class AuthViewSet(viewsets.GenericViewSet):
 
             if new_password:
                 # A stolen access token alone must not be enough to take over the account.
-                if not request.user.check_password(payload.get('current_password') or ''):
+                if not request.user.check_password(current_password or ''):
                     return Response(
                         {'current_password': ['Current password is incorrect.']},
                         status=status.HTTP_400_BAD_REQUEST,
