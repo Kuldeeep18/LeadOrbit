@@ -519,10 +519,15 @@ async function initAppShell() {
         });
 
         document.addEventListener('keydown', (event) => {
-            if (event.key === 'Escape' && sidebar.classList.contains('sidebar-open')) {
-                setSidebarOpen(false);
-                hamburgerBtn.focus();
-            }
+            if (event.key !== 'Escape' || !sidebar.classList.contains('sidebar-open')) return;
+            // A modal owns its own Escape. Bootstrap drops .show before the event
+            // reaches document, so look at where the event came from instead.
+            const origin = event.target instanceof Element
+                ? event.target.closest('.modal, dialog, [role="dialog"]')
+                : null;
+            if (origin || document.querySelector('dialog[open]')) return;
+            setSidebarOpen(false);
+            hamburgerBtn.focus();
         });
     }
 }
@@ -686,7 +691,8 @@ function initKeyboardShortcuts() {
         }
         
         // Toggle theme with Alt+T so Ctrl/Cmd+T keeps opening a browser tab
-        if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === 't') {
+        // Match on the physical key: on macOS, Option+T reports key '†'.
+        if (event.altKey && !event.ctrlKey && !event.metaKey && event.code === 'KeyT') {
             event.preventDefault();
             toggleTheme();
             return;
