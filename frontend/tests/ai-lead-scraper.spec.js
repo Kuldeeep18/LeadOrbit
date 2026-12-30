@@ -124,4 +124,64 @@ test.describe('AI Lead Scraper', () => {
     await expect(page.locator('#scrape-status-text img')).toHaveCount(0);
     expect(await page.evaluate(() => window.xssExecuted)).toBeUndefined();
   });
+
+  test('blocks submission and shows inline validation when no source is selected', async ({ page }) => {
+    await prepareLeadsPage(page);
+    let scrapeRequests = 0;
+    await page.route('**/api/v1/leads/scrape/', async route => {
+      scrapeRequests += 1;
+      await route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ id: 99 }) });
+    });
+
+    await page.locator('#src-yp').uncheck();
+    await page.locator('#src-web').uncheck();
+    await page.locator('#scrape-query').fill('Dentists in Austin');
+    await page.locator('#start-scrape-btn').click();
+
+    await expect(page.locator('#scrape-source-error')).toBeVisible();
+    await expect(page.locator('#scrape-source-error')).toContainText('Please select at least one source.');
+    expect(scrapeRequests).toBe(0);
+
+    await page.locator('#src-gmaps').check();
+    await expect(page.locator('#scrape-source-error')).toBeHidden();
+  });
+
+  test('clears active polling and ignores stale responses when modal is closed', async ({ page }) => {
+    await prepareLeadsPage(page);
+    let statusPolls = 0;
+    let releaseFirstPoll;
+    const firstPollDeferred = new Promise(resolve => {
+      releaseFirstPoll = resolve;
+    });
+
+    await page.route('**/api/v1/leads/scrape/', route =>
+      route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ id: 123 }) })
+    );
+    await page.route('**/api/v1/leads/scrape/123/status/', async route => {
+      statusPolls += 1;
+      if (statusPolls === 1) {
+        await firstPollDeferred;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ status: 'COMPLETED', leads_found: 99, progress_message: 'Stale done' }),
+      });
+    });
+
+    await page.locator('#scrape-query').fill('Lawyers in NYC');
+    await page.locator('#start-scrape-btn').click();
+    await expect.poll(() => statusPolls).toBe(1);
+
+    await page.locator('#aiScrapeModal .btn-close').click();
+    await expect(page.locator('#aiScrapeModal')).toBeHidden();
+
+    // Release the in-flight response after the modal has already closed.
+    releaseFirstPoll();
+    await page.waitForTimeout(300);
+
+    await expect(page.locator('#scrape-status-text')).not.toContainText('99 new leads added');
+    expect(statusPolls).toBe(1);
+    await expect(page.locator('#start-scrape-btn')).toBeEnabled();
+  });
 });

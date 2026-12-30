@@ -1343,6 +1343,50 @@
             return res.json();
         }
 
+        function sanitizeDownloadFilename(raw) {
+            if (!raw || typeof raw !== 'string') return '';
+            const cleaned = raw.replace(/[\x00-\x1f\x7f]/g, '').trim();
+            const basename = cleaned.split(/[\\/]/).pop() || '';
+            const safe = basename
+                .replace(/[<>:"/\\|?*]/g, '_')
+                .replace(/^[.\s]+|[.\s]+$/g, '');
+            if (!safe || safe === '.' || safe === '..') return '';
+            return safe;
+        }
+
+        function extractCsvFilename(contentDisposition, fallback = 'leads.csv') {
+            if (!contentDisposition || typeof contentDisposition !== 'string') {
+                return fallback;
+            }
+
+            const extendedMatch = contentDisposition.match(/filename\*\s*=\s*([^;\r\n]+)/i);
+            if (extendedMatch) {
+                let value = extendedMatch[1].trim().replace(/^["']|["']$/g, '');
+                const parts = value.split("'");
+                if (parts.length >= 3) {
+                    value = parts.slice(2).join("'");
+                }
+                try {
+                    value = decodeURIComponent(value);
+                } catch {
+                    value = '';
+                }
+                const sanitized = sanitizeDownloadFilename(value);
+                if (sanitized) return sanitized;
+            }
+
+            const standardMatch = contentDisposition.match(
+                /filename\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\r\n]+))/i
+            );
+            if (standardMatch) {
+                const raw = standardMatch[1] ?? standardMatch[2] ?? standardMatch[3] ?? '';
+                const sanitized = sanitizeDownloadFilename(raw);
+                if (sanitized) return sanitized;
+            }
+
+            return fallback;
+        }
+
         async function exportLeadsCsv() {
             const button = document.getElementById('export-csv-btn');
             const status = document.getElementById('leads-results-status');
@@ -1367,11 +1411,12 @@
                     throw new Error(errorPayload?.detail || 'Failed to export leads.');
                 }
 
+                const filename = extractCsvFilename(response.headers.get('Content-Disposition'));
                 const blob = await response.blob();
                 const downloadUrl = URL.createObjectURL(blob);
                 const link = document.createElement('a');
                 link.href = downloadUrl;
-                link.download = 'leads.csv';
+                link.download = filename;
                 document.body.appendChild(link);
                 link.click();
                 link.remove();
@@ -1380,7 +1425,7 @@
                 if (status) {
                     status.classList.remove('text-danger');
                     status.classList.add('text-muted');
-                    status.textContent = 'Leads exported to leads.csv.';
+                    status.textContent = `Leads exported to ${filename}.`;
                 }
             } catch (error) {
                 if (status) {
@@ -1733,6 +1778,15 @@
         const scrapeHistoryTab = document.getElementById('scrape-history-tab');
         const scrapeHistoryList = document.getElementById('scrape-history-list');
         let scrapePollTimer = null;
+        let scrapePollGeneration = 0;
+
+        function stopScrapePolling() {
+            scrapePollGeneration += 1;
+            if (scrapePollTimer) {
+                clearInterval(scrapePollTimer);
+                scrapePollTimer = null;
+            }
+        }
 
         async function scrapeResponseError(response, fallback) {
             const data = await response.json().catch(() => ({}));
@@ -1743,7 +1797,8 @@
         }
 
         async function startScrape(query, limit, sources) {
-            if (scrapePollTimer) clearInterval(scrapePollTimer);
+            stopScrapePolling();
+            const generation = scrapePollGeneration;
             scrapeRetryBtn.classList.add('d-none');
             scrapeProgressBox.classList.remove('d-none');
             scrapeProgressBar.style.width = '15%';
@@ -1757,12 +1812,16 @@
                     method: 'POST',
                     body: JSON.stringify({ query, limit, sources }),
                 });
+                if (generation !== scrapePollGeneration) return;
                 const data = await scrapeResponseError(response, 'Failed to start scrape job.');
+                if (generation !== scrapePollGeneration) return;
                 if (!data.id) throw new Error('Scrape response did not include a job ID.');
-                await pollScrapeStatus(data.id);
-                if (!scrapeStartBtn.disabled) return;
-                scrapePollTimer = setInterval(() => pollScrapeStatus(data.id), 3000);
+                await pollScrapeStatus(data.id, generation);
+                if (generation !== scrapePollGeneration || !scrapeStartBtn.disabled) return;
+                if (scrapePollTimer) clearInterval(scrapePollTimer);
+                scrapePollTimer = setInterval(() => pollScrapeStatus(data.id, generation), 3000);
             } catch (error) {
+                if (generation !== scrapePollGeneration) return;
                 scrapeProgressBar.classList.remove('progress-bar-animated');
                 scrapeStatusText.className = 'small text-danger';
                 scrapeStatusText.textContent = error.message || 'Failed to start scrape job.';
@@ -1771,10 +1830,17 @@
             }
         }
 
-        async function pollScrapeStatus(jobId) {
+        async function pollScrapeStatus(jobId, generation = scrapePollGeneration) {
+            const isActive = () => {
+                const modalEl = document.getElementById('aiScrapeModal');
+                return generation === scrapePollGeneration && Boolean(modalEl?.classList.contains('show'));
+            };
+            if (!isActive()) return;
             try {
                 const response = await fetchWithAuth(`/leads/scrape/${encodeURIComponent(jobId)}/status/`);
+                if (!isActive()) return;
                 const job = await scrapeResponseError(response, 'Could not check scrape status.');
+                if (!isActive()) return;
                 scrapeStatusText.textContent = job.progress_message || `${job.status || 'Unknown'}... ${job.leads_found ?? 0} leads found`;
 
                 if (job.status === 'RUNNING') {
@@ -1783,8 +1849,7 @@
                 }
 
                 if (job.status === 'COMPLETED') {
-                    if (scrapePollTimer) clearInterval(scrapePollTimer);
-                    scrapePollTimer = null;
+                    stopScrapePolling();
                     scrapeProgressBar.style.width = '100%';
                     scrapeProgressBar.classList.remove('progress-bar-animated');
                     scrapeStatusText.className = 'small text-success';
@@ -1792,8 +1857,7 @@
                     scrapeStartBtn.disabled = false;
                     await loadLeads();
                 } else if (job.status === 'FAILED') {
-                    if (scrapePollTimer) clearInterval(scrapePollTimer);
-                    scrapePollTimer = null;
+                    stopScrapePolling();
                     scrapeProgressBar.classList.remove('progress-bar-animated');
                     scrapeStatusText.className = 'small text-danger';
                     scrapeStatusText.textContent = `Failed: ${job.error_message || 'Unknown error'}`;
@@ -1801,8 +1865,8 @@
                     scrapeStartBtn.disabled = false;
                 }
             } catch (error) {
-                if (scrapePollTimer) clearInterval(scrapePollTimer);
-                scrapePollTimer = null;
+                if (!isActive()) return;
+                stopScrapePolling();
                 scrapeProgressBar.classList.remove('progress-bar-animated');
                 scrapeStatusText.className = 'small text-danger';
                 scrapeStatusText.textContent = `Polling error: ${error.message || 'Unable to check scrape status.'}`;
@@ -1861,6 +1925,7 @@
                             document.querySelectorAll('.scrape-source-cb').forEach(checkbox => {
                                 checkbox.checked = job.sources.includes(checkbox.value);
                             });
+                            clearScrapeSourceErrorIfSelected();
                         }
                         document.getElementById('scrape-new-tab').click();
                     });
@@ -1883,8 +1948,39 @@
             const query = document.getElementById('scrape-query').value.trim();
             const limit = parseInt(document.getElementById('scrape-limit').value, 10) || 50;
             const sources = Array.from(document.querySelectorAll('.scrape-source-cb:checked'), checkbox => checkbox.value);
+            const sourceError = document.getElementById('scrape-source-error');
+            if (sources.length === 0) {
+                if (sourceError) sourceError.classList.remove('d-none');
+                return;
+            }
+            if (sourceError) sourceError.classList.add('d-none');
             startScrape(query, limit, sources);
         });
+        function clearScrapeSourceErrorIfSelected() {
+            const sourceError = document.getElementById('scrape-source-error');
+            if (sourceError && document.querySelectorAll('.scrape-source-cb:checked').length > 0) {
+                sourceError.classList.add('d-none');
+            }
+        }
+
+        document.addEventListener('change', (event) => {
+            if (event.target.classList?.contains('scrape-source-cb')) {
+                clearScrapeSourceErrorIfSelected();
+            }
+        });
+        function handleScrapeModalClose(event) {
+            if (event.target.id === 'aiScrapeModal') {
+                stopScrapePolling();
+                scrapeStartBtn.disabled = false;
+                if (scrapeStatusText.textContent === 'Submitting scrape job...') {
+                    scrapeProgressBar.classList.remove('progress-bar-animated');
+                    scrapeStatusText.className = 'small text-muted';
+                    scrapeStatusText.textContent = 'Previous submission may still be running. Check Scrape History.';
+                }
+            }
+        }
+        document.addEventListener('hide.bs.modal', handleScrapeModalClose);
+        document.addEventListener('hidden.bs.modal', handleScrapeModalClose);
         scrapeRetryBtn.addEventListener('click', () => scrapeForm.dispatchEvent(new Event('submit')));
         scrapeHistoryTab.addEventListener('shown.bs.tab', loadScrapeHistory);
 
@@ -1931,6 +2027,7 @@
                                         <input class="form-check-input scrape-source-cb" type="checkbox" id="src-web" value="web_search" checked>
                                         <label class="form-check-label" for="src-web">Web Search</label>
                                     </div>
+                                    <div id="scrape-source-error" class="small text-danger mt-1 d-none" role="alert" aria-live="assertive">Please select at least one source.</div>
                                 </div>
                                 <button type="submit" class="btn btn-primary" id="start-scrape-btn">Start Scraping</button>
                             </form>
