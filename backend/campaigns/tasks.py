@@ -941,7 +941,7 @@ def _get_campaign_daily_limit(campaign):
 def _reserve_campaign_send(organization, account, today, campaign=None):
     campaign_limit = _get_campaign_daily_limit(campaign)
     has_mailbox_limit = account is not None and account.daily_send_limit is not None
-    if not has_mailbox_limit and campaign_limit is None:
+    if not has_mailbox_limit and campaign is None:
         return _reserve_daily_send(organization, today)
 
     with transaction.atomic():
@@ -954,11 +954,13 @@ def _reserve_campaign_send(organization, account, today, campaign=None):
             ).update(count=F('count') + 1):
                 transaction.set_rollback(True)
                 return False
-        if campaign_limit is not None:
+        if campaign is not None:
+            # Always track per-campaign usage so tightening daily_limit later today still enforces prior sends.
             campaign_usage, _ = CampaignDailySendCount.objects.get_or_create(campaign=campaign, date=today)
-            if not CampaignDailySendCount.objects.filter(
-                pk=campaign_usage.pk, count__lt=campaign_limit,
-            ).update(count=F('count') + 1):
+            campaign_qs = CampaignDailySendCount.objects.filter(pk=campaign_usage.pk)
+            if campaign_limit is not None:
+                campaign_qs = campaign_qs.filter(count__lt=campaign_limit)
+            if not campaign_qs.update(count=F('count') + 1):
                 transaction.set_rollback(True)
                 return False
         return True
@@ -971,7 +973,7 @@ def _release_campaign_send(organization, account, today, campaign=None):
             MailboxDailySendCount.objects.filter(
                 mailbox=account, date=today, count__gt=0,
             ).update(count=F('count') - 1)
-        if campaign is not None and _get_campaign_daily_limit(campaign) is not None:
+        if campaign is not None:
             CampaignDailySendCount.objects.filter(
                 campaign=campaign, date=today, count__gt=0,
             ).update(count=F('count') - 1)

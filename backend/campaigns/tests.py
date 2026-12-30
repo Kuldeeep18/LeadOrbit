@@ -401,6 +401,34 @@ class CampaignWorkflowTests(APITestCase):
         self.assertEqual(MailboxDailySendCount.objects.get(mailbox=account).count, 2)
         self.assertEqual(self._daily_count(), 2)
 
+    def test_campaign_usage_is_tracked_before_daily_limit_is_set(self):
+        campaign, first_lead, step = self._create_tracking_campaign_lead(
+            'Initially unlimited', 'unlimited-first@recipient.test', {},
+        )
+        second_contact = Lead.objects.create(
+            organization=self.organization,
+            email='unlimited-second@recipient.test',
+        )
+        second_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=second_contact,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+
+        self.assertTrue(self._send_with_mocks(first_lead, step).called)
+        self.assertEqual(CampaignDailySendCount.objects.get(campaign=campaign).count, 1)
+
+        campaign.settings = {'daily_limit': 1}
+        campaign.save(update_fields=['settings'])
+
+        self.assertFalse(self._send_with_mocks(second_lead, step).called)
+        second_lead.refresh_from_db()
+        self.assertEqual(second_lead.next_execution_time.date(), timezone.now().date() + timedelta(days=1))
+        self.assertEqual(CampaignDailySendCount.objects.get(campaign=campaign).count, 1)
+
     def test_campaign_serializer_validates_daily_limit(self):
         from campaigns.serializers import CampaignSerializer
 
