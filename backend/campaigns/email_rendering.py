@@ -26,11 +26,27 @@ def looks_like_html(text):
     return bool(HTML_TAG_PATTERN.search(text or ''))
 
 
+def _trim_trailing_url_punctuation(url):
+    """Strip trailing sentence punctuation while keeping balanced URL parentheses."""
+    while url:
+        last = url[-1]
+        if last == ')':
+            if url.count(')') > url.count('('):
+                url = url[:-1]
+                continue
+            break
+        if last in TRAILING_URL_PUNCTUATION:
+            url = url[:-1]
+            continue
+        break
+    return url
+
+
 def _escape_and_linkify(line):
     parts = []
     position = 0
     for match in URL_PATTERN.finditer(line):
-        url = match.group(0).rstrip(TRAILING_URL_PUNCTUATION)
+        url = _trim_trailing_url_punctuation(match.group(0))
         start = match.start()
         escaped_url = html.escape(url)
         parts.append(html.escape(line[position:start]))
