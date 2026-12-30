@@ -177,12 +177,73 @@ UNSAFE_CSS_STYLE_PATTERN = re.compile(
 )
 
 
+def _split_css_declarations(style_value):
+    """Split an inline CSS string on top-level semicolons outside quotes and comments."""
+    declarations = []
+    current = []
+    quote = None
+    in_comment = False
+    i = 0
+    length = len(style_value)
+
+    while i < length:
+        ch = style_value[i]
+        nxt = style_value[i + 1] if i + 1 < length else ''
+
+        if in_comment:
+            current.append(ch)
+            if ch == '*' and nxt == '/':
+                current.append(nxt)
+                in_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+
+        if quote is not None:
+            current.append(ch)
+            if ch == '\\' and nxt:
+                current.append(nxt)
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+
+        if ch == '/' and nxt == '*':
+            current.append(ch)
+            current.append(nxt)
+            in_comment = True
+            i += 2
+            continue
+
+        if ch in ('"', "'"):
+            quote = ch
+            current.append(ch)
+            i += 1
+            continue
+
+        if ch == ';':
+            declarations.append(''.join(current))
+            current = []
+            i += 1
+            continue
+
+        current.append(ch)
+        i += 1
+
+    if current:
+        declarations.append(''.join(current))
+    return declarations
+
+
 def _sanitize_inline_style(style_value):
     """Drop inline CSS declarations that reference external resources or active code."""
     if not style_value:
         return ''
     safe_declarations = []
-    for declaration in str(style_value).split(';'):
+    for declaration in _split_css_declarations(str(style_value)):
         cleaned = declaration.strip()
         if not cleaned or UNSAFE_CSS_STYLE_PATTERN.search(cleaned):
             continue
