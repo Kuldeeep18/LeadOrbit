@@ -453,7 +453,7 @@ async function initAppShell() {
         const profileEmail = document.getElementById('profile-email');
         const profileRole = document.getElementById('profile-role');
         if (profileEmail) profileEmail.value = userData.email || '';
-        if (profileRole) profileRole.value = userData.role || 'ADMIN';
+        if (profileRole) profileRole.value = userData.role || 'MEMBER';
 
         const geminiKeyInput = document.getElementById('gemini-api-key');
         const aiPersonalizationToggle = document.getElementById('enable-ai-personalization');
@@ -500,14 +500,34 @@ async function initAppShell() {
     const overlay = document.getElementById('sidebar-overlay');
 
     if (hamburgerBtn && sidebar && overlay) {
+        const setSidebarOpen = (isOpen) => {
+            sidebar.classList.toggle('sidebar-open', isOpen);
+            overlay.classList.toggle('active', isOpen);
+            hamburgerBtn.setAttribute('aria-expanded', String(isOpen));
+        };
+
+        if (!sidebar.id) sidebar.id = 'app-sidebar';
+        hamburgerBtn.setAttribute('aria-controls', sidebar.id);
+        hamburgerBtn.setAttribute('aria-expanded', 'false');
+
         hamburgerBtn.addEventListener('click', () => {
-            sidebar.classList.toggle('sidebar-open');
-            overlay.classList.toggle('active');
+            setSidebarOpen(!sidebar.classList.contains('sidebar-open'));
         });
 
         overlay.addEventListener('click', () => {
-            sidebar.classList.remove('sidebar-open');
-            overlay.classList.remove('active');
+            setSidebarOpen(false);
+        });
+
+        document.addEventListener('keydown', (event) => {
+            if (event.key !== 'Escape' || !sidebar.classList.contains('sidebar-open')) return;
+            // A modal owns its own Escape. Bootstrap drops .show before the event
+            // reaches document, so look at where the event came from instead.
+            const origin = event.target instanceof Element
+                ? event.target.closest('.modal, dialog, [role="dialog"]')
+                : null;
+            if (origin || document.querySelector('dialog[open]')) return;
+            setSidebarOpen(false);
+            hamburgerBtn.focus();
         });
     }
 }
@@ -556,6 +576,9 @@ if (document.readyState === 'loading') {
 // KEYBOARD SHORTCUTS
 // ==========================================
 
+const MAX_SHORTCUT_MODAL_RETRIES = 5;
+let shortcutModalRetries = 0;
+
 function injectShortcutsModal() {
     if (!document.getElementById('shortcutsHelpModal')) {
         const modalHTML = `
@@ -581,7 +604,7 @@ function injectShortcutsModal() {
                                     <tr><td><kbd>Alt + A</kbd></td><td>Navigate to Analytics</td></tr>
                                     <tr><td><kbd>Alt + S</kbd></td><td>Navigate to Settings</td></tr>
                                     <tr><td><kbd>Alt + N</kbd></td><td>New Campaign Builder</td></tr>
-                                    <tr><td><kbd>Ctrl/Cmd + T</kbd></td><td>Toggle Dark/Light Theme</td></tr>
+                                    <tr><td><kbd>Alt + T</kbd></td><td>Toggle Dark/Light Theme</td></tr>
                                     <tr><td><kbd>Ctrl/Cmd + S</kbd></td><td>Save campaign (Campaign Builder)</td></tr>
                                     <tr><td><kbd>?</kbd></td><td>Show this help menu</td></tr>
                                     <tr><td><kbd>/</kbd></td><td>Focus search bar</td></tr>
@@ -600,6 +623,7 @@ function injectShortcutsModal() {
                           document.querySelector('aside');
                           
     if (sidebarFooter) {
+        shortcutModalRetries = 0;
         if (!document.getElementById('shortcut-trigger-btn')) {
             const linkHTML = `
                 <div class="mt-2 pt-2 border-top border-secondary border-opacity-25" id="shortcut-link-wrapper">
@@ -618,7 +642,8 @@ function injectShortcutsModal() {
                 }
             });
         }
-    } else {
+    } else if (shortcutModalRetries < MAX_SHORTCUT_MODAL_RETRIES) {
+        shortcutModalRetries += 1;
         setTimeout(injectShortcutsModal, 100);
     }
 }
@@ -629,7 +654,6 @@ function initKeyboardShortcuts() {
     }
 
     injectShortcutsModal();
-    setTimeout(injectShortcutsModal, 200);
 
     document.addEventListener('keydown', (event) => {
         if (document.querySelector('.modal.show, dialog[open]')) return;
@@ -666,8 +690,9 @@ function initKeyboardShortcuts() {
             return;
         }
         
-        // Toggle theme with Ctrl+T or Cmd+T
-        if ((event.ctrlKey || event.metaKey) && event.key === 't') {
+        // Toggle theme with Alt+T so Ctrl/Cmd+T keeps opening a browser tab
+        // Match on the physical key: on macOS, Option+T reports key '†'.
+        if (event.altKey && !event.ctrlKey && !event.metaKey && event.code === 'KeyT') {
             event.preventDefault();
             toggleTheme();
             return;
