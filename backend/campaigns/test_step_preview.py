@@ -117,7 +117,7 @@ class StepPreviewAPITests(APITestCase):
 
     def test_preview_default_values_and_html_safety(self):
         self.step.template_subject = 'Hello {{firstName}}\r\nBcc: wrong@example.test'
-        self.step.template_body = '<p>Hello {{company}}</p><script>alert(1)</script><img src="https://tracker.test/pixel" onerror="alert(1)"><a href="https://example.test">Link</a>'
+        self.step.template_body = '<p>Hello {{company}}</p><script>alert(1)</script><img src="https://tracker.test/pixel" onerror="alert(1)"><a href="https://example.test">Link</a><div style="color:red; background-image: url(https://tracker.test/bg.png); width: expression(alert(1))">Styled</div>'
         self.step.save(update_fields=['template_subject', 'template_body'])
         response = self.call()
         self.assertEqual(response.status_code, 200)
@@ -126,8 +126,9 @@ class StepPreviewAPITests(APITestCase):
         self.assertNotIn('\r', response.data['subject'])
         self.assertIn('Example Company', response.data['text'])
         safe_html = response.data['preview_html']
-        for unsafe in ('<script', 'onerror', 'src=', 'href=', 'tracker.test'):
+        for unsafe in ('<script', 'onerror', 'src=', 'href=', 'tracker.test', 'url(', 'expression('):
             self.assertNotIn(unsafe, safe_html)
+        self.assertIn('color:red', safe_html)
 
     @patch('campaigns.step_preview.send_gmail', return_value='test-message-id')
     def test_test_send_gmail_uses_verified_caller_and_never_updates_stats(self, gmail):

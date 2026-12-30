@@ -171,6 +171,25 @@ def render_step_preview(step, sample_lead=None):
     }
 
 
+UNSAFE_CSS_STYLE_PATTERN = re.compile(
+    r'(url\s*\(|expression\s*\(|@import|behavior\s*:|-moz-binding\s*:)',
+    re.IGNORECASE,
+)
+
+
+def _sanitize_inline_style(style_value):
+    """Drop inline CSS declarations that reference external resources or active code."""
+    if not style_value:
+        return ''
+    safe_declarations = []
+    for declaration in str(style_value).split(';'):
+        cleaned = declaration.strip()
+        if not cleaned or UNSAFE_CSS_STYLE_PATTERN.search(cleaned):
+            continue
+        safe_declarations.append(cleaned)
+    return '; '.join(safe_declarations)
+
+
 def safe_preview_html(body_html):
     """Keep layout and text, but remove active markup and external resources."""
     soup = BeautifulSoup(body_html, 'html.parser')
@@ -187,7 +206,17 @@ def safe_preview_html(body_html):
         elif tag.name not in allowed_tags:
             tag.unwrap()
         else:
-            tag.attrs = {key: value for key, value in tag.attrs.items() if key in allowed_attrs}
+            attrs = {}
+            for key, value in tag.attrs.items():
+                if key not in allowed_attrs:
+                    continue
+                if key == 'style':
+                    sanitized = _sanitize_inline_style(value)
+                    if sanitized:
+                        attrs[key] = sanitized
+                else:
+                    attrs[key] = value
+            tag.attrs = attrs
     return str(soup)
 
 
