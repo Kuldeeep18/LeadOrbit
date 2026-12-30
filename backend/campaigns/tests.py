@@ -19,7 +19,8 @@ from rest_framework import status
 from rest_framework.test import APITestCase, APIRequestFactory, force_authenticate
 
 from campaigns.models import (
-    Campaign, CampaignLead, ConnectedEmailAccount, DailySendCount, MailboxDailySendCount, SequenceStep,
+    Campaign, CampaignDailySendCount, CampaignLead, ConnectedEmailAccount,
+    DailySendCount, MailboxDailySendCount, SequenceStep,
 )
 from campaigns.fields import decrypt_mailbox_credential, encrypt_mailbox_credential
 from campaigns.ai import _apply_merge_tags, personalize_email
@@ -350,6 +351,74 @@ class CampaignWorkflowTests(APITestCase):
         self.assertEqual(second_lead.next_execution_time.date(), timezone.now().date() + timedelta(days=1))
         self.assertEqual(MailboxDailySendCount.objects.get(mailbox=account).count, 1)
         self.assertEqual(self._daily_count(), 1)
+
+    def test_campaign_daily_limit_defers_sends_and_releases_failed_reservations(self):
+        campaign, first_lead, step = self._create_tracking_campaign_lead(
+            'Limited campaign', 'camp-first@recipient.test', {'daily_limit': 1},
+        )
+        second_contact = Lead.objects.create(
+            organization=self.organization,
+            email='camp-second@recipient.test',
+            first_name='Second',
+        )
+        second_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=second_contact,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+        other_campaign, other_lead, other_step = self._create_tracking_campaign_lead(
+            'Unblocked campaign', 'other-camp@recipient.test', {'daily_limit': 2},
+        )
+        other_campaign.connected_account = campaign.connected_account
+        other_campaign.save(update_fields=['connected_account'])
+
+        account = campaign.connected_account
+        ConnectedEmailAccount.objects.filter(pk=account.pk).update(daily_send_limit=5)
+        self._send_with_mocks(first_lead, step, send_result=RuntimeError('provider down'))
+        self.assertEqual(CampaignDailySendCount.objects.get(campaign=campaign).count, 0)
+        self.assertEqual(MailboxDailySendCount.objects.get(mailbox=account).count, 0)
+        self.assertEqual(self._daily_count(), 0)
+
+        first_lead.next_execution_time = timezone.now()
+        first_lead.save(update_fields=['next_execution_time'])
+        self.assertTrue(self._send_with_mocks(first_lead, step).called)
+        self.assertEqual(CampaignDailySendCount.objects.get(campaign=campaign).count, 1)
+
+        # Second lead on the capped campaign is deferred to tomorrow without consuming mailbox/org quota.
+        self.assertFalse(self._send_with_mocks(second_lead, step).called)
+        second_lead.refresh_from_db()
+        self.assertEqual(second_lead.next_execution_time.date(), timezone.now().date() + timedelta(days=1))
+        self.assertEqual(CampaignDailySendCount.objects.get(campaign=campaign).count, 1)
+        self.assertEqual(MailboxDailySendCount.objects.get(mailbox=account).count, 1)
+        self.assertEqual(self._daily_count(), 1)
+
+        # Another campaign sharing the same org and mailbox is not blocked.
+        self.assertTrue(self._send_with_mocks(other_lead, other_step).called)
+        self.assertEqual(CampaignDailySendCount.objects.get(campaign=other_campaign).count, 1)
+        self.assertEqual(MailboxDailySendCount.objects.get(mailbox=account).count, 2)
+        self.assertEqual(self._daily_count(), 2)
+
+    def test_campaign_serializer_validates_daily_limit(self):
+        from campaigns.serializers import CampaignSerializer
+
+        for valid_settings in ({}, {'daily_limit': None}, {'daily_limit': 1}, {'daily_limit': 100}):
+            serializer = CampaignSerializer(data={'name': 'Valid', 'settings': valid_settings})
+            self.assertTrue(serializer.is_valid(), serializer.errors)
+
+        for invalid_settings in (
+            'not-a-dict',
+            {'daily_limit': 0},
+            {'daily_limit': -5},
+            {'daily_limit': True},
+            {'daily_limit': '10'},
+            {'daily_limit': 1.5},
+        ):
+            serializer = CampaignSerializer(data={'name': 'Invalid', 'settings': invalid_settings})
+            self.assertFalse(serializer.is_valid(), f"Expected invalid: {invalid_settings!r}")
+            self.assertIn('settings', serializer.errors)
 
     def test_daily_limit_is_counted_per_organization(self):
         self.organization.global_daily_send_limit = 1

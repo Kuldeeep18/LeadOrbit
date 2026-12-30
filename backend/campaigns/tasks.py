@@ -38,6 +38,7 @@ from .notifications import notify_email_bounced
 from .models import (
     MAILBOX_WARMUP_LIMITS,
     Campaign,
+    CampaignDailySendCount,
     CampaignLead,
     ConnectedEmailAccount,
     DailySendCount,
@@ -927,28 +928,52 @@ def _release_daily_send(organization, today):
     ).update(count=F('count') - 1)
 
 
-def _reserve_campaign_send(organization, account, today):
-    if account is None or account.daily_send_limit is None:
+def _get_campaign_daily_limit(campaign):
+    """Return the validated positive per-campaign daily send limit, or None if unset."""
+    if campaign is None or not isinstance(campaign.settings, dict):
+        return None
+    raw = campaign.settings.get('daily_limit')
+    if raw is None or isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw if raw > 0 else None
+
+
+def _reserve_campaign_send(organization, account, today, campaign=None):
+    campaign_limit = _get_campaign_daily_limit(campaign)
+    has_mailbox_limit = account is not None and account.daily_send_limit is not None
+    if not has_mailbox_limit and campaign_limit is None:
         return _reserve_daily_send(organization, today)
 
     with transaction.atomic():
         if not _reserve_daily_send(organization, today):
             return False
-        usage, _ = MailboxDailySendCount.objects.get_or_create(mailbox=account, date=today)
-        if MailboxDailySendCount.objects.filter(
-            pk=usage.pk, count__lt=account.daily_send_limit,
-        ).update(count=F('count') + 1):
-            return True
-        transaction.set_rollback(True)
-        return False
+        if has_mailbox_limit:
+            usage, _ = MailboxDailySendCount.objects.get_or_create(mailbox=account, date=today)
+            if not MailboxDailySendCount.objects.filter(
+                pk=usage.pk, count__lt=account.daily_send_limit,
+            ).update(count=F('count') + 1):
+                transaction.set_rollback(True)
+                return False
+        if campaign_limit is not None:
+            campaign_usage, _ = CampaignDailySendCount.objects.get_or_create(campaign=campaign, date=today)
+            if not CampaignDailySendCount.objects.filter(
+                pk=campaign_usage.pk, count__lt=campaign_limit,
+            ).update(count=F('count') + 1):
+                transaction.set_rollback(True)
+                return False
+        return True
 
 
-def _release_campaign_send(organization, account, today):
+def _release_campaign_send(organization, account, today, campaign=None):
     with transaction.atomic():
         _release_daily_send(organization, today)
         if account is not None and account.daily_send_limit is not None:
             MailboxDailySendCount.objects.filter(
                 mailbox=account, date=today, count__gt=0,
+            ).update(count=F('count') - 1)
+        if campaign is not None and _get_campaign_daily_limit(campaign) is not None:
+            CampaignDailySendCount.objects.filter(
+                campaign=campaign, date=today, count__gt=0,
             ).update(count=F('count') - 1)
 
 
@@ -1203,7 +1228,7 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
         organization = clead.campaign.organization
         account = clead.campaign.connected_account
         quota_now = timezone.now()
-        if not _reserve_campaign_send(organization, account, quota_now.date()):
+        if not _reserve_campaign_send(organization, account, quota_now.date(), campaign=clead.campaign):
             _release_send_claim(
                 clead.id,
                 active_claim_token,
@@ -1211,7 +1236,7 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
             )
             active_claim_token = None
             logger.info(
-                f"Organization or mailbox daily send limit reached; "
+                f"Organization, mailbox, or campaign daily send limit reached; "
                 f"deferring {clead.lead.email} to tomorrow."
             )
             return
@@ -1233,7 +1258,7 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                     f"Lost sending lease before provider dispatch for {clead.lead.email} "
                     f"on step {step.step_order}; aborting duplicate send."
                 )
-                _release_campaign_send(organization, account, quota_now.date())
+                _release_campaign_send(organization, account, quota_now.date(), campaign=clead.campaign)
                 return
 
             if account:
@@ -1281,7 +1306,7 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                 logger.info(f"Mock SENDING EMAIL to {clead.lead.email} | Subject: {subject}")
         except Exception as send_err:
             logger.error(f"Email send failed for {clead.lead.email}: {send_err}")
-            _release_campaign_send(organization, account, quota_now.date())
+            _release_campaign_send(organization, account, quota_now.date(), campaign=clead.campaign)
             _release_send_claim(
                 clead.id,
                 active_claim_token,
