@@ -654,7 +654,10 @@
                 const icon = button.querySelector('i');
                 icon.classList.replace('bi-clipboard', 'bi-check');
                 setTimeout(() => icon.classList.replace('bi-check', 'bi-clipboard'), 2000);
-            }).catch(showCopyError);
+            }).catch(() => {
+                button.querySelector('i').classList.replace('bi-check', 'bi-clipboard');
+                showCopyError();
+            });
         }
 
         // ─── Render ─────────────────────────────────────────────────────────

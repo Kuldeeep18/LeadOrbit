@@ -537,7 +537,12 @@
                     icon.classList.remove('bi-check');
                     icon.classList.add('bi-clipboard');
                 }, 2000);
-            }).catch(() => showToast(failMessage, true));
+            }).catch(() => {
+                const icon = button.querySelector('i');
+                icon.classList.remove('bi-check');
+                icon.classList.add('bi-clipboard');
+                showToast(failMessage, true);
+            });
         }
 
         function accountIcon(provider) {
