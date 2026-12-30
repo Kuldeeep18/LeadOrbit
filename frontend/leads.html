@@ -1818,12 +1818,16 @@
         }
 
         async function pollScrapeStatus(jobId, generation = scrapePollGeneration) {
-            if (generation !== scrapePollGeneration) return;
+            const isActive = () => {
+                const modalEl = document.getElementById('aiScrapeModal');
+                return generation === scrapePollGeneration && Boolean(modalEl?.classList.contains('show'));
+            };
+            if (!isActive()) return;
             try {
                 const response = await fetchWithAuth(`/leads/scrape/${encodeURIComponent(jobId)}/status/`);
-                if (generation !== scrapePollGeneration) return;
+                if (!isActive()) return;
                 const job = await scrapeResponseError(response, 'Could not check scrape status.');
-                if (generation !== scrapePollGeneration) return;
+                if (!isActive()) return;
                 scrapeStatusText.textContent = job.progress_message || `${job.status || 'Unknown'}... ${job.leads_found ?? 0} leads found`;
 
                 if (job.status === 'RUNNING') {
@@ -1848,7 +1852,7 @@
                     scrapeStartBtn.disabled = false;
                 }
             } catch (error) {
-                if (generation !== scrapePollGeneration) return;
+                if (!isActive()) return;
                 stopScrapePolling();
                 scrapeProgressBar.classList.remove('progress-bar-animated');
                 scrapeStatusText.className = 'small text-danger';
@@ -1951,7 +1955,7 @@
                 clearScrapeSourceErrorIfSelected();
             }
         });
-        document.addEventListener('hidden.bs.modal', (event) => {
+        function handleScrapeModalClose(event) {
             if (event.target.id === 'aiScrapeModal') {
                 stopScrapePolling();
                 scrapeStartBtn.disabled = false;
@@ -1961,7 +1965,9 @@
                     scrapeStatusText.textContent = 'Previous submission may still be running. Check Scrape History.';
                 }
             }
-        });
+        }
+        document.addEventListener('hide.bs.modal', handleScrapeModalClose);
+        document.addEventListener('hidden.bs.modal', handleScrapeModalClose);
         scrapeRetryBtn.addEventListener('click', () => scrapeForm.dispatchEvent(new Event('submit')));
         scrapeHistoryTab.addEventListener('shown.bs.tab', loadScrapeHistory);
 
