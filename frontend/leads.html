@@ -326,6 +326,7 @@
                 <!-- ─────────────────────────────────────────────────────────── -->
 
                 <p id="leads-results-status" class="small text-muted mb-2" role="status" aria-live="polite" aria-atomic="true">Loading leads…</p>
+                <p id="copy-status" class="small text-danger px-3 mb-2" role="status" aria-live="polite"></p>
                 <div class="table-shell mb-4">
                     <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 px-3 py-3 border-bottom">
                         <div>
@@ -639,11 +640,23 @@
             return date.toLocaleString();
         }
 
+        function showCopyError() {
+            document.getElementById('copy-status').textContent = 'Could not copy. Please copy the text manually.';
+        }
+
         function copyToClipboard(text, button) {
+            if (!navigator.clipboard?.writeText) {
+                showCopyError();
+                return;
+            }
             navigator.clipboard.writeText(text).then(() => {
+                document.getElementById('copy-status').textContent = '';
                 const icon = button.querySelector('i');
                 icon.classList.replace('bi-clipboard', 'bi-check');
                 setTimeout(() => icon.classList.replace('bi-check', 'bi-clipboard'), 2000);
+            }).catch(() => {
+                button.querySelector('i').classList.replace('bi-check', 'bi-clipboard');
+                showCopyError();
             });
         }
 
@@ -736,7 +749,7 @@
                         <button
                             class="btn btn-sm btn-outline-secondary copy-email-btn"
                             data-email="${escapeHtml(lead.email)}"
-                            aria-label="Copy email address"
+                            aria-label="Copy email address for ${escapeHtml(lead.email)}"
                             type="button">
                             <i class="bi bi-clipboard" aria-hidden="true"></i>
                         </button>
