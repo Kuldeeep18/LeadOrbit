@@ -1,4 +1,4 @@
-import { API_BASE } from './api.js';
+import { API_BASE, fetchWithTimeout } from './api.js';
 
 const form = document.getElementById('accept-invite-form');
 const status = document.getElementById('invite-status');
@@ -24,7 +24,7 @@ if (!token) {
         button.disabled = true;
         status.textContent = 'Accepting invitation…';
         try {
-            const response = await fetch(API_BASE + '/auth/accept-invite/', {
+            const response = await fetchWithTimeout(API_BASE + '/auth/accept-invite/', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ token, password: password.value }),
