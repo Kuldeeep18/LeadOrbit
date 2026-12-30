@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="en">
 
 <head>
@@ -1042,10 +1042,16 @@
                 const reasonText = {
                     google_access_denied: 'Google denied access. If OAuth app is in Testing mode, add this email under OAuth Consent Screen > Test users.',
                     no_code: 'Google did not return an authorization code. Please try again.',
+                    not_logged_in: 'Please log in to connect your Google account.',
+                    no_user: 'Unable to identify your user account. Please log in again.',
+                    network_error: 'A network error occurred. Please check your connection and try again.', token_exchange_failed: 'Google authentication failed. Please try again.',
+                    userinfo_failed: 'Unable to retrieve your Google account information. Please try again.',
+                    no_email: 'No email address was found in your Google account.',
+                    db_error: 'Unable to save your Google account details. Please try again.'
                 };
                 if (authStatus === 'error') {
                     alertEl.className = 'alert alert-danger';
-                    msgEl.textContent = reasonText[reason] || `Failed to connect Google account. Reason: ${reason}`;
+                    msgEl.textContent = Object.prototype.hasOwnProperty.call(reasonText,reason) ? reasonText[reason] : `Something went wrong while connecting your Google account. Please try again.`;
                 } else if (authStatus === 'connected') {
                     alertEl.className = 'alert alert-success';
                     msgEl.textContent = `Successfully connected ${email}!`;
