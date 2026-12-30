@@ -80,3 +80,21 @@ test('invite acceptance uses a fragment token and requires matching passwords', 
     await expect(page.locator('#invite-status')).toHaveText('Invitation accepted. You can now sign in.');
     await expect(page.locator('#accept-invite-form')).toBeHidden();
 });
+
+test('a stalled invitation request lets the invitee retry after timeout', async ({ page }) => {
+    await signedOut(page);
+    await page.clock.install();
+    await page.route('**/api/v1/auth/accept-invite/', () => {
+        // Leave the request pending until the client aborts it.
+    });
+    await page.goto('/accept-invite.html#token=signed-test-token');
+    await page.locator('#invite-password').fill('ExamplePassword!721');
+    await page.locator('#invite-password-confirm').fill('ExamplePassword!721');
+    const button = page.locator('#accept-button');
+    await button.click();
+    await expect(button).toBeDisabled();
+
+    await page.clock.fastForward(20000);
+    await expect(page.locator('#invite-status')).toContainText('Request timed out');
+    await expect(button).toBeEnabled();
+});
