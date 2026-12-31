@@ -6162,7 +6162,7 @@ class CustomMailboxRolePermissionTests(APITestCase):
         for actor, email in ((self.manager, 'mgr-custom@role.test'), (self.admin, 'adm-custom@role.test')):
             with self.subTest(role=actor.role):
                 self.client.force_authenticate(actor)
-                with patch('campaigns.email_rendering.validate_public_mail_host', return_value=None):
+                with patch('campaigns.google_auth_views.validate_public_mail_host', return_value=None):
                     create_res = self.client.post(self.ENDPOINT, self._mailbox_payload(email), format='json')
                 self.assertEqual(create_res.status_code, 201)
                 self.assertEqual(create_res.data['email'], email)
