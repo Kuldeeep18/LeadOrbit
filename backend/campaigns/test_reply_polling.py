@@ -36,7 +36,7 @@ class GmailReplyPollingOptimizationTests(TestCase):
         status="ACTIVE",
         msg_id="msg-1",
         thread_id="",
-        next_execution_time=None,
+        finished_at=None,
         ooo_resume_at=None,
     ):
         lead = Lead.objects.create(
@@ -53,7 +53,7 @@ class GmailReplyPollingOptimizationTests(TestCase):
             last_sent_message_id=msg_id,
             sent_message_ids=[msg_id] if msg_id else [],
             gmail_thread_id=thread_id,
-            next_execution_time=next_execution_time,
+            finished_at=finished_at,
             ooo_resume_at=ooo_resume_at,
         )
 
@@ -130,14 +130,14 @@ class GmailReplyPollingOptimizationTests(TestCase):
             status="FINISHED",
             msg_id="msg-recent-fin",
             thread_id="t-recent-fin",
-            next_execution_time=now - timedelta(days=3),
+            finished_at=now - timedelta(days=3),
         )
         self._make_enrollment(
             "stale-fin@example.test",
             status="FINISHED",
             msg_id="msg-stale-fin",
             thread_id="t-stale-fin",
-            next_execution_time=now - timedelta(days=30),
+            finished_at=now - timedelta(days=30),
         )
         self._make_enrollment(
             "ooo-paused@example.test",
