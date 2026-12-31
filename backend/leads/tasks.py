@@ -231,13 +231,13 @@ def _iter_import_rows(rows):
                 # are known: reject just this row and keep importing the
                 # rows after it. Only an actual csv.Error stops iteration,
                 # because parser recovery is not guaranteed there.
-                yield None, csv.Error('line contains NUL')
+                yield None, (csv.Error('line contains NUL'), False)
                 continue
             yield row
         except StopIteration:
             return
         except csv.Error as exc:
-            yield None, exc
+            yield None, (exc, True)
             return
 
 
@@ -313,17 +313,21 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None, column_ma
         total_rows += 1
         if normalized_row is None:
             failed_count += 1
+            csv_exc, is_terminal = custom_variables
+            # Only the terminal csv.Error is preserved in a full error
+            # log; a rejected NUL row follows the normal cap so it cannot
+            # evict earlier validation errors.
             _append_import_error(
                 error_log,
                 row_number,
                 '',
-                f'Malformed CSV: {custom_variables}',
-                preserve=True,
+                f'Malformed CSV: {csv_exc}',
+                preserve=is_terminal,
             )
             logger.warning(
                 "Malformed CSV in lead import for organization %s: %s",
                 org.id,
-                custom_variables,
+                csv_exc,
             )
             continue
 

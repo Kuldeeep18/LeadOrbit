@@ -466,6 +466,26 @@ class LeadImportTests(APITestCase):
         finally:
             csv.field_size_limit(original_limit)
 
+    def test_import_nul_row_does_not_evict_errors_from_full_error_log(self):
+        job = self._make_job('full-error-log-nul.csv')
+        invalid_rows = '\n'.join(',Acme' for _ in range(100))
+        csv_data = (
+            'email,company\n'
+            f'{invalid_rows}\n'
+            'bad@example.com,Bad\x00Name\n'
+            'later@example.com,Later\n'
+        )
+
+        import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+        job.refresh_from_db()
+        self.assertEqual(job.failed_count, 101)
+        self.assertEqual(job.imported_count, 1)
+        self.assertEqual(len(job.error_log), 100)
+        self.assertTrue(
+            all('Missing email' in entry['error'] for entry in job.error_log)
+        )
+
     def test_import_enforces_field_max_length_bounds_and_linkedin_url_scheme(self):
         job = self._make_job('bounds-and-urls.csv')
         long_first = 'A' * 101
