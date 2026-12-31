@@ -379,9 +379,10 @@ class LeadImportTests(APITestCase):
                 )
 
                 job.refresh_from_db()
-                self.assertIn('1 new, 0 updated, 1 failed', result)
-                self.assertEqual(job.total_rows, 2)
-                self.assertEqual(job.imported_count, 1)
+                # The NUL row is rejected, but rows after it still import.
+                self.assertIn('2 new, 0 updated, 1 failed', result)
+                self.assertEqual(job.total_rows, 3)
+                self.assertEqual(job.imported_count, 2)
                 self.assertEqual(job.failed_count, 1)
                 self.assertEqual(len(job.error_log), 1)
                 self.assertEqual(job.error_log[0]['row'], 3)
@@ -392,7 +393,7 @@ class LeadImportTests(APITestCase):
                         email=f'valid-{suffix}@example.com',
                     ).exists()
                 )
-                self.assertFalse(
+                self.assertTrue(
                     Lead.objects.filter(
                         organization=self.organization,
                         email=f'later-{suffix}@example.com',
@@ -441,6 +442,27 @@ class LeadImportTests(APITestCase):
                             email=f'later-{suffix}@example.com',
                         ).exists()
                     )
+        finally:
+            csv.field_size_limit(original_limit)
+
+    def test_import_preserves_terminal_csv_error_when_error_log_is_full(self):
+        original_limit = csv.field_size_limit()
+        csv.field_size_limit(32)
+        try:
+            job = self._make_job('full-error-log.csv')
+            invalid_rows = '\n'.join(',Acme' for _ in range(100))
+            csv_data = (
+                'email,company\n'
+                f'{invalid_rows}\n'
+                f"bad@example.com,{'x' * 64}\n"
+            )
+
+            import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+            job.refresh_from_db()
+            self.assertEqual(job.failed_count, 101)
+            self.assertLessEqual(len(job.error_log), 100)
+            self.assertIn('Malformed CSV', job.error_log[-1]['error'])
         finally:
             csv.field_size_limit(original_limit)
 

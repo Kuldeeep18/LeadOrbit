@@ -45,14 +45,28 @@ def _sanitize_error_text(value, max_length):
     return f'{text[:max_length - 3]}...'
 
 
-def _append_import_error(error_log, row_number, email, error_message):
-    if len(error_log) >= MAX_IMPORT_ERROR_LOG:
-        return False
+def _append_import_error(error_log, row_number, email, error_message, preserve=False):
     entry = {
         'row': row_number,
         'email': _sanitize_error_text(email, MAX_IMPORT_ERROR_EMAIL_LEN),
         'error': _sanitize_error_text(error_message, MAX_IMPORT_ERROR_MSG_LEN),
     }
+    # A preserved entry (the malformed-CSV error) must be recorded even
+    # when earlier row errors already filled the log: drop the oldest
+    # retained entries until both caps admit it, instead of silently
+    # losing the reason the import stopped.
+    while error_log and (
+        len(error_log) >= MAX_IMPORT_ERROR_LOG
+        or len(
+            json.dumps([*error_log, entry], separators=(',', ':')).encode('utf-8')
+        )
+        > MAX_IMPORT_ERROR_LOG_BYTES
+    ):
+        if not preserve:
+            return False
+        error_log.pop(0)
+    if len(error_log) >= MAX_IMPORT_ERROR_LOG:
+        return False
     serialized_size = len(
         json.dumps([*error_log, entry], separators=(',', ':')).encode('utf-8')
     )
@@ -213,8 +227,12 @@ def _iter_import_rows(rows):
             # Python's csv module accepts NUL bytes in text input, but they
             # indicate malformed CSV data and must not reach lead records.
             if _contains_nul(row):
+                # The parser already returned this row, so its boundaries
+                # are known: reject just this row and keep importing the
+                # rows after it. Only an actual csv.Error stops iteration,
+                # because parser recovery is not guaranteed there.
                 yield None, csv.Error('line contains NUL')
-                return
+                continue
             yield row
         except StopIteration:
             return
@@ -280,9 +298,11 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None, column_ma
     if csv_error is not None:
         total_rows = 1
         failed_count = 1
-        _append_import_error(error_log, 1, '', f'Malformed CSV: {csv_error}')
+        _append_import_error(
+            error_log, 1, '', f'Malformed CSV: {csv_error}', preserve=True
+        )
         logger.warning(
-            "Malformed CSV stopped lead import for organization %s: %s",
+            "Malformed CSV in lead import for organization %s: %s",
             org.id,
             csv_error,
         )
@@ -298,9 +318,10 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None, column_ma
                 row_number,
                 '',
                 f'Malformed CSV: {custom_variables}',
+                preserve=True,
             )
             logger.warning(
-                "Malformed CSV stopped lead import for organization %s: %s",
+                "Malformed CSV in lead import for organization %s: %s",
                 org.id,
                 custom_variables,
             )
