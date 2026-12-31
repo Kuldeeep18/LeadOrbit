@@ -8,6 +8,8 @@ Set `TRACKING_CNAME_TARGET` in the backend environment to the public LeadOrbit t
 
 If `TRACKING_CNAME_TARGET` is not set, CNAME verification fails safely with an actionable configuration error.
 
+Keep `ALLOWED_HOSTS` limited to your own domains (for example, `ALLOWED_HOSTS=api.leadorbit.com`). Customer tracking domains do not need to be added: `CustomDomainMiddleware` accepts a verified domain for the tracking endpoints only. It must stay first in `MIDDLEWARE`, before anything that checks the `Host` header.
+
 ## 2. DNS Configuration
 
 1. In your DNS provider, create a **CNAME** record for your chosen subdomain:
@@ -33,6 +35,7 @@ Verified custom tracking domains are strictly isolated to click-tracking and ope
 - Allowed paths: `/api/v1/clicks/track/`, `/api/v1/opens/track/`, and their rewritten aliases (`/track/click`, `/c`, `/track/open`, `/o`).
 - All other paths (such as `/admin/`, `/api/v1/token/`, `/api/v1/auth/register/`, `/api/v1/webhooks/email/`, `/api/v1/unsubscribe/...`, and application API routes) return `404 Not Found` when accessed via a verified custom tracking domain.
 - Primary application and API hosts (`request.custom_domain_org is None`) remain unaffected.
+- Hosts that are neither in `ALLOWED_HOSTS` nor a verified custom tracking domain, including domains that are saved but not yet verified, receive `400 Bad Request`.
 
 ## 6. HTTPS / TLS Certificate Requirements
 
@@ -40,5 +43,6 @@ DNS CNAME verification does **not** provision TLS certificates. Your reverse pro
 
 ## 7. Troubleshooting
 
+- **`400 Bad Request` on a tracking link**: The domain is not verified. Click **Verify CNAME** again; changing the domain resets its verification.
 - **DNS propagation**: New or updated CNAME records may take several minutes to propagate.
 - **Proxied DNS (e.g., Cloudflare orange cloud)**: Proxying may flatten the CNAME into an `A` record; set the record to **DNS only** during verification.
