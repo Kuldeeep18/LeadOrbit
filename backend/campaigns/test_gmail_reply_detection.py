@@ -28,7 +28,7 @@ class IsReplyFromRecipientTests(SimpleTestCase):
         self.assertFalse(_is_reply_from_recipient(_message(sender=None), self.account_email))
 
     def test_empty_from_header_is_not_a_reply(self):
-        for sender in ['', '   ']:
+        for sender in ['', '   ', 'Lead <>']:
             with self.subTest(sender=repr(sender)):
                 self.assertFalse(
                     _is_reply_from_recipient(_message(sender=sender), self.account_email)
