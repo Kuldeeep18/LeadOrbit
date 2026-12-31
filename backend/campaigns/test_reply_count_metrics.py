@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
+from django.test import override_settings
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -102,8 +103,9 @@ class ReplyCountAndMetricsTests(APITestCase):
         clead.save(update_fields=['status'])
         self._assert_all_metrics_consistent(campaign, expected_replied=1)
 
-    @patch('campaigns.tasks._detect_reply_for_campaign_lead', return_value=True)
-    def test_condition_reply_yes_branch_counts_human_reply(self, _detect_reply):
+    @patch('campaigns.tasks.analyze_reply', return_value={'category': 'INTERESTED'})
+    @patch('campaigns.tasks._detect_reply_for_campaign_lead', return_value=(True, 'Sounds interesting, tell me more.'))
+    def test_condition_reply_yes_branch_counts_human_reply(self, _detect_reply, _classifier):
         campaign = Campaign.objects.create(
             organization=self.organization,
             name='Condition Reply Yes Branch Campaign',
@@ -199,6 +201,7 @@ class ReplyCountAndMetricsTests(APITestCase):
             lead=self._create_lead(),
             status='REPLIED',
             last_replied_at=recent,
+            last_human_reply_at=recent,
         )
         # 2. Legacy REPLIED lead without last_replied_at timestamp (counts in totals, not time-series)
         CampaignLead.objects.create(
@@ -425,3 +428,146 @@ class ReplyCountAndMetricsTests(APITestCase):
         clead.refresh_from_db()
         self.assertEqual(clead.last_human_reply_at, human_reply_time)
         self._assert_all_metrics_consistent(campaign, expected_replied=1)
+
+    def _make_condition_reply_campaign(self, name, *, yes_branch):
+        steps = [
+            {'type': 'EMAIL'},
+            {'type': 'CONDITION_REPLY', 'condition_time': '1 day'},
+        ]
+        if yes_branch:
+            steps.append({'type': 'EMAIL', 'condition_branch': 'yes', 'condition_parent_index': 1})
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name=name,
+            status='ACTIVE',
+            settings={'stop_on_reply': True, 'steps': steps},
+        )
+        cond_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=2,
+            channel_type='CONDITION_REPLY',
+            delay_minutes=60,
+        )
+        if yes_branch:
+            SequenceStep.objects.create(
+                organization=self.organization,
+                campaign=campaign,
+                step_order=3,
+                channel_type='EMAIL',
+                delay_minutes=0,
+            )
+        return campaign, cond_step
+
+    @patch('campaigns.tasks._detect_reply_for_campaign_lead', return_value=True)
+    def test_resumed_ooo_lead_marked_replied_by_condition_step_stays_uncounted(self, _detect_reply):
+        campaign, cond_step = self._make_condition_reply_campaign('OOO Resume No Yes Branch', yes_branch=False)
+        # Resumed after an OOO-only reply, then reaches CONDITION_REPLY with stop_on_reply enabled.
+        clead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=self._create_lead(),
+            status='ACTIVE',
+            current_step=cond_step,
+            last_replied_at=self.FIXED_NOW - timedelta(days=7),
+        )
+
+        _execute_condition_reply_step(clead, cond_step, now=self.FIXED_NOW)
+
+        clead.refresh_from_db()
+        self.assertEqual(clead.status, 'REPLIED')
+        self.assertIsNone(clead.last_human_reply_at)
+        self._assert_all_metrics_consistent(campaign, expected_replied=0)
+
+    def _run_condition_step_with_gmail_reply(self, reply_text, *, yes_branch):
+        from campaigns.models import ConnectedEmailAccount
+
+        campaign, cond_step = self._make_condition_reply_campaign(
+            f'Direct Lookup {reply_text[:10]} {yes_branch}', yes_branch=yes_branch,
+        )
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            email_address=f'sender-{self._lead_counter}@example.test',
+            provider='GOOGLE',
+        )
+        campaign.connected_account = account
+        campaign.save(update_fields=['connected_account'])
+        clead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=self._create_lead(),
+            status='ACTIVE',
+            current_step=cond_step,
+            last_sent_message_id='sent-message',
+        )
+        with patch('campaigns.tasks.check_for_replies', return_value={'sent-message': {'id': 'r-1', 'text': reply_text}}):
+            _execute_condition_reply_step(clead, cond_step, now=self.FIXED_NOW - timedelta(hours=1))
+        clead.refresh_from_db()
+        return campaign, clead
+
+    @override_settings(ENABLE_AUTO_REPLY_DETECTION=False)
+    @patch('campaigns.tasks.analyze_reply', return_value={'category': 'OUT_OF_OFFICE'})
+    def test_condition_step_direct_lookup_of_ooo_reply_is_not_counted(self, _classifier):
+        campaign, clead = self._run_condition_step_with_gmail_reply(
+            'I am away until next week.', yes_branch=True,
+        )
+        self.assertIsNotNone(clead.last_replied_at)
+        self.assertIsNone(clead.last_human_reply_at)
+        self._assert_all_metrics_consistent(campaign, expected_replied=0)
+
+    @override_settings(ENABLE_AUTO_REPLY_DETECTION=False)
+    @patch('campaigns.tasks.analyze_reply', return_value={'category': 'INTERESTED'})
+    def test_condition_step_direct_lookup_of_human_reply_is_counted(self, _classifier):
+        campaign, clead = self._run_condition_step_with_gmail_reply(
+            'Interested, please send details.', yes_branch=True,
+        )
+        self.assertIsNotNone(clead.last_human_reply_at)
+        self._assert_all_metrics_consistent(campaign, expected_replied=1)
+
+    @patch('campaigns.tasks.analyze_reply', return_value={'category': 'OUT_OF_OFFICE'})
+    @patch('campaigns.tasks.resume_ooo_paused_lead.apply_async')
+    def test_later_ooo_message_keeps_earlier_unclassified_human_reply_counted(self, _schedule, _classifier):
+        campaign, clead = self._make_condition_reply_campaign('Human Then OOO', yes_branch=True)
+        human_time = self.FIXED_NOW - timedelta(days=2)
+        clead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=self._create_lead(),
+            status='ACTIVE',
+            last_replied_at=human_time,
+            # Recorded by the direct condition lookup, which stores no classification.
+            last_human_reply_at=human_time,
+        )
+        self._assert_all_metrics_consistent(campaign, expected_replied=1)
+
+        _handle_detected_campaign_reply(
+            clead,
+            now=self.FIXED_NOW - timedelta(hours=1),
+            reply_text='I am out of office.',
+        )
+        clead.refresh_from_db()
+        self.assertEqual(clead.last_human_reply_at, human_time)
+        self._assert_all_metrics_consistent(campaign, expected_replied=1, expected_series_sum=1)
+
+    def test_dashboard_series_uses_human_reply_day_when_later_ooo_arrives(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Human Reply Day Campaign',
+            status='ACTIVE',
+        )
+        human_time = self.FIXED_NOW - timedelta(days=3)
+        CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=self._create_lead(),
+            status='ACTIVE',
+            last_human_reply_at=human_time,
+            # A later OOO message moved last_replied_at forward.
+            last_replied_at=self.FIXED_NOW - timedelta(hours=1),
+        )
+        with patch('django.utils.timezone.now', return_value=self.FIXED_NOW):
+            dash_res = self.client.get(f'{self.ANALYTICS_ENDPOINT}?days=7')
+        self.assertEqual(dash_res.status_code, status.HTTP_200_OK)
+        series = dict(zip(dash_res.data['time_series']['labels'], dash_res.data['time_series']['replied']))
+        self.assertEqual(series[human_time.date().isoformat()], 1)
+        self.assertEqual(series[(self.FIXED_NOW - timedelta(hours=1)).date().isoformat()], 0)

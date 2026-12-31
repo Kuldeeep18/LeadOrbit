@@ -19,7 +19,10 @@ def human_reply_filter():
     non-OOO replies, so OUT_OF_OFFICE replies stay excluded even after the
     lead resumes or its paused step is removed.
     """
-    return Q(status='REPLIED') | Q(last_human_reply_at__isnull=False)
+    # status='REPLIED' is only trusted for legacy rows without a reply
+    # timestamp: a resumed OOO lead can later be marked REPLIED by a
+    # CONDITION_REPLY step, and those rows always have last_replied_at set.
+    return Q(last_human_reply_at__isnull=False) | Q(status='REPLIED', last_replied_at__isnull=True)
 
 
 def _update_campaign_counters(campaign):

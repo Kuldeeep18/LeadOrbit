@@ -784,7 +784,7 @@ class DashboardAnalyticsView(APIView):
         from django.utils import timezone
         from datetime import datetime, time, timedelta, timezone as dt_timezone
         from django.db.models import Count, Sum
-        from django.db.models.functions import TruncDate
+        from django.db.models.functions import Coalesce, TruncDate
 
         org = getattr(request.user, 'organization', None)
         if org is None:
@@ -857,12 +857,14 @@ class DashboardAnalyticsView(APIView):
             .values_list('day', 'count')
         )
         replied_by_day = dict(
-            CampaignLead.objects.filter(
+            CampaignLead.objects.annotate(
+                reply_day_at=Coalesce('last_human_reply_at', 'last_replied_at'),
+            ).filter(
                 human_reply_filter(),
                 organization=org,
-                last_replied_at__gte=window_start,
+                reply_day_at__gte=window_start,
             )
-            .annotate(day=TruncDate('last_replied_at', tzinfo=dt_timezone.utc))
+            .annotate(day=TruncDate('reply_day_at', tzinfo=dt_timezone.utc))
             .values('day')
             .annotate(count=Count('id'))
             .values_list('day', 'count')
