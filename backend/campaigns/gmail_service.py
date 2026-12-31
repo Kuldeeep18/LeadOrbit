@@ -289,30 +289,35 @@ def send_gmail(account, to_email, subject, body_html, unsubscribe_url=None, thre
     return sent.get('id')
 
 
-def check_for_replies(account, sent_message_ids, *, include_identity=False):
+def check_for_replies(account, sent_message_ids, *, include_identity=False, message_thread_ids=None):
     """
     Poll the Gmail inbox for replies to any of the given message IDs.
 
     Returns a dict: { sent_message_id: reply_snippet, ... }
     Only includes IDs that actually received a reply.
     With include_identity, values are dictionaries containing the inbound ID and snippet.
+    When message_thread_ids maps a sent message ID to a Gmail thread ID, the thread is
+    fetched directly without calling messages().get().
     """
     service = _build_service(account)
     replies = {}
+    thread_map = message_thread_ids or {}
 
     threads = {}
     for msg_id in dict.fromkeys(sent_message_ids):
         try:
-            # Get the original message to find its threadId
-            original = service.users().messages().get(
-                userId='me', id=msg_id, format='metadata',
-                metadataHeaders=['Message-ID']
-            ).execute()
-            thread_id = original.get('threadId')
+            thread_id = thread_map.get(msg_id)
             if not thread_id:
-                continue
+                # Fall back to looking up the message when no thread ID was persisted.
+                original = service.users().messages().get(
+                    userId='me', id=msg_id, format='metadata',
+                    metadataHeaders=['Message-ID']
+                ).execute()
+                thread_id = original.get('threadId')
+                if not thread_id:
+                    continue
 
-            # Get the thread
+            # Get the thread once per unique thread ID.
             if thread_id not in threads:
                 threads[thread_id] = service.users().threads().get(
                     userId='me', id=thread_id, format='metadata', metadataHeaders=['From']
