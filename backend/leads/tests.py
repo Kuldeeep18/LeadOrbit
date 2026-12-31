@@ -1779,15 +1779,19 @@ class LeadDataIntegrityTests(APITestCase):
                 response = self.client.post('/api/v1/leads/', {'email': email}, format='json')
                 self.assertEqual(response.status_code, status.HTTP_201_CREATED)
 
-    def test_patch_without_email_allows_editing_a_lead_on_a_blocked_domain(self):
+    def test_patch_allows_omitted_or_unchanged_email_on_a_blocked_domain(self):
         lead = _make_lead(self.org, 'old@blocked.com')
         BlockedDomain.objects.create(organization=self.org, domain='blocked.com')
-        response = self.client.patch(
-            f'/api/v1/leads/{lead.id}/', {'company': 'Updated'}, format='json'
-        )
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        lead.refresh_from_db()
-        self.assertEqual((lead.email, lead.company), ('old@blocked.com', 'Updated'))
+        for payload in (
+            {'company': 'Updated'},
+            {'company': 'Edited via form', 'email': lead.email},
+        ):
+            with self.subTest(payload=payload):
+                response = self.client.patch(f'/api/v1/leads/{lead.id}/', payload, format='json')
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                lead.refresh_from_db()
+                self.assertEqual(lead.email, 'old@blocked.com')
+                self.assertEqual(lead.company, payload['company'])
 
     def test_invalid_email_still_uses_field_validation(self):
         BlockedDomain.objects.create(organization=self.org, domain='blocked.com')

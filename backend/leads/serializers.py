@@ -104,6 +104,9 @@ class LeadSerializer(serializers.ModelSerializer):
                 duplicates = duplicates.exclude(pk=self.instance.pk)
             if duplicates.exists():
                 raise serializers.ValidationError('A lead with this email already exists.')
+            # The edit form resends the stored email even when only other fields change.
+            if self.instance is not None and value == self.instance.email:
+                return value
             domain_error = email_domain_error(value, load_blocked_domains(organization))
             if domain_error:
                 raise serializers.ValidationError(domain_error)
