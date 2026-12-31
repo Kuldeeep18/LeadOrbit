@@ -532,7 +532,14 @@ def _execute_condition_reply_step(clead, step, now=None):
     has_reply = _detect_reply_for_campaign_lead(clead)
     if has_reply and not clead.last_replied_at:
         clead.last_replied_at = now
-        clead.save(update_fields=['last_replied_at'])
+        update_fields = ['last_replied_at']
+        # This direct lookup does not classify the reply. When reply polling is
+        # on, the queued reply is classified later, and an OOO result clears any
+        # marker, so only record it here when polling is off.
+        if not getattr(django_settings, 'ENABLE_AUTO_REPLY_DETECTION', False):
+            clead.last_human_reply_at = now
+            update_fields.append('last_human_reply_at')
+        clead.save(update_fields=update_fields)
 
     logger.info(
         f"Reply condition evaluated for {clead.lead.email} | status={clead.status} | result={has_reply}"
@@ -632,6 +639,8 @@ def _handle_detected_campaign_reply(clead, now=None, reply_text='', classificati
         if reply_text and category != 'OUT_OF_OFFICE':
             clead.reply_classification = category if category in VALID_REPLY_CLASSIFICATIONS else _fallback_classify_reply(reply_text)
             update_fields.append('reply_classification')
+            clead.last_human_reply_at = now
+            update_fields.append('last_human_reply_at')
             if clead.reply_classification == 'UNSUBSCRIBE' and not clead.lead.global_unsubscribe:
                 clead.lead.global_unsubscribe = True
                 clead.lead.save(update_fields=['global_unsubscribe'])
@@ -643,7 +652,15 @@ def _handle_detected_campaign_reply(clead, now=None, reply_text='', classificati
         clead.status = 'PAUSED'
         clead.next_execution_time = resume_at
         clead.ooo_resume_at = resume_at
-        clead.save(update_fields=['last_replied_at', 'status', 'next_execution_time', 'ooo_resume_at'])
+        # The reply condition step may have recorded this same message as a
+        # reply before it was classified; an unclassified marker is not a human reply.
+        if clead.reply_classification is None and clead.last_human_reply_at is not None:
+            clead.last_human_reply_at = None
+            update_fields.append('last_human_reply_at')
+        ooo_update_fields = ['last_replied_at', 'status', 'next_execution_time', 'ooo_resume_at']
+        if 'last_human_reply_at' in update_fields:
+            ooo_update_fields.append('last_human_reply_at')
+        clead.save(update_fields=ooo_update_fields)
         if first_detected_reply:
             transaction.on_commit(
                 lambda: _queue_outgoing_webhook(clead, 'lead.replied', now=now)
@@ -669,6 +686,10 @@ def _handle_detected_campaign_reply(clead, now=None, reply_text='', classificati
             transaction.on_commit(
                 lambda: _queue_outgoing_webhook(clead, 'lead.replied', now=now)
             )
+
+    # Reaching here means the reply was not classified as OUT_OF_OFFICE.
+    clead.last_human_reply_at = now
+    update_fields.append('last_human_reply_at')
 
     has_reply_yes_branch = _campaign_has_condition_reply_yes_branch(clead.campaign)
 
@@ -1597,7 +1618,8 @@ def _process_gmail_reply(lead_id, reply_id=None, reply_text=None, detected_at=No
                 category = classification.get('category')
                 if category in VALID_REPLY_CLASSIFICATIONS:
                     current.reply_classification = category
-                    current.save(update_fields=['reply_classification'])
+                    current.last_human_reply_at = parse_datetime(item['at']) or timezone.now()
+                    current.save(update_fields=['reply_classification', 'last_human_reply_at'])
                     if category == 'UNSUBSCRIBE' and not current.lead.global_unsubscribe:
                         current.lead.global_unsubscribe = True
                         current.lead.save(update_fields=['global_unsubscribe'])

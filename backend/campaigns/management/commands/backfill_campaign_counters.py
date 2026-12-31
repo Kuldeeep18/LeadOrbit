@@ -76,7 +76,7 @@ class Command(BaseCommand):
         # Opened: leads with last_opened_at not null
         open_count = qs.filter(last_opened_at__isnull=False).count()
 
-        # Replied: leads with status 'REPLIED' or a non-OOO human reply timestamp
+        # Replied: leads with status 'REPLIED' or a recorded human reply
         reply_count = qs.filter(human_reply_filter()).count()
 
         # Clicked: leads with last_clicked_at not null

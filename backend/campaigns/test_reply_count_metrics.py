@@ -12,6 +12,7 @@ from campaigns.models import Campaign, CampaignLead, SequenceStep
 from campaigns.tasks import (
     _execute_condition_reply_step,
     _handle_detected_campaign_reply,
+    resume_ooo_paused_lead,
 )
 from leads.models import Lead
 from tenants.models import Organization
@@ -214,6 +215,7 @@ class ReplyCountAndMetricsTests(APITestCase):
             lead=self._create_lead(),
             status='ACTIVE',
             last_replied_at=recent,
+            last_human_reply_at=recent,
             reply_classification='INTERESTED',
         )
         # 4. Finished lead with human reply (CONDITION_REPLY Yes branch completed)
@@ -223,6 +225,16 @@ class ReplyCountAndMetricsTests(APITestCase):
             lead=self._create_lead(),
             status='FINISHED',
             last_replied_at=recent,
+            last_human_reply_at=recent,
+        )
+        # 7. Lead whose only reply was OOO and that has since resumed (must NOT be counted)
+        CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=self._create_lead(),
+            status='ACTIVE',
+            last_replied_at=recent,
+            ooo_resume_at=None,
         )
         # 5. OOO-paused lead (must NOT be counted)
         CampaignLead.objects.create(
@@ -290,6 +302,126 @@ class ReplyCountAndMetricsTests(APITestCase):
             lead=self._create_lead(),
             status='PAUSED',
             last_replied_at=self.FIXED_NOW - timedelta(hours=2),
+            last_human_reply_at=self.FIXED_NOW - timedelta(hours=2),
             ooo_resume_at=None,
         )
+        self._assert_all_metrics_consistent(campaign, expected_replied=1)
+
+    @patch('campaigns.tasks.analyze_reply', return_value={'category': 'OUT_OF_OFFICE'})
+    @patch('campaigns.tasks.resume_ooo_paused_lead.apply_async')
+    def test_ooo_only_reply_stays_uncounted_after_resume(self, _schedule, _classifier):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='OOO Resume Campaign',
+            status='ACTIVE',
+        )
+        clead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=self._create_lead(),
+            status='ACTIVE',
+        )
+
+        ooo_time = self.FIXED_NOW - timedelta(days=7)
+        _handle_detected_campaign_reply(
+            clead,
+            now=ooo_time,
+            reply_text='I am out of office until next week.',
+        )
+        clead.refresh_from_db()
+        self.assertEqual(clead.status, 'PAUSED')
+        self._assert_all_metrics_consistent(campaign, expected_replied=0)
+
+        result = resume_ooo_paused_lead.run(str(clead.pk), clead.ooo_resume_at.isoformat())
+        self.assertEqual(result['status'], 'resumed')
+        clead.refresh_from_db()
+        self.assertEqual(clead.status, 'ACTIVE')
+        self.assertIsNone(clead.ooo_resume_at)
+        self.assertEqual(clead.last_replied_at, ooo_time)
+        self.assertIsNone(clead.last_human_reply_at)
+        self._assert_all_metrics_consistent(campaign, expected_replied=0)
+
+        # Removing the paused step (SKIPPED, ooo_resume_at cleared) must not count it either.
+        clead.status = 'SKIPPED'
+        clead.save(update_fields=['status'])
+        self._assert_all_metrics_consistent(campaign, expected_replied=0)
+
+    @patch('campaigns.tasks._detect_reply_for_campaign_lead', return_value=True)
+    def test_resumed_ooo_lead_reaching_condition_reply_step_stays_uncounted(self, _detect_reply):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='OOO Resume Condition Reply Campaign',
+            status='ACTIVE',
+            settings={
+                'steps': [
+                    {'type': 'EMAIL'},
+                    {'type': 'CONDITION_REPLY', 'condition_time': '1 day'},
+                    {'type': 'EMAIL', 'condition_branch': 'yes', 'condition_parent_index': 1},
+                ],
+            },
+        )
+        cond_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=2,
+            channel_type='CONDITION_REPLY',
+            delay_minutes=60,
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=3,
+            channel_type='EMAIL',
+            delay_minutes=0,
+        )
+        # Resumed after an OOO reply: last_replied_at is kept, no human reply recorded.
+        clead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=self._create_lead(),
+            status='ACTIVE',
+            current_step=cond_step,
+            last_replied_at=self.FIXED_NOW - timedelta(days=7),
+        )
+
+        _execute_condition_reply_step(clead, cond_step, now=self.FIXED_NOW)
+
+        clead.refresh_from_db()
+        self.assertIsNone(clead.last_human_reply_at)
+        self._assert_all_metrics_consistent(campaign, expected_replied=0)
+
+    @patch('campaigns.tasks.analyze_reply', return_value={'category': 'INTERESTED'})
+    @patch('campaigns.tasks.resume_ooo_paused_lead.apply_async')
+    def test_ooo_reply_then_resume_then_human_reply_is_counted(self, _schedule, _classifier):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='OOO Resume Then Human Reply Campaign',
+            status='ACTIVE',
+            settings={'stop_on_reply': False},
+        )
+        clead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=self._create_lead(),
+            status='ACTIVE',
+        )
+        with patch('campaigns.tasks.analyze_reply', return_value={'category': 'OUT_OF_OFFICE'}):
+            _handle_detected_campaign_reply(
+                clead,
+                now=self.FIXED_NOW - timedelta(days=7),
+                reply_text='I am out of office.',
+            )
+        clead.refresh_from_db()
+        resume_ooo_paused_lead.run(str(clead.pk), clead.ooo_resume_at.isoformat())
+        self._assert_all_metrics_consistent(campaign, expected_replied=0)
+
+        clead.refresh_from_db()
+        human_reply_time = self.FIXED_NOW - timedelta(hours=1)
+        _handle_detected_campaign_reply(
+            clead,
+            now=human_reply_time,
+            reply_text='Back now, happy to chat.',
+        )
+        clead.refresh_from_db()
+        self.assertEqual(clead.last_human_reply_at, human_reply_time)
         self._assert_all_metrics_consistent(campaign, expected_replied=1)

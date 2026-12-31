@@ -15,13 +15,11 @@ def human_reply_filter():
 
     Includes leads stopped with status='REPLIED' as well as leads that kept
     progressing (e.g. stop_on_reply=False or CONDITION_REPLY Yes branch) with
-    last_replied_at recorded, while excluding active OUT_OF_OFFICE pauses that
-    have no human reply classification.
+    last_human_reply_at recorded. last_human_reply_at is only written for
+    non-OOO replies, so OUT_OF_OFFICE replies stay excluded even after the
+    lead resumes or its paused step is removed.
     """
-    return Q(status='REPLIED') | (
-        Q(last_replied_at__isnull=False)
-        & ~Q(status='PAUSED', ooo_resume_at__isnull=False, reply_classification__isnull=True)
-    )
+    return Q(status='REPLIED') | Q(last_human_reply_at__isnull=False)
 
 
 def _update_campaign_counters(campaign):
