@@ -219,3 +219,14 @@ class CustomDomainMiddlewareTests(TestCase):
                 self.assertEqual(request.path_info, '/c/')
                 with self.assertRaises(DisallowedHost):
                     request.get_host()
+
+    @override_settings(ALLOWED_HOSTS=['api.leadorbit.com'])
+    def test_static_files_need_no_database_query_on_allowed_hosts(self):
+        request = self.factory.get('/static/admin/css/base.css', HTTP_HOST='api.leadorbit.com')
+        with self.assertNumQueries(0):
+            self.assertIsNone(self.middleware.process_request(request))
+
+    @override_settings(ALLOWED_HOSTS=['api.leadorbit.com'])
+    def test_static_files_are_blocked_on_verified_domain(self):
+        request = self.factory.get('/static/admin/css/base.css', HTTP_HOST='track.verified.example.com')
+        self.assertEqual(self.middleware.process_request(request).status_code, 404)

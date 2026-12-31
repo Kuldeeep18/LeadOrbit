@@ -105,7 +105,8 @@ class StrictAllowedHostsTrackingTests(CustomDomainTrackingTests):
         for path in ('/o/', '/api/v1/opens/track/'):
             with self.subTest(path=path):
                 res = self.client.get(path, HTTP_HOST='track.verified.example.com')
-                self.assertNotIn(res.status_code, (301, 404))
+                self.assertEqual(res.status_code, 200)
+                self.assertEqual(res['Content-Type'], 'image/gif')
                 self.assertEqual(res.wsgi_request.custom_domain_org, self.verified_org)
 
     @override_settings(SECURE_SSL_REDIRECT=True)

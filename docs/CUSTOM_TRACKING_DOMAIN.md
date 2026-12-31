@@ -43,6 +43,6 @@ DNS CNAME verification does **not** provision TLS certificates. Your reverse pro
 
 ## 7. Troubleshooting
 
-- **`400 Bad Request` on a tracking link**: The domain is not verified. Click **Verify CNAME** again; changing the domain resets its verification.
+- **`400 Bad Request` on a tracking link**: Check the domain's status in **Settings → Organization → Custom Tracking Domain** first. If it is not verified, click **Verify CNAME**; changing the domain resets its verification. If it is verified, read the response message: click links also return `400` when the token or destination is missing or invalid, or when the token belongs to another organization.
 - **DNS propagation**: New or updated CNAME records may take several minutes to propagate.
 - **Proxied DNS (e.g., Cloudflare orange cloud)**: Proxying may flatten the CNAME into an `A` record; set the record to **DNS only** during verification.

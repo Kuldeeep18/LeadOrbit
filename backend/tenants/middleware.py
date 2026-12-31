@@ -98,6 +98,9 @@ class CustomDomainMiddleware(MiddlewareMixin):
         request.custom_domain_org = None
         try:
             raw_host = request.get_host()
+            # Let WhiteNoise serve static files on allowed hosts without a database query.
+            if request.path_info.startswith(settings.STATIC_URL):
+                return None
         except DisallowedHost:
             # Not in ALLOWED_HOSTS, but it may be a verified tracking domain. Any
             # other host is left alone, so CommonMiddleware still answers 400.
