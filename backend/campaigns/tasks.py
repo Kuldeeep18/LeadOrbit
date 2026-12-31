@@ -335,12 +335,41 @@ def _mark_campaign_lead_bounced(
     return not was_bounced
 
 
+def _get_branch_ancestors(raw_steps, step_order):
+    """Return {condition_index: branch} for every ancestor condition of step_order."""
+    ancestors = {}
+    visited_orders = set()
+    current_order = step_order
+
+    while current_order not in visited_orders:
+        visited_orders.add(current_order)
+        meta = _get_step_metadata(raw_steps, current_order)
+        branch = meta.get('condition_branch')
+        parent_index = meta.get('condition_parent_index')
+        if not branch or parent_index is None:
+            break
+        if parent_index < 0 or parent_index >= len(raw_steps):
+            break
+        if parent_index in ancestors:
+            break
+        ancestors[parent_index] = branch
+        current_order = parent_index + 1
+
+    return ancestors
+
+
+def _has_conflicting_branch_ancestor(completed_ancestors, candidate_ancestors):
+    for condition_index, branch in completed_ancestors.items():
+        candidate_branch = candidate_ancestors.get(condition_index)
+        if candidate_branch and candidate_branch != branch:
+            return True
+    return False
+
+
 def _advance_to_next_step(clead, completed_step, now=None):
     now = now or timezone.now()
     raw_steps = _get_campaign_raw_steps(clead.campaign)
-    completed_meta = _get_step_metadata(raw_steps, completed_step.step_order)
-    completed_branch = completed_meta.get('condition_branch')
-    completed_parent_index = completed_meta.get('condition_parent_index')
+    completed_ancestors = _get_branch_ancestors(raw_steps, completed_step.step_order)
 
     next_step = None
     steps = _get_campaign_steps(clead.campaign)
@@ -348,13 +377,9 @@ def _advance_to_next_step(clead, completed_step, now=None):
     for candidate in steps:
         if candidate.step_order <= completed_step.step_order:
             continue
-        if completed_branch and completed_parent_index is not None:
-            candidate_meta = _get_step_metadata(raw_steps, candidate.step_order)
-            if (
-                candidate_meta.get('condition_parent_index') == completed_parent_index
-                and candidate_meta.get('condition_branch')
-                and candidate_meta.get('condition_branch') != completed_branch
-            ):
+        if completed_ancestors:
+            candidate_ancestors = _get_branch_ancestors(raw_steps, candidate.step_order)
+            if _has_conflicting_branch_ancestor(completed_ancestors, candidate_ancestors):
                 continue
         next_step = candidate
         break
@@ -387,23 +412,19 @@ def _advance_after_reply_without_yes_branch(clead, completed_step, now=None):
     now = now or timezone.now()
     raw_steps = _get_campaign_raw_steps(clead.campaign)
     condition_index = completed_step.step_order - 1
-    branch_step_orders = {
-        index + 1
-        for index, raw_step in enumerate(raw_steps)
-        if isinstance(raw_step, dict)
-        and _coerce_int(raw_step.get('condition_parent_index')) == condition_index
-        and str(raw_step.get('condition_branch') or '').strip().lower() in {'yes', 'no'}
-    }
+    completed_ancestors = _get_branch_ancestors(raw_steps, completed_step.step_order)
 
-    next_step = next(
-        (
-            candidate
-            for candidate in _get_campaign_steps(clead.campaign)
-            if candidate.step_order > completed_step.step_order
-            and candidate.step_order not in branch_step_orders
-        ),
-        None,
-    )
+    next_step = None
+    for candidate in _get_campaign_steps(clead.campaign):
+        if candidate.step_order <= completed_step.step_order:
+            continue
+        candidate_ancestors = _get_branch_ancestors(raw_steps, candidate.step_order)
+        if condition_index in candidate_ancestors:
+            continue
+        if _has_conflicting_branch_ancestor(completed_ancestors, candidate_ancestors):
+            continue
+        next_step = candidate
+        break
     if next_step:
         _activate_step(clead, next_step, now=now)
         return

@@ -33,6 +33,7 @@ from campaigns.mailbox_service import (
     send_smtp_email,
 )
 from campaigns.tasks import (
+    _advance_to_next_step,
     _detect_reply_for_campaign_lead,
     _execute_condition_event_step,
     _execute_condition_reply_step,
@@ -2342,6 +2343,171 @@ class CampaignWorkflowTests(APITestCase):
         self.assertEqual(campaign_lead.current_step_id, next_step.id)
         self.assertGreater(campaign_lead.next_execution_time, timezone.now())
         self.assertIsNotNone(campaign_lead.last_replied_at)
+
+    def _create_nested_condition_campaign(self, *, include_trunk=False, include_b_no=False):
+        raw_steps = [
+            {'type': 'CONDITION_OPEN', 'condition_time': '1 day'},
+            {
+                'type': 'CONDITION_CLICK',
+                'condition_time': '1 day',
+                'condition_branch': 'yes',
+                'condition_parent_index': 0,
+            },
+            {
+                'type': 'EMAIL',
+                'subject': 'B Yes email',
+                'body': 'yes',
+                'condition_branch': 'yes',
+                'condition_parent_index': 1,
+            },
+        ]
+        if include_b_no:
+            raw_steps.append({
+                'type': 'EMAIL',
+                'subject': 'B No email',
+                'body': 'b-no',
+                'condition_branch': 'no',
+                'condition_parent_index': 1,
+            })
+        raw_steps.append({
+            'type': 'EMAIL',
+            'subject': 'A No email',
+            'body': 'a-no',
+            'condition_branch': 'no',
+            'condition_parent_index': 0,
+        })
+        if include_trunk:
+            raw_steps.append({'type': 'WAIT', 'delay_value': 15, 'delay_unit': 'minutes'})
+
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Nested condition campaign',
+            status='ACTIVE',
+            settings={'steps': raw_steps},
+        )
+        steps = []
+        for idx, raw in enumerate(raw_steps):
+            steps.append(SequenceStep.objects.create(
+                organization=self.organization,
+                campaign=campaign,
+                step_order=idx + 1,
+                channel_type=raw['type'],
+                delay_minutes=15 if raw['type'] == 'WAIT' else 0,
+                template_subject=raw.get('subject', ''),
+                template_body=raw.get('body', ''),
+            ))
+        return campaign, steps
+
+    def test_nested_yes_branch_finishes_without_activating_outer_no_branch(self):
+        campaign, steps = self._create_nested_condition_campaign(include_trunk=False)
+        e_step = steps[2]
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='nested-finish@acme.test',
+        )
+        clead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=e_step,
+            status='ACTIVE',
+        )
+
+        _advance_to_next_step(clead, e_step, now=timezone.now())
+
+        clead.refresh_from_db()
+        self.assertEqual(clead.status, 'FINISHED')
+        self.assertIsNone(clead.current_step_id)
+
+    def test_nested_yes_and_no_branches_skip_outer_no_and_reach_trunk_step(self):
+        campaign, steps = self._create_nested_condition_campaign(
+            include_trunk=True,
+            include_b_no=True,
+        )
+        e_step = steps[2]
+        b_no_step = steps[3]
+        trunk_step = steps[5]
+
+        for label, completed_step in (('yes', e_step), ('b-no', b_no_step)):
+            lead = Lead.objects.create(
+                organization=self.organization,
+                email=f'nested-{label}@acme.test',
+            )
+            clead = CampaignLead.objects.create(
+                organization=self.organization,
+                campaign=campaign,
+                lead=lead,
+                current_step=completed_step,
+                status='ACTIVE',
+            )
+
+            _advance_to_next_step(clead, completed_step, now=timezone.now())
+
+            clead.refresh_from_db()
+            self.assertEqual(clead.status, 'ACTIVE')
+            self.assertEqual(clead.current_step_id, trunk_step.id)
+
+    def test_advance_to_next_step_guards_against_cyclic_branch_parents(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Cyclic branch campaign',
+            status='ACTIVE',
+            settings={
+                'steps': [
+                    {
+                        'type': 'CONDITION_OPEN',
+                        'condition_branch': 'yes',
+                        'condition_parent_index': 1,
+                    },
+                    {
+                        'type': 'EMAIL',
+                        'subject': 'Cycle step',
+                        'body': 'body',
+                        'condition_branch': 'yes',
+                        'condition_parent_index': 0,
+                    },
+                    {'type': 'WAIT', 'delay_value': 5, 'delay_unit': 'minutes'},
+                ],
+            },
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='CONDITION_OPEN',
+            delay_minutes=0,
+        )
+        completed_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=2,
+            channel_type='EMAIL',
+            delay_minutes=0,
+        )
+        wait_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=3,
+            channel_type='WAIT',
+            delay_minutes=5,
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='cyclic-branch@acme.test',
+        )
+        clead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=completed_step,
+            status='ACTIVE',
+        )
+
+        _advance_to_next_step(clead, completed_step, now=timezone.now())
+
+        clead.refresh_from_db()
+        self.assertEqual(clead.status, 'ACTIVE')
+        self.assertEqual(clead.current_step_id, wait_step.id)
 
 
     @override_settings(ENABLE_AUTO_REPLY_DETECTION=True)
