@@ -232,3 +232,21 @@ class MailboxDailySendCount(models.Model):
                 name='unique_daily_send_count_per_mailbox',
             ),
         ]
+
+
+class CampaignDailySendCount(models.Model):
+    """How many emails a single campaign has sent on one day."""
+    campaign = models.ForeignKey(Campaign, on_delete=models.CASCADE)
+    date = models.DateField()
+    count = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['campaign', 'date'],
+                name='unique_daily_send_count_per_campaign',
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.campaign_id} {self.date}: {self.count}"

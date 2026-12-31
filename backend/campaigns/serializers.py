@@ -74,6 +74,21 @@ class CampaignSerializer(serializers.ModelSerializer):
         # it (for example right after create) are treated as not stale.
         return bool(getattr(obj, 'is_stale', False))
 
+    def validate_settings(self, value):
+        if value is None:
+            return value
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("Campaign settings must be an object.")
+        if 'daily_limit' not in value or value['daily_limit'] is None:
+            return value
+        daily_limit = value['daily_limit']
+        # Reject booleans explicitly because isinstance(True, int) is True in Python.
+        if isinstance(daily_limit, bool) or not isinstance(daily_limit, int) or daily_limit < 1:
+            raise serializers.ValidationError(
+                {'daily_limit': 'daily_limit must be a positive integer.'}
+            )
+        return value
+
     def validate_connected_account_id(self, value):
         if value is None:
             return None
