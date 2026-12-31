@@ -335,6 +335,243 @@ test.describe('5. Campaign builder', () => {
 
     await expect(page.locator('[data-tab="leads"]')).toHaveClass(/active/);
   });
+
+  test('renders Yes/No branch steps in branch columns, preserves Yes-then-No order across multi-branch edits, and saves aligned condition_parent_index', async ({ page, mockApi }) => {
+    await mockApi('**/api/v1/leads/', []);
+    await mockApi('**/api/v1/connected-accounts/', []);
+    await mockApi('**/api/v1/email-templates/', []);
+
+    let payload;
+    await page.route('**/api/v1/campaigns/', async route => {
+      if (route.request().method() !== 'POST') {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: '[]',
+        });
+      }
+      payload = route.request().postDataJSON();
+      return route.fulfill({
+        status: 201,
+        contentType: 'application/json',
+        body: JSON.stringify({ id: 322, ...payload }),
+      });
+    });
+
+    const pickStep = async (type, { condition = false } = {}) => {
+      await expect(page.locator('#step-picker')).toBeVisible();
+      if (condition) {
+        await page.locator('.picker-tabs .ptab[data-picker="conditions"]').click();
+      }
+      await page.locator(`.step-type[data-type="${type}"]`).click();
+    };
+
+    await page.goto('/campaign-builder.html');
+    await page.locator('#campaign-name').fill('Multi-branch E2E');
+
+    // Trunk Email (index 0)
+    await page.locator('.add-btn[data-insert="0"]').click();
+    await pickStep('EMAIL');
+    await page.locator('#ep-subject').fill('Intro email');
+    await page.locator('#ep-body').fill('Intro body.');
+
+    // Condition 1: CONDITION_OPEN (index 1)
+    await page.locator('.add-btn[data-insert="1"]').click();
+    await pickStep('CONDITION_OPEN', { condition: true });
+
+    // Cond1 Yes step 1 (Email)
+    await page.locator('.add-btn[data-branch-parent="1"][data-branch="yes"]').click();
+    await pickStep('EMAIL');
+    await page.locator('#ep-subject').fill('Yes follow-up 1');
+    await page.locator('#ep-body').fill('Yes body 1.');
+
+    // Cond1 No step 1 (SMS)
+    await page.locator('.add-btn[data-branch-parent="1"][data-branch="no"]').click();
+    await pickStep('SMS');
+    await page.locator('#ep-sms-body').fill('No nudge 1');
+
+    // Chain Cond1 Yes step 2 (WAIT)
+    await page.locator('.add-btn[data-branch-parent="1"][data-branch="yes"]').click();
+    await pickStep('WAIT');
+
+    // Chain Cond1 No step 2 (MANUAL)
+    await page.locator('.add-btn[data-branch-parent="1"][data-branch="no"]').click();
+    await pickStep('MANUAL');
+    await page.locator('#ep-manual-desc').fill('No task 2');
+
+    // Verify branch steps render inside their .branch-column containers and not on the trunk.
+    const cond1YesNodes = page.locator('.branch-column[data-parent-index="1"][data-branch-column="yes"] .flow-node');
+    const cond1NoNodes = page.locator('.branch-column[data-parent-index="1"][data-branch-column="no"] .flow-node');
+    await expect(cond1YesNodes).toHaveCount(2);
+    await expect(cond1NoNodes).toHaveCount(2);
+    await expect(cond1YesNodes.nth(0)).toContainText('Email');
+    await expect(cond1YesNodes.nth(1)).toContainText('Wait 1 days');
+    await expect(cond1NoNodes.nth(0)).toContainText('No nudge 1');
+    await expect(cond1NoNodes.nth(1)).toContainText('No task 2');
+
+    const trunkNodes = page.locator('#flow-wrapper > .flow-node');
+    await expect(trunkNodes).toHaveCount(3); // start + Intro email + Condition 1
+    await expect(trunkNodes.nth(0)).toContainText('Sequence start');
+    await expect(trunkNodes.nth(1)).toContainText('Intro email');
+    await expect(trunkNodes.nth(2)).toContainText('Opened email');
+
+    // Select a branch child node and edit its content in the editor panel.
+    await cond1YesNodes.nth(0).click();
+    await expect(cond1YesNodes.nth(0)).toHaveClass(/selected/);
+    await page.locator('#ep-subject').fill('Yes follow-up 1 edited');
+
+    // Toggle vertical layout and confirm branch nodes stay inside their branch columns.
+    await page.locator('#toggle-vertical').click();
+    await expect(page.locator('#flow-wrapper')).toHaveClass(/vertical/);
+    await expect(cond1YesNodes).toHaveCount(2);
+    await expect(cond1NoNodes).toHaveCount(2);
+    await page.locator('#toggle-horizontal').click();
+    await expect(page.locator('#flow-wrapper')).toHaveClass(/horizontal/);
+
+    // Add second condition (CONDITION_REPLY) at the end of the trunk (index 6).
+    await page.locator('.add-btn[data-insert="6"]').click();
+    await pickStep('CONDITION_REPLY', { condition: true });
+
+    // Add Cond2 No step FIRST, then Yes step — Yes must render in Yes column and precede No.
+    await page.locator('.add-btn[data-branch-parent="6"][data-branch="no"]').click();
+    await pickStep('CALL');
+    await page.locator('#ep-call-desc').fill('Cond2 No call');
+
+    await page.locator('.add-btn[data-branch-parent="6"][data-branch="yes"]').click();
+    await pickStep('EMAIL');
+    await page.locator('#ep-subject').fill('Cond2 Yes email');
+    await page.locator('#ep-body').fill('Cond2 yes body.');
+
+    await expect(page.locator('.branch-column[data-parent-index="6"][data-branch-column="yes"] .flow-node')).toHaveCount(1);
+    await expect(page.locator('.branch-column[data-parent-index="6"][data-branch-column="no"] .flow-node')).toHaveCount(1);
+
+    // Insert a trunk WAIT step at the start (index 0) — all condition_parent_index shift by +1.
+    await page.locator('.add-btn[data-insert="0"]').click();
+    await pickStep('WAIT');
+
+    // Verify Cond1 shifted to index 2 and Cond2 shifted to index 7.
+    await expect(page.locator('.branch-column[data-parent-index="2"][data-branch-column="yes"] .flow-node')).toHaveCount(2);
+    await expect(page.locator('.branch-column[data-parent-index="2"][data-branch-column="no"] .flow-node')).toHaveCount(2);
+    await expect(page.locator('.branch-column[data-parent-index="7"][data-branch-column="yes"] .flow-node')).toContainText('Cond2 Yes email');
+    await expect(page.locator('.branch-column[data-parent-index="7"][data-branch-column="no"] .flow-node')).toContainText('Cond2 No call');
+
+    // Delete "Yes follow-up 1 edited" (index 3) and confirm.
+    await page.locator('.branch-column[data-parent-index="2"][data-branch-column="yes"] .flow-node').nth(0).locator('[data-delete]').click();
+    await expect(page.locator('#confirmActionDialog')).toBeVisible();
+    await page.locator('#confirm-action-btn').click();
+
+    await expect(page.locator('.branch-column[data-parent-index="2"][data-branch-column="yes"] .flow-node')).toHaveCount(1);
+    await expect(page.locator('.branch-column[data-parent-index="6"][data-branch-column="yes"] .flow-node')).toContainText('Cond2 Yes email');
+    await expect(page.locator('.branch-column[data-parent-index="6"][data-branch-column="no"] .flow-node')).toContainText('Cond2 No call');
+
+    // Save and verify exact canonical step_order and condition_parent_index alignment.
+    await page.locator('#next-step-btn').click();
+    await expect.poll(() => payload).toBeTruthy();
+
+    expect(payload.steps).toHaveLength(9);
+    expect(payload.settings.steps).toEqual(payload.steps);
+    expect(payload.steps.map((s) => ({
+      step_order: s.step_order,
+      type: s.type,
+      condition_branch: s.condition_branch,
+      condition_parent_index: s.condition_parent_index,
+      subject: s.subject,
+      body: s.body,
+      description: s.description,
+    }))).toEqual([
+      expect.objectContaining({ step_order: 1, type: 'WAIT', condition_branch: undefined, condition_parent_index: undefined }),
+      expect.objectContaining({ step_order: 2, type: 'EMAIL', subject: 'Intro email', condition_branch: undefined, condition_parent_index: undefined }),
+      expect.objectContaining({ step_order: 3, type: 'CONDITION_OPEN', condition_branch: undefined, condition_parent_index: undefined }),
+      expect.objectContaining({ step_order: 4, type: 'WAIT', condition_branch: 'yes', condition_parent_index: 2 }),
+      expect.objectContaining({ step_order: 5, type: 'SMS', body: 'No nudge 1', condition_branch: 'no', condition_parent_index: 2 }),
+      expect.objectContaining({ step_order: 6, type: 'MANUAL', description: 'No task 2', condition_branch: 'no', condition_parent_index: 2 }),
+      expect.objectContaining({ step_order: 7, type: 'CONDITION_REPLY', condition_branch: undefined, condition_parent_index: undefined }),
+      expect.objectContaining({ step_order: 8, type: 'EMAIL', subject: 'Cond2 Yes email', condition_branch: 'yes', condition_parent_index: 6 }),
+      expect.objectContaining({ step_order: 9, type: 'CALL', description: 'Cond2 No call', condition_branch: 'no', condition_parent_index: 6 }),
+    ]);
+  });
+
+  test('normalizes loaded branch order and keeps downstream condition_parent_index valid when deleting a condition', async ({ page, mockApi }) => {
+    await mockApi('**/api/v1/leads/', []);
+    await mockApi('**/api/v1/connected-accounts/', []);
+    await mockApi('**/api/v1/email-templates/', []);
+
+    const existing = {
+      id: 444,
+      name: 'Legacy Branch Order',
+      status: 'DRAFT',
+      connected_account: null,
+      enrolled_lead_ids: [],
+      steps: [],
+      settings: {
+        stop_on_reply: true,
+        track_opens: true,
+        track_clicks: true,
+        daily_limit: 100,
+        steps: [
+          { type: 'CONDITION_OPEN', condition_time: '1 day' },
+          { type: 'SMS', body: 'No A', condition_branch: 'no', condition_parent_index: 0 },
+          { type: 'EMAIL', subject: 'Yes A', body: 'Yes A body', condition_branch: 'yes', condition_parent_index: 0 },
+          { type: 'CONDITION_REPLY', condition_time: '2 days' },
+          { type: 'CALL', description: 'No B', condition_branch: 'no', condition_parent_index: 3 },
+          { type: 'EMAIL', subject: 'Yes B', body: 'Yes B body', condition_branch: 'yes', condition_parent_index: 3 },
+        ],
+      },
+    };
+
+    let patchPayload;
+    await page.route('**/api/v1/campaigns/444/', async route => {
+      if (route.request().method() === 'PATCH') {
+        patchPayload = route.request().postDataJSON();
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ...existing, ...patchPayload }),
+        });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(existing),
+      });
+    });
+
+    await page.goto('/campaign-builder.html?id=444');
+
+    // Verify loaded branches render inside their respective columns even with legacy No-before-Yes order.
+    await expect(page.locator('.branch-column[data-parent-index="0"][data-branch-column="yes"] .flow-node')).toContainText('Yes A');
+    await expect(page.locator('.branch-column[data-parent-index="0"][data-branch-column="no"] .flow-node')).toContainText('No A');
+    await expect(page.locator('.branch-column[data-parent-index="3"][data-branch-column="yes"] .flow-node')).toContainText('Yes B');
+    await expect(page.locator('.branch-column[data-parent-index="3"][data-branch-column="no"] .flow-node')).toContainText('No B');
+
+    // Delete CondA (index 0): YesA and NoA promote to trunk; CondB shifts to index 2.
+    await page.locator('.flow-node[data-index="0"] [data-delete="0"]').click();
+    await expect(page.locator('#confirmActionDialog')).toBeVisible();
+    await page.locator('#confirm-action-btn').click();
+
+    await expect(page.locator('#flow-wrapper > .flow-node')).toHaveCount(4); // start + YesA + NoA + CondB
+    await expect(page.locator('.branch-column[data-parent-index="2"][data-branch-column="yes"] .flow-node')).toContainText('Yes B');
+    await expect(page.locator('.branch-column[data-parent-index="2"][data-branch-column="no"] .flow-node')).toContainText('No B');
+
+    await page.locator('#next-step-btn').click();
+    await expect.poll(() => patchPayload).toBeTruthy();
+
+    expect(patchPayload.steps.map((s) => ({
+      step_order: s.step_order,
+      type: s.type,
+      condition_branch: s.condition_branch,
+      condition_parent_index: s.condition_parent_index,
+      subject: s.subject,
+      body: s.body,
+      description: s.description,
+    }))).toEqual([
+      expect.objectContaining({ step_order: 1, type: 'EMAIL', subject: 'Yes A', condition_branch: undefined, condition_parent_index: undefined }),
+      expect.objectContaining({ step_order: 2, type: 'SMS', body: 'No A', condition_branch: undefined, condition_parent_index: undefined }),
+      expect.objectContaining({ step_order: 3, type: 'CONDITION_REPLY', condition_branch: undefined, condition_parent_index: undefined }),
+      expect.objectContaining({ step_order: 4, type: 'EMAIL', subject: 'Yes B', condition_branch: 'yes', condition_parent_index: 2 }),
+      expect.objectContaining({ step_order: 5, type: 'CALL', description: 'No B', condition_branch: 'no', condition_parent_index: 2 }),
+    ]);
+  });
 });
 
 test.describe('6. Leads and CSV import', () => {
