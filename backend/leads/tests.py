@@ -359,6 +359,91 @@ class LeadImportTests(APITestCase):
         self.assertEqual(job.error_log[0]['error'], 'Missing required column: email')
         self.assertNotIn('data', job.error_log[0])
 
+    def test_import_records_mid_file_nul_byte_without_losing_job_counts(self):
+        for mapping in (None, ['email', 'first_name']):
+            with self.subTest(mapping=mapping):
+                suffix = 'mapped' if mapping else 'auto'
+                job = self._make_job(f'nul-byte-{suffix}.csv')
+                csv_data = (
+                    'email,first_name\n'
+                    f'valid-{suffix}@example.com,Valid\n'
+                    f'bad-{suffix}@example.com,Bad\x00Name\n'
+                    f'later-{suffix}@example.com,Later\n'
+                )
+
+                result = import_leads_from_csv(
+                    csv_data,
+                    str(self.organization.id),
+                    str(job.id),
+                    column_mapping=mapping,
+                )
+
+                job.refresh_from_db()
+                self.assertIn('1 new, 0 updated, 1 failed', result)
+                self.assertEqual(job.total_rows, 2)
+                self.assertEqual(job.imported_count, 1)
+                self.assertEqual(job.failed_count, 1)
+                self.assertEqual(len(job.error_log), 1)
+                self.assertEqual(job.error_log[0]['row'], 3)
+                self.assertIn('Malformed CSV', job.error_log[0]['error'])
+                self.assertTrue(
+                    Lead.objects.filter(
+                        organization=self.organization,
+                        email=f'valid-{suffix}@example.com',
+                    ).exists()
+                )
+                self.assertFalse(
+                    Lead.objects.filter(
+                        organization=self.organization,
+                        email=f'later-{suffix}@example.com',
+                    ).exists()
+                )
+
+    def test_import_records_oversized_csv_field_without_losing_job_counts(self):
+        original_limit = csv.field_size_limit()
+        csv.field_size_limit(32)
+        try:
+            for mapping in (None, ['email', 'company']):
+                with self.subTest(mapping=mapping):
+                    suffix = 'mapped' if mapping else 'auto'
+                    job = self._make_job(f'oversized-field-{suffix}.csv')
+                    csv_data = (
+                        'email,company\n'
+                        f'valid-{suffix}@example.com,Acme\n'
+                        f"bad-{suffix}@example.com,{'x' * 64}\n"
+                        f'later-{suffix}@example.com,Later\n'
+                    )
+
+                    result = import_leads_from_csv(
+                        csv_data,
+                        str(self.organization.id),
+                        str(job.id),
+                        column_mapping=mapping,
+                    )
+
+                    job.refresh_from_db()
+                    self.assertIn('1 new, 0 updated, 1 failed', result)
+                    self.assertEqual(job.total_rows, 2)
+                    self.assertEqual(job.imported_count, 1)
+                    self.assertEqual(job.failed_count, 1)
+                    self.assertEqual(len(job.error_log), 1)
+                    self.assertEqual(job.error_log[0]['row'], 3)
+                    self.assertIn('Malformed CSV', job.error_log[0]['error'])
+                    self.assertTrue(
+                        Lead.objects.filter(
+                            organization=self.organization,
+                            email=f'valid-{suffix}@example.com',
+                        ).exists()
+                    )
+                    self.assertFalse(
+                        Lead.objects.filter(
+                            organization=self.organization,
+                            email=f'later-{suffix}@example.com',
+                        ).exists()
+                    )
+        finally:
+            csv.field_size_limit(original_limit)
+
     def test_import_enforces_field_max_length_bounds_and_linkedin_url_scheme(self):
         job = self._make_job('bounds-and-urls.csv')
         long_first = 'A' * 101
