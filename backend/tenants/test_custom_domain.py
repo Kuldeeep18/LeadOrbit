@@ -152,6 +152,8 @@ class CustomDomainMiddlewareTests(TestCase):
             ('/c/', '/api/v1/clicks/track/'),
             ('/track/open', '/api/v1/opens/track/'),
             ('/o/', '/api/v1/opens/track/'),
+            ('/api/v1/clicks/track', '/api/v1/clicks/track/'),
+            ('/api/v1/opens/track', '/api/v1/opens/track/'),
         ]
         for path, expected_path in cases:
             with self.subTest(path=path):

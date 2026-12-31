@@ -32,7 +32,7 @@ LeadOrbit queries the `CNAME` record directly for your custom tracking domain an
 
 Verified custom tracking domains are strictly isolated to click-tracking and open-tracking endpoints only:
 
-- Allowed paths: `/api/v1/clicks/track/`, `/api/v1/opens/track/`, and their rewritten aliases (`/track/click`, `/c`, `/track/open`, `/o`).
+- Allowed paths: `/api/v1/clicks/track/`, `/api/v1/opens/track/`, and their rewritten aliases (`/track/click`, `/c`, `/track/open`, `/o`). The trailing slash is optional.
 - All other paths (such as `/admin/`, `/api/v1/token/`, `/api/v1/auth/register/`, `/api/v1/webhooks/email/`, `/api/v1/unsubscribe/...`, and application API routes) return `404 Not Found` when accessed via a verified custom tracking domain.
 - Primary application and API hosts (`request.custom_domain_org is None`) remain unaffected.
 - Hosts that are neither in `ALLOWED_HOSTS` nor a verified custom tracking domain, including domains that are saved but not yet verified, receive `400 Bad Request`.

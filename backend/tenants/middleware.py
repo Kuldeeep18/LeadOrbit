@@ -88,8 +88,10 @@ class CustomDomainMiddleware(MiddlewareMixin):
     Must be the first middleware: verified domains are not in ALLOWED_HOSTS, so
     any middleware that calls request.get_host() before this one would reject them.
     """
-    _CLICK_ALIASES = {'/track/click', '/track/click/', '/c', '/c/'}
-    _OPEN_ALIASES = {'/track/open', '/track/open/', '/o', '/o/'}
+    # The slashless endpoints are aliases because the 404 below is returned
+    # before CommonMiddleware could redirect them to the trailing slash.
+    _CLICK_ALIASES = {'/track/click', '/track/click/', '/c', '/c/', '/api/v1/clicks/track'}
+    _OPEN_ALIASES = {'/track/open', '/track/open/', '/o', '/o/', '/api/v1/opens/track'}
     _ALLOWED_TRACKING_PATHS = {'/api/v1/clicks/track/', '/api/v1/opens/track/'}
 
     def process_request(self, request):
