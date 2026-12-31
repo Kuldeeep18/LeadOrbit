@@ -216,3 +216,7 @@ class LeadScrapeCreateSerializer(serializers.Serializer):
         if not value or len(value.strip()) < 2:
             raise serializers.ValidationError('Search query must be at least 2 characters.')
         return value.strip()
+
+    def validate_sources(self, value):
+        # Each source is scraped once; keep the order the caller asked for.
+        return list(dict.fromkeys(value))
