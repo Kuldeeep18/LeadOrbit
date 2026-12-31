@@ -19,11 +19,12 @@ from rest_framework import status
 from rest_framework.test import APITestCase, APIRequestFactory, force_authenticate
 
 from campaigns.models import (
-    Campaign, CampaignLead, ConnectedEmailAccount, DailySendCount, MailboxDailySendCount, SequenceStep,
+    Campaign, CampaignDailySendCount, CampaignLead, ConnectedEmailAccount,
+    DailySendCount, MailboxDailySendCount, SequenceStep,
 )
 from campaigns.fields import decrypt_mailbox_credential, encrypt_mailbox_credential
 from campaigns.ai import _apply_merge_tags, personalize_email
-from campaigns.email_rendering import html_to_text, plain_text_to_html
+from campaigns.email_rendering import build_email_bodies, html_to_text, plain_text_to_html
 from campaigns.gmail_service import check_for_replies, send_gmail
 from campaigns.mailbox_service import (
     BOUNCE_FROM_KEYWORDS,
@@ -350,6 +351,102 @@ class CampaignWorkflowTests(APITestCase):
         self.assertEqual(second_lead.next_execution_time.date(), timezone.now().date() + timedelta(days=1))
         self.assertEqual(MailboxDailySendCount.objects.get(mailbox=account).count, 1)
         self.assertEqual(self._daily_count(), 1)
+
+    def test_campaign_daily_limit_defers_sends_and_releases_failed_reservations(self):
+        campaign, first_lead, step = self._create_tracking_campaign_lead(
+            'Limited campaign', 'camp-first@recipient.test', {'daily_limit': 1},
+        )
+        second_contact = Lead.objects.create(
+            organization=self.organization,
+            email='camp-second@recipient.test',
+            first_name='Second',
+        )
+        second_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=second_contact,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+        other_campaign, other_lead, other_step = self._create_tracking_campaign_lead(
+            'Unblocked campaign', 'other-camp@recipient.test', {'daily_limit': 2},
+        )
+        other_campaign.connected_account = campaign.connected_account
+        other_campaign.save(update_fields=['connected_account'])
+
+        account = campaign.connected_account
+        ConnectedEmailAccount.objects.filter(pk=account.pk).update(daily_send_limit=5)
+        self._send_with_mocks(first_lead, step, send_result=RuntimeError('provider down'))
+        self.assertEqual(CampaignDailySendCount.objects.get(campaign=campaign).count, 0)
+        self.assertEqual(MailboxDailySendCount.objects.get(mailbox=account).count, 0)
+        self.assertEqual(self._daily_count(), 0)
+
+        first_lead.next_execution_time = timezone.now()
+        first_lead.save(update_fields=['next_execution_time'])
+        self.assertTrue(self._send_with_mocks(first_lead, step).called)
+        self.assertEqual(CampaignDailySendCount.objects.get(campaign=campaign).count, 1)
+
+        # Second lead on the capped campaign is deferred to tomorrow without consuming mailbox/org quota.
+        self.assertFalse(self._send_with_mocks(second_lead, step).called)
+        second_lead.refresh_from_db()
+        self.assertEqual(second_lead.next_execution_time.date(), timezone.now().date() + timedelta(days=1))
+        self.assertEqual(CampaignDailySendCount.objects.get(campaign=campaign).count, 1)
+        self.assertEqual(MailboxDailySendCount.objects.get(mailbox=account).count, 1)
+        self.assertEqual(self._daily_count(), 1)
+
+        # Another campaign sharing the same org and mailbox is not blocked.
+        self.assertTrue(self._send_with_mocks(other_lead, other_step).called)
+        self.assertEqual(CampaignDailySendCount.objects.get(campaign=other_campaign).count, 1)
+        self.assertEqual(MailboxDailySendCount.objects.get(mailbox=account).count, 2)
+        self.assertEqual(self._daily_count(), 2)
+
+    def test_campaign_usage_is_tracked_before_daily_limit_is_set(self):
+        campaign, first_lead, step = self._create_tracking_campaign_lead(
+            'Initially unlimited', 'unlimited-first@recipient.test', {},
+        )
+        second_contact = Lead.objects.create(
+            organization=self.organization,
+            email='unlimited-second@recipient.test',
+        )
+        second_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=second_contact,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+
+        self.assertTrue(self._send_with_mocks(first_lead, step).called)
+        self.assertEqual(CampaignDailySendCount.objects.get(campaign=campaign).count, 1)
+
+        campaign.settings = {'daily_limit': 1}
+        campaign.save(update_fields=['settings'])
+
+        self.assertFalse(self._send_with_mocks(second_lead, step).called)
+        second_lead.refresh_from_db()
+        self.assertEqual(second_lead.next_execution_time.date(), timezone.now().date() + timedelta(days=1))
+        self.assertEqual(CampaignDailySendCount.objects.get(campaign=campaign).count, 1)
+
+    def test_campaign_serializer_validates_daily_limit(self):
+        from campaigns.serializers import CampaignSerializer
+
+        for valid_settings in ({}, {'daily_limit': None}, {'daily_limit': 1}, {'daily_limit': 100}):
+            serializer = CampaignSerializer(data={'name': 'Valid', 'settings': valid_settings})
+            self.assertTrue(serializer.is_valid(), serializer.errors)
+
+        for invalid_settings in (
+            'not-a-dict',
+            {'daily_limit': 0},
+            {'daily_limit': -5},
+            {'daily_limit': True},
+            {'daily_limit': '10'},
+            {'daily_limit': 1.5},
+        ):
+            serializer = CampaignSerializer(data={'name': 'Invalid', 'settings': invalid_settings})
+            self.assertFalse(serializer.is_valid(), f"Expected invalid: {invalid_settings!r}")
+            self.assertIn('settings', serializer.errors)
 
     def test_daily_limit_is_counted_per_organization(self):
         self.organization.global_daily_send_limit = 1
@@ -6087,4 +6184,127 @@ class CustomMailboxRolePermissionTests(APITestCase):
         self.assertEqual(cross_del.status_code, 404)
         self.assertTrue(
             ConnectedEmailAccount._default_manager.filter(pk=self.other_org_account.pk).exists()
+        )
+
+
+class EmailRenderingUrlParenthesesTests(SimpleTestCase):
+    def _render(self, body):
+        html_body, text_body = build_email_bodies(plain_text_to_html(body))
+        soup = BeautifulSoup(html_body, 'html.parser')
+        links = soup.find_all('a')
+        return html_body, text_body, soup, links
+
+    def test_balanced_unmatched_and_trailing_punctuation_cases(self):
+        cases = (
+            (
+                'normal url',
+                'Visit https://example.org/page now',
+                'https://example.org/page',
+                'Visit https://example.org/page now',
+            ),
+            (
+                'wikipedia exact regression',
+                'Read https://en.wikipedia.org/wiki/Python_(programming_language).',
+                'https://en.wikipedia.org/wiki/Python_(programming_language)',
+                'Read https://en.wikipedia.org/wiki/Python_(programming_language).',
+            ),
+            (
+                'balanced parens',
+                'See https://example.org/page(foo)',
+                'https://example.org/page(foo)',
+                'See https://example.org/page(foo)',
+            ),
+            (
+                'nested balanced parens',
+                'See https://example.org/page(foo(bar))',
+                'https://example.org/page(foo(bar))',
+                'See https://example.org/page(foo(bar))',
+            ),
+            (
+                'unmatched closing paren',
+                'See https://example.org/page)',
+                'https://example.org/page',
+                'See https://example.org/page)',
+            ),
+            (
+                'extra closing paren',
+                'See https://example.org/page(foo))',
+                'https://example.org/page(foo)',
+                'See https://example.org/page(foo))',
+            ),
+            (
+                'trailing period',
+                'See https://example.org/page.',
+                'https://example.org/page',
+                'See https://example.org/page.',
+            ),
+            (
+                'balanced parens with period',
+                'See https://example.org/page(foo).',
+                'https://example.org/page(foo)',
+                'See https://example.org/page(foo).',
+            ),
+            (
+                'extra paren with period',
+                'See https://example.org/page(foo)).',
+                'https://example.org/page(foo)',
+                'See https://example.org/page(foo)).',
+            ),
+            (
+                'surrounding sentence parens',
+                '(https://example.org/page).',
+                'https://example.org/page',
+                '(https://example.org/page).',
+            ),
+            (
+                'surrounding sentence parens around balanced url',
+                '(see https://en.wikipedia.org/wiki/Python_(programming_language))',
+                'https://en.wikipedia.org/wiki/Python_(programming_language)',
+                '(see https://en.wikipedia.org/wiki/Python_(programming_language))',
+            ),
+            (
+                'balanced parens with comma',
+                'See https://example.org/page(foo), next',
+                'https://example.org/page(foo)',
+                'See https://example.org/page(foo), next',
+            ),
+            (
+                'other trailing sentence punctuation',
+                'Check https://example.org/page(foo);:!?]}',
+                'https://example.org/page(foo)',
+                'Check https://example.org/page(foo);:!?]}',
+            ),
+            (
+                'interleaved punctuation and unmatched paren',
+                'See https://example.org/page(foo).)',
+                'https://example.org/page(foo)',
+                'See https://example.org/page(foo).)',
+            ),
+        )
+        for name, body, expected_url, expected_text in cases:
+            with self.subTest(case=name):
+                _, text_body, soup, links = self._render(body)
+                self.assertEqual(len(links), 1)
+                self.assertEqual(links[0]['href'], expected_url)
+                self.assertEqual(links[0].get_text(), expected_url)
+                self.assertEqual(soup.get_text(), body)
+                self.assertEqual(text_body, expected_text)
+
+    def test_balanced_parens_with_query_ampersand_keeps_escaping(self):
+        body = 'Read https://example.org/wiki/Python_(lang)?a=1&b=2.'
+        html_body, text_body, _, links = self._render(body)
+        expected_url = 'https://example.org/wiki/Python_(lang)?a=1&b=2'
+        self.assertIn('href="https://example.org/wiki/Python_(lang)?a=1&amp;b=2"', html_body)
+        self.assertEqual(links[0]['href'], expected_url)
+        self.assertEqual(links[0].get_text(), expected_url)
+        self.assertEqual(text_body, body)
+
+    def test_existing_html_body_is_left_unchanged(self):
+        raw_html = '<p>Read <a href="https://en.wikipedia.org/wiki/Python_(programming_language)">Python</a>.</p>'
+        self.assertEqual(plain_text_to_html(raw_html), raw_html)
+        html_body, text_body = build_email_bodies(raw_html)
+        self.assertEqual(html_body, raw_html)
+        self.assertEqual(
+            text_body,
+            'Read Python (https://en.wikipedia.org/wiki/Python_(programming_language)).',
         )
