@@ -1742,6 +1742,59 @@ class LeadDataIntegrityTests(APITestCase):
         self.assertEqual(lead.first_name, 'Updated')
         self.assertEqual(lead.company, 'Updated Company')
 
+    def test_blocked_domains_rejected_on_create_and_update(self):
+        BlockedDomain.objects.create(organization=self.org, domain='blocked.com')
+        BlockedDomain.objects.create(organization=self.org, domain='xn--strae-oqa.de')
+        lead = _make_lead(self.org, 'original@example.com', company='Original')
+
+        for domain in (
+            'blocked.com', 'UPPER.BLOCKED.COM', 'Mail.Blocked.com',
+            'a.b.blocked.com', 'straße.de', 'xn--strae-oqa.de',
+        ):
+            with self.subTest(method='POST', domain=domain):
+                email = f'new@{domain}'
+                response = self.client.post('/api/v1/leads/', {'email': email}, format='json')
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertEqual(response.data['email'], ['Blocked domain'])
+                self.assertFalse(Lead.objects.filter(organization=self.org, email=email).exists())
+
+            with self.subTest(method='PATCH', domain=domain):
+                response = self.client.patch(
+                    f'/api/v1/leads/{lead.id}/',
+                    {'email': f'change@{domain}', 'company': 'Changed'},
+                    format='json',
+                )
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertEqual(response.data['email'], ['Blocked domain'])
+                lead.refresh_from_db()
+                self.assertEqual((lead.email, lead.company), ('original@example.com', 'Original'))
+
+    def test_domain_blocking_respects_labels_and_organization(self):
+        BlockedDomain.objects.create(organization=self.org, domain='blocked.com')
+        other = Organization.objects.create(name='Other Org')
+        BlockedDomain.objects.create(organization=other, domain='allowed.com')
+
+        for email in ('one@notblocked.com', 'two@allowed.com'):
+            with self.subTest(email=email):
+                response = self.client.post('/api/v1/leads/', {'email': email}, format='json')
+                self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+
+    def test_patch_without_email_allows_editing_a_lead_on_a_blocked_domain(self):
+        lead = _make_lead(self.org, 'old@blocked.com')
+        BlockedDomain.objects.create(organization=self.org, domain='blocked.com')
+        response = self.client.patch(
+            f'/api/v1/leads/{lead.id}/', {'company': 'Updated'}, format='json'
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        lead.refresh_from_db()
+        self.assertEqual((lead.email, lead.company), ('old@blocked.com', 'Updated'))
+
+    def test_invalid_email_still_uses_field_validation(self):
+        BlockedDomain.objects.create(organization=self.org, domain='blocked.com')
+        response = self.client.post('/api/v1/leads/', {'email': '@blocked.com'}, format='json')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.data['email'], ['Enter a valid email address.'])
+
     def test_creating_duplicate_lead_returns_400_instead_of_500(self):
         _make_lead(self.org, 'Dana@Example.com')
 
@@ -2247,6 +2300,7 @@ class LeadScrapeTests(APITestCase):
         blocked = BlockedDomain.objects.create(organization=self.org, domain='blocked.com')
         # Simulate a legacy row that predates model normalization.
         BlockedDomain.objects.filter(pk=blocked.pk).update(domain='BLOCKED.Com')
+        BlockedDomain.objects.create(organization=self.org, domain='xn--strae-oqa.de')
         BlockedDomain.objects.create(organization=self.other_org, domain='valid.com')
         job = LeadScrapeJob.objects.create(
             organization=self.org,
@@ -2258,6 +2312,7 @@ class LeadScrapeTests(APITestCase):
         long_linkedin = 'https://linkedin.com/in/' + ('a' * 300)
         extracted_payload = [
             {'first_name': 'bad', 'last_name': 'email', 'email': 'not-an-email', 'company': 'X'},
+            {'email': 'user@mail.straße.de'},
             {'first_name': 'sub', 'last_name': 'blocked', 'email': 'user@mail.blocked.com', 'company': 'Blocked'},
             {
                 'first_name': '  alice ',
