@@ -1364,7 +1364,7 @@ class EmailVerificationSecurityTests(APITestCase):
         self.user.is_active = False
         self.user.save(update_fields=['is_active'])
 
-        response = self.client.get(f'{self.VERIFY_URL}?token={token}')
+        response = self.client.get(f'{self.VERIFY_URL}{token}/')
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.user.refresh_from_db()
         self.assertFalse(self.user.is_email_verified)
