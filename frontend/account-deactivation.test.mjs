@@ -15,7 +15,6 @@
 import { test, describe, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import path from 'node:path';
 
 // Minimal DOM simulation for unit testing the Danger Zone modal logic
 class SimpleElement {
@@ -52,7 +51,7 @@ class SimpleElement {
 }
 
 describe('Danger Zone Account Deactivation - Frontend Static Inspection', () => {
-    const htmlPath = path.resolve('frontend/settings.html');
+    const htmlPath = new URL('./settings.html', import.meta.url);
     const content = fs.readFileSync(htmlPath, 'utf8');
 
     test('settings.html contains Deactivate Account button in Danger Zone', () => {
