@@ -4424,6 +4424,8 @@ class DashboardAnalyticsTimeSeriesTests(APITestCase):
             status=status_value,
             last_opened_at=last_opened_at,
             last_replied_at=last_replied_at,
+            # Mirrors migration 0024, which backfills REPLIED rows.
+            last_human_reply_at=last_replied_at if status_value == 'REPLIED' else None,
         )
         if created_at is not None:
             CampaignLead.objects.filter(pk=cl.pk).update(created_at=created_at)
