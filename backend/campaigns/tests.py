@@ -23,7 +23,7 @@ from campaigns.models import (
 )
 from campaigns.fields import decrypt_mailbox_credential, encrypt_mailbox_credential
 from campaigns.ai import _apply_merge_tags, personalize_email
-from campaigns.email_rendering import html_to_text, plain_text_to_html
+from campaigns.email_rendering import build_email_bodies, html_to_text, plain_text_to_html
 from campaigns.gmail_service import check_for_replies, send_gmail
 from campaigns.mailbox_service import (
     BOUNCE_FROM_KEYWORDS,
@@ -5947,3 +5947,126 @@ class FindImapBounceCandidatesTests(SimpleTestCase):
         with self.assertLogs('campaigns.mailbox_service', 'WARNING'):
             self.assertEqual(self.find(inbox), [])
         self.assertEqual(inbox.fetched, [])
+
+
+class EmailRenderingUrlParenthesesTests(SimpleTestCase):
+    def _render(self, body):
+        html_body, text_body = build_email_bodies(plain_text_to_html(body))
+        soup = BeautifulSoup(html_body, 'html.parser')
+        links = soup.find_all('a')
+        return html_body, text_body, soup, links
+
+    def test_balanced_unmatched_and_trailing_punctuation_cases(self):
+        cases = (
+            (
+                'normal url',
+                'Visit https://example.org/page now',
+                'https://example.org/page',
+                'Visit https://example.org/page now',
+            ),
+            (
+                'wikipedia exact regression',
+                'Read https://en.wikipedia.org/wiki/Python_(programming_language).',
+                'https://en.wikipedia.org/wiki/Python_(programming_language)',
+                'Read https://en.wikipedia.org/wiki/Python_(programming_language).',
+            ),
+            (
+                'balanced parens',
+                'See https://example.org/page(foo)',
+                'https://example.org/page(foo)',
+                'See https://example.org/page(foo)',
+            ),
+            (
+                'nested balanced parens',
+                'See https://example.org/page(foo(bar))',
+                'https://example.org/page(foo(bar))',
+                'See https://example.org/page(foo(bar))',
+            ),
+            (
+                'unmatched closing paren',
+                'See https://example.org/page)',
+                'https://example.org/page',
+                'See https://example.org/page)',
+            ),
+            (
+                'extra closing paren',
+                'See https://example.org/page(foo))',
+                'https://example.org/page(foo)',
+                'See https://example.org/page(foo))',
+            ),
+            (
+                'trailing period',
+                'See https://example.org/page.',
+                'https://example.org/page',
+                'See https://example.org/page.',
+            ),
+            (
+                'balanced parens with period',
+                'See https://example.org/page(foo).',
+                'https://example.org/page(foo)',
+                'See https://example.org/page(foo).',
+            ),
+            (
+                'extra paren with period',
+                'See https://example.org/page(foo)).',
+                'https://example.org/page(foo)',
+                'See https://example.org/page(foo)).',
+            ),
+            (
+                'surrounding sentence parens',
+                '(https://example.org/page).',
+                'https://example.org/page',
+                '(https://example.org/page).',
+            ),
+            (
+                'surrounding sentence parens around balanced url',
+                '(see https://en.wikipedia.org/wiki/Python_(programming_language))',
+                'https://en.wikipedia.org/wiki/Python_(programming_language)',
+                '(see https://en.wikipedia.org/wiki/Python_(programming_language))',
+            ),
+            (
+                'balanced parens with comma',
+                'See https://example.org/page(foo), next',
+                'https://example.org/page(foo)',
+                'See https://example.org/page(foo), next',
+            ),
+            (
+                'other trailing sentence punctuation',
+                'Check https://example.org/page(foo);:!?]}',
+                'https://example.org/page(foo)',
+                'Check https://example.org/page(foo);:!?]}',
+            ),
+            (
+                'interleaved punctuation and unmatched paren',
+                'See https://example.org/page(foo).)',
+                'https://example.org/page(foo)',
+                'See https://example.org/page(foo).)',
+            ),
+        )
+        for name, body, expected_url, expected_text in cases:
+            with self.subTest(case=name):
+                _, text_body, soup, links = self._render(body)
+                self.assertEqual(len(links), 1)
+                self.assertEqual(links[0]['href'], expected_url)
+                self.assertEqual(links[0].get_text(), expected_url)
+                self.assertEqual(soup.get_text(), body)
+                self.assertEqual(text_body, expected_text)
+
+    def test_balanced_parens_with_query_ampersand_keeps_escaping(self):
+        body = 'Read https://example.org/wiki/Python_(lang)?a=1&b=2.'
+        html_body, text_body, _, links = self._render(body)
+        expected_url = 'https://example.org/wiki/Python_(lang)?a=1&b=2'
+        self.assertIn('href="https://example.org/wiki/Python_(lang)?a=1&amp;b=2"', html_body)
+        self.assertEqual(links[0]['href'], expected_url)
+        self.assertEqual(links[0].get_text(), expected_url)
+        self.assertEqual(text_body, body)
+
+    def test_existing_html_body_is_left_unchanged(self):
+        raw_html = '<p>Read <a href="https://en.wikipedia.org/wiki/Python_(programming_language)">Python</a>.</p>'
+        self.assertEqual(plain_text_to_html(raw_html), raw_html)
+        html_body, text_body = build_email_bodies(raw_html)
+        self.assertEqual(html_body, raw_html)
+        self.assertEqual(
+            text_body,
+            'Read Python (https://en.wikipedia.org/wiki/Python_(programming_language)).',
+        )
