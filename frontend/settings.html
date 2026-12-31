@@ -821,17 +821,17 @@
                     }
                     // Only send a key when the user typed a new one. An empty field means
                     // "keep the saved key", so the field is left out entirely.
-                    if (gemini_api_key) payload.gemini_api_key = gemini_api_key;
+                    if (!document.getElementById('gemini-api-key').disabled && gemini_api_key) payload.gemini_api_key = gemini_api_key;
                     // Only send the toggle when it actually changed, so turning it on or
                     // off alone is no longer dropped by the "Nothing to update" check.
                     if (!aiPersonalizationToggle.disabled && enable_ai_personalization !== initialAiPersonalization) {
                         payload.enable_ai_personalization = enable_ai_personalization;
                     }
-                    if (webhook_url !== initialWebhookUrl) {
+                    if (!document.getElementById('webhook-url').disabled && webhook_url !== initialWebhookUrl) {
                         payload.webhook_url = webhook_url;
                     }
-                    if (webhook_secret) payload.webhook_secret = webhook_secret;
-                    if (custom_tracking_domain !== initialCustomTrackingDomain) {
+                    if (!document.getElementById('webhook-secret').disabled && webhook_secret) payload.webhook_secret = webhook_secret;
+                    if (!document.getElementById('custom-tracking-domain').disabled && custom_tracking_domain !== initialCustomTrackingDomain) {
                         payload.custom_tracking_domain = custom_tracking_domain;
                     }
                     if (Object.keys(payload).length === 0) {

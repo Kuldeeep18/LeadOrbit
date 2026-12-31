@@ -169,6 +169,20 @@ test('a failed profile load keeps organization settings locked and out of a pass
     for (const selector of adminOnlyControls) await expect(page.locator(selector)).toBeDisabled();
 });
 
+test('text typed before the settings lock stays out of a password change', async ({ page, mockApi }) => {
+    const patches = await mockProfile(page, mockApi, member);
+    // Same state as typing into these fields while the profile is still loading.
+    await page.evaluate(() => {
+        const typed = {
+            'org-name': 'Typed name', 'gemini-api-key': 'typed-key', 'webhook-url': 'https://example.com/hook',
+            'webhook-secret': 'typed-secret', 'custom-tracking-domain': 'track.example.com',
+        };
+        for (const [id, value] of Object.entries(typed)) document.getElementById(id).value = value;
+    });
+    await changePassword(page);
+    expect(patches).toEqual([passwordOnly]);
+});
+
 test('ADMIN sends a changed organization name once', async ({ page, mockApi }) => {
     const patches = await mockProfile(page, mockApi, admin);
     for (const selector of adminOnlyControls) await expect(page.locator(selector)).toBeEnabled();
