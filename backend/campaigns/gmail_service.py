@@ -348,7 +348,7 @@ def _is_reply_from_recipient(message, account_email):
         return False
     headers = (message.get('payload') or {}).get('headers') or []
     sender = next((h.get('value') or '' for h in headers if (h.get('name') or '').lower() == 'from'), '')
-    address = (parseaddr(sender)[1] or sender).strip().lower()
+    address = parseaddr(sender)[1].strip().lower()
     if not address:
         return False
     if account_email and address == account_email.strip().lower():
