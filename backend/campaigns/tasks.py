@@ -368,6 +368,7 @@ def _advance_to_next_step(clead, completed_step, now=None):
     clead.sending_claimed_at = None
     clead.sending_claim_token = None
     clead.status = 'FINISHED'
+    clead.finished_at = timezone.now()
     clead.save(
         update_fields=[
             'current_step',
@@ -375,6 +376,7 @@ def _advance_to_next_step(clead, completed_step, now=None):
             'sending_claimed_at',
             'sending_claim_token',
             'status',
+            'finished_at',
         ]
     )
     _maybe_mark_campaign_completed(clead.campaign)
@@ -413,6 +415,7 @@ def _advance_after_reply_without_yes_branch(clead, completed_step, now=None):
     clead.sending_claimed_at = None
     clead.sending_claim_token = None
     clead.status = 'FINISHED'
+    clead.finished_at = timezone.now()
     clead.save(
         update_fields=[
             'current_step',
@@ -420,6 +423,7 @@ def _advance_after_reply_without_yes_branch(clead, completed_step, now=None):
             'sending_claimed_at',
             'sending_claim_token',
             'status',
+            'finished_at',
         ]
     )
     _maybe_mark_campaign_completed(clead.campaign)
@@ -502,7 +506,8 @@ def _execute_condition_event_step(clead, step, event_detected, now=None):
     clead.current_step = None
     clead.next_execution_time = None
     clead.status = 'FINISHED'
-    clead.save(update_fields=['current_step', 'next_execution_time', 'status'])
+    clead.finished_at = timezone.now()
+    clead.save(update_fields=['current_step', 'next_execution_time', 'status', 'finished_at'])
     _maybe_mark_campaign_completed(clead.campaign)
     return
 
@@ -603,7 +608,8 @@ def _execute_condition_reply_step(clead, step, now=None):
     clead.current_step = None
     clead.next_execution_time = None
     clead.status = 'FINISHED'
-    clead.save(update_fields=['current_step', 'next_execution_time', 'status'])
+    clead.finished_at = timezone.now()
+    clead.save(update_fields=['current_step', 'next_execution_time', 'status', 'finished_at'])
     _maybe_mark_campaign_completed(clead.campaign)
     return
 
@@ -1166,6 +1172,7 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                 f"Skipping email send for unsubscribed lead {clead.lead.email}."
             )
             clead.status = 'FINISHED'
+            clead.finished_at = timezone.now()
             clead.current_step = None
             clead.next_execution_time = None
             clead.sending_claimed_at = None
@@ -1173,6 +1180,7 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
             clead.save(
                 update_fields=[
                     'status',
+                    'finished_at',
                     'current_step',
                     'next_execution_time',
                     'sending_claimed_at',
@@ -1397,6 +1405,7 @@ def process_active_leads_once(now=None, time_budget_seconds=None, campaign_id=No
                 f"Skipping campaign lead {clead.lead.email} because lead has globally unsubscribed."
             )
             clead.status = 'FINISHED'
+            clead.finished_at = timezone.now()
             clead.current_step = None
             clead.next_execution_time = None
             clead.sending_claimed_at = None
@@ -1404,6 +1413,7 @@ def process_active_leads_once(now=None, time_budget_seconds=None, campaign_id=No
             clead.save(
                 update_fields=[
                     'status',
+                    'finished_at',
                     'current_step',
                     'next_execution_time',
                     'sending_claimed_at',
@@ -1600,9 +1610,13 @@ def _process_gmail_reply(lead_id, reply_id=None, reply_text=None, detected_at=No
                 current.status in ['ACTIVE', 'ENROLLED', 'FINISHED', 'REPLIED']
                 or (current.status == 'PAUSED' and current.ooo_resume_at is not None)
             ):
+                was_ooo_paused = current.status == 'PAUSED' and current.ooo_resume_at is not None
                 _handle_detected_campaign_reply(
                     current, now=parse_datetime(item['at']), reply_text=item['text'], classification=classification,
                 )
+                if was_ooo_paused and current.ooo_resume_at is not None:
+                    current.ooo_resume_at = None
+                    current.save(update_fields=['ooo_resume_at'])
             else:
                 category = classification.get('category')
                 if category in VALID_REPLY_CLASSIFICATIONS:
@@ -1637,8 +1651,7 @@ def poll_gmail_for_replies():
         (
             Q(status__in=['ACTIVE', 'ENROLLED'])
             | Q(status='PAUSED', ooo_resume_at__isnull=False)
-            | Q(status='FINISHED', next_execution_time__gte=finished_cutoff)
-            | Q(status='FINISHED', next_execution_time__isnull=True)
+            | Q(status='FINISHED', finished_at__gte=finished_cutoff)
         ),
         campaign__connected_account__provider='GOOGLE',
     ).select_related('campaign__connected_account', 'lead')
