@@ -304,9 +304,17 @@ def check_for_replies(account, sent_message_ids, *, include_identity=False, mess
     thread_map = message_thread_ids or {}
 
     threads = {}
-    for msg_id in dict.fromkeys(sent_message_ids):
+    discovered_message_threads = {}
+    unique_msg_ids = list(dict.fromkeys(sent_message_ids))
+    # Process mapped IDs first so earlier messages already present in those threads
+    # can reuse the fetched thread without extra messages().get() calls.
+    ordered_msg_ids = [
+        *[mid for mid in unique_msg_ids if mid in thread_map],
+        *[mid for mid in unique_msg_ids if mid not in thread_map],
+    ]
+    for msg_id in ordered_msg_ids:
         try:
-            thread_id = thread_map.get(msg_id)
+            thread_id = thread_map.get(msg_id) or discovered_message_threads.get(msg_id)
             if not thread_id:
                 # Fall back to looking up the message when no thread ID was persisted.
                 original = service.users().messages().get(
@@ -319,9 +327,14 @@ def check_for_replies(account, sent_message_ids, *, include_identity=False, mess
 
             # Get the thread once per unique thread ID.
             if thread_id not in threads:
-                threads[thread_id] = service.users().threads().get(
+                thread = service.users().threads().get(
                     userId='me', id=thread_id, format='metadata', metadataHeaders=['From']
                 ).execute()
+                threads[thread_id] = thread
+                for tm in thread.get('messages', []):
+                    tm_id = tm.get('id')
+                    if tm_id:
+                        discovered_message_threads.setdefault(tm_id, thread_id)
             thread = threads[thread_id]
 
             # The newest message from someone else in the thread is the reply.
