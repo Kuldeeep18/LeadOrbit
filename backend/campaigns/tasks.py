@@ -1619,9 +1619,16 @@ def poll_gmail_for_replies():
     if not getattr(django_settings, 'ENABLE_AUTO_REPLY_DETECTION', False):
         return "Reply polling disabled"
 
+    finished_lookback_days = getattr(django_settings, 'FINISHED_REPLY_LOOKBACK_DAYS', 14)
+    finished_cutoff = timezone.now() - timedelta(days=finished_lookback_days)
+
     active_leads = CampaignLead.objects.all_tenants().filter(
         Q(last_sent_message_id__isnull=False) | ~Q(sent_message_ids=[]),
-        status__in=['ACTIVE', 'ENROLLED', 'FINISHED'],
+        (
+            Q(status__in=['ACTIVE', 'ENROLLED'])
+            | Q(status='PAUSED', ooo_resume_at__isnull=False)
+            | Q(status='FINISHED', next_execution_time__gte=finished_cutoff)
+        ),
         campaign__connected_account__provider='GOOGLE',
     ).select_related('campaign__connected_account', 'lead')
 
@@ -1637,9 +1644,19 @@ def poll_gmail_for_replies():
         account = data['account']
         leads = data['leads']
         msg_ids = [mid for cl in leads for mid in cl.message_ids()]
+        message_thread_ids = {}
+        for cl in leads:
+            if cl.gmail_thread_id:
+                for mid in cl.message_ids():
+                    message_thread_ids.setdefault(mid, cl.gmail_thread_id)
 
         try:
-            replies = check_for_replies(account, msg_ids, include_identity=True)
+            replies = check_for_replies(
+                account,
+                msg_ids,
+                include_identity=True,
+                message_thread_ids=message_thread_ids,
+            )
         except Exception as e:
             logger.error(f"Failed to poll replies for {account.email_address}: {e}")
             continue
