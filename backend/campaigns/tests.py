@@ -5790,8 +5790,8 @@ class MailboxCredentialAndTransportSecurityTests(APITestCase):
             imap_username='',
             imap_password='',
         )
-        with patch('campaigns.mailbox_service.smtplib.SMTP') as smtp_mock, \
-             patch('campaigns.mailbox_service.imaplib.IMAP4_SSL') as imap_mock:
+        with patch('campaigns.mailbox_service._PinnedSMTP') as smtp_mock, \
+             patch('campaigns.mailbox_service._PinnedIMAP4_SSL') as imap_mock:
             with self.assertRaises(ValueError):
                 _connect_smtp(account)
             with self.assertRaises(ValueError):
@@ -5804,15 +5804,14 @@ class MailboxCredentialAndTransportSecurityTests(APITestCase):
         account.imap_host = 'rebind.example.test'
         private_addr = [(2, 1, 6, '', ('10.0.0.5', 587))]
         with patch('socket.getaddrinfo', return_value=private_addr), \
-             patch('campaigns.mailbox_service.smtplib.SMTP') as smtp_mock, \
-             patch('campaigns.mailbox_service.imaplib.IMAP4_SSL') as imap_mock:
+             patch('campaigns.mailbox_service._PinnedSMTP') as smtp_mock, \
+             patch('campaigns.mailbox_service._PinnedIMAP4_SSL') as imap_mock:
             with self.assertRaises(ValueError):
                 _connect_smtp(account)
             with self.assertRaises(ValueError):
                 _connect_imap(account)
             smtp_mock.assert_not_called()
             imap_mock.assert_not_called()
-
 
 class MailboxTlsContextTests(SimpleTestCase):
     def _account(self, **overrides):
@@ -5832,19 +5831,58 @@ class MailboxTlsContextTests(SimpleTestCase):
         }
         values.update(overrides)
         return SimpleNamespace(**values)
+    def test_mail_host_rejects_arpa_domains(self):
+        from campaigns.email_rendering import validate_public_mail_host
 
+        with patch('socket.getaddrinfo') as dns:
+            with self.assertRaises(ValueError):
+                validate_public_mail_host('example.arpa', 587)
+
+            dns.assert_not_called()
+    def test_mail_host_rejects_unicode_arpa_domains(self):
+        from campaigns.email_rendering import validate_public_mail_host
+
+        with patch('socket.getaddrinfo') as dns:
+            with self.assertRaises(ValueError):
+                validate_public_mail_host('example\u3002arpa', 587)
+
+            dns.assert_not_called()
     def assert_verified_context(self, context):
         import ssl
 
         self.assertIsInstance(context, ssl.SSLContext)
         self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(context.check_hostname)
+    def test_mail_host_rejects_mapped_loopback(self):
+        from campaigns.email_rendering import validate_public_mail_host
+
+        with patch('socket.getaddrinfo') as dns:
+            with self.assertRaises(ValueError):
+                validate_public_mail_host('::ffff:127.0.0.1', 587)
+
+            dns.assert_not_called()
+    def test_smtp_rejects_plaintext_authentication(self):
+        from campaigns.mailbox_service import _connect_smtp
+
+        account = self._account(
+            smtp_use_ssl=False,
+            smtp_use_tls=False,
+            smtp_port=587,
+        )
+        with patch('campaigns.mailbox_service.validate_public_mail_host'), \
+             patch('campaigns.mailbox_service._PinnedSMTP') as smtp:
+            with self.assertRaises(ValueError):
+                _connect_smtp(account)
+
+            smtp.assert_not_called()
 
     def test_smtp_ssl_uses_verified_context(self):
         from campaigns.mailbox_service import _connect_smtp
 
-        with patch('campaigns.mailbox_service.validate_public_mail_host'), \
-             patch('campaigns.mailbox_service.smtplib.SMTP_SSL') as smtp_ssl:
+        with patch(
+            'campaigns.mailbox_service.validate_public_mail_host',
+            return_value=('smtp.example.test', '8.8.8.8'),
+        ), patch('campaigns.mailbox_service._PinnedSMTP_SSL') as smtp_ssl:
             _connect_smtp(self._account())
 
         self.assert_verified_context(smtp_ssl.call_args.kwargs['context'])
@@ -5852,29 +5890,45 @@ class MailboxTlsContextTests(SimpleTestCase):
     def test_smtp_starttls_uses_verified_context(self):
         from campaigns.mailbox_service import _connect_smtp
 
-        account = self._account(smtp_port=587, smtp_use_ssl=False, smtp_use_tls=True)
-        with patch('campaigns.mailbox_service.validate_public_mail_host'), \
-             patch('campaigns.mailbox_service.smtplib.SMTP') as smtp:
+        account = self._account(
+            smtp_port=587,
+            smtp_use_ssl=False,
+            smtp_use_tls=True,
+        )
+
+        with patch(
+            'campaigns.mailbox_service.validate_public_mail_host',
+            return_value=('smtp.example.test', '8.8.8.8'),
+        ), patch('campaigns.mailbox_service._PinnedSMTP') as smtp:
             _connect_smtp(account)
 
         client = smtp.return_value
-        self.assert_verified_context(client.starttls.call_args.kwargs['context'])
+        self.assert_verified_context(
+            client.starttls.call_args.kwargs['context']
+        )
 
     def test_imap_ssl_uses_verified_context(self):
         from campaigns.mailbox_service import _connect_imap
 
-        with patch('campaigns.mailbox_service.validate_public_mail_host'), \
-             patch('campaigns.mailbox_service.imaplib.IMAP4_SSL') as imap_ssl:
+        with patch(
+            'campaigns.mailbox_service.validate_public_mail_host',
+            return_value=('imap.example.test', '8.8.8.8'),
+        ), patch('campaigns.mailbox_service._PinnedIMAP4_SSL') as imap_ssl:
             _connect_imap(self._account())
 
-        self.assert_verified_context(imap_ssl.call_args.kwargs['ssl_context'])
+        self.assert_verified_context(
+            imap_ssl.call_args.kwargs['ssl_context']
+        )
 
     def test_non_ssl_imap_starts_tls_before_login(self):
         from campaigns.mailbox_service import _connect_imap
 
         account = self._account(imap_port=143, imap_use_ssl=False)
-        with patch('campaigns.mailbox_service.validate_public_mail_host'), \
-             patch('campaigns.mailbox_service.imaplib.IMAP4') as imap:
+
+        with patch(
+            'campaigns.mailbox_service.validate_public_mail_host',
+            return_value=('imap.example.test', '8.8.8.8'),
+        ), patch('campaigns.mailbox_service._PinnedIMAP4') as imap:
             _connect_imap(account)
 
         client = imap.return_value
@@ -5882,14 +5936,19 @@ class MailboxTlsContextTests(SimpleTestCase):
             [call[0] for call in client.method_calls],
             ['starttls', 'login'],
         )
-        self.assert_verified_context(client.starttls.call_args.kwargs['ssl_context'])
+        self.assert_verified_context(
+            client.starttls.call_args.kwargs['ssl_context']
+        )
 
     def test_non_ssl_imap_does_not_login_when_starttls_fails(self):
         from campaigns.mailbox_service import _connect_imap
 
         account = self._account(imap_port=143, imap_use_ssl=False)
-        with patch('campaigns.mailbox_service.validate_public_mail_host'), \
-             patch('campaigns.mailbox_service.imaplib.IMAP4') as imap:
+
+        with patch(
+            'campaigns.mailbox_service.validate_public_mail_host',
+            return_value=('imap.example.test', '8.8.8.8'),
+        ), patch('campaigns.mailbox_service._PinnedIMAP4') as imap:
             client = imap.return_value
             client.starttls.side_effect = OSError('STARTTLS unavailable')
 
@@ -5898,7 +5957,107 @@ class MailboxTlsContextTests(SimpleTestCase):
 
         client.login.assert_not_called()
         client.shutdown.assert_called_once_with()
+    def test_smtp_socket_uses_pinned_ip_without_second_dns_lookup(self):
+        import socket
+        from campaigns.email_rendering import validate_public_mail_host
+        from campaigns.mailbox_service import _PinnedSMTP
 
+        public_addr = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('8.8.8.8', 587))
+        ]
+        private_addr = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 587))
+        ]
+
+        with patch(
+            'socket.getaddrinfo',
+            side_effect=[public_addr, private_addr],
+        ) as dns, patch('socket.socket') as socket_mock:
+
+            hostname, pinned_ip = validate_public_mail_host(
+                'smtp.example.test', 587
+            )
+
+            client = _PinnedSMTP.__new__(_PinnedSMTP)
+            client._pinned_ip = pinned_ip
+
+            client._get_socket(hostname, 587, 20)
+
+            dns.assert_called_once()
+            socket_mock.return_value.connect.assert_called_once_with(
+                ('8.8.8.8', 587)
+            )
+    def test_imap_socket_uses_pinned_ip_without_second_dns_lookup(self):
+        import socket
+        from campaigns.email_rendering import validate_public_mail_host
+        from campaigns.mailbox_service import _PinnedIMAP4
+
+        public_addr = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('8.8.8.8', 143))
+        ]
+        private_addr = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 143))
+        ]
+
+        with patch(
+            'socket.getaddrinfo',
+            side_effect=[public_addr, private_addr],
+        ) as dns, patch('socket.socket') as socket_mock:
+
+            hostname, pinned_ip = validate_public_mail_host(
+                'imap.example.test', 143
+            )
+
+            client = _PinnedIMAP4.__new__(_PinnedIMAP4)
+            client._pinned_ip = pinned_ip
+            client.host = hostname
+            client.port = 143
+
+            client._create_socket(20)
+
+            dns.assert_called_once()
+            socket_mock.return_value.connect.assert_called_once_with(
+                ('8.8.8.8', 143)
+            )
+    def test_smtp_ssl_preserves_tls_hostname(self):
+        from campaigns.mailbox_service import _PinnedSMTP_SSL
+
+        client = _PinnedSMTP_SSL.__new__(_PinnedSMTP_SSL)
+        client._pinned_ip = '8.8.8.8'
+        client._host = 'smtp.example.test'
+        client.context = MagicMock()
+
+        with patch(
+            'campaigns.mailbox_service._create_pinned_socket'
+        ) as connect:
+            client._get_socket('smtp.example.test', 465, 20)
+
+            connect.assert_called_once_with('8.8.8.8', 465, 20)
+
+            client.context.wrap_socket.assert_called_once_with(
+                connect.return_value,
+                server_hostname='smtp.example.test',
+            )
+    def test_imap_ssl_preserves_tls_hostname(self):
+        from campaigns.mailbox_service import _PinnedIMAP4_SSL
+
+        client = _PinnedIMAP4_SSL.__new__(_PinnedIMAP4_SSL)
+        client._pinned_ip = '8.8.8.8'
+        client.host = 'imap.example.test'
+        client.port = 993
+        client.ssl_context = MagicMock()
+
+        with patch(
+            'campaigns.mailbox_service._create_pinned_socket'
+        ) as connect:
+            client._create_socket(20)
+
+            connect.assert_called_once_with('8.8.8.8', 993, 20)
+
+            client.ssl_context.wrap_socket.assert_called_once_with(
+                connect.return_value,
+                server_hostname='imap.example.test',
+            )
 
 class SendEmailStepClaimLockRaceTests(APITestCase):
     """Regression tests for LO-231 (#962): explicit sending claim lease vs overlapping scheduler ticks."""

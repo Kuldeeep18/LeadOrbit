@@ -134,19 +134,29 @@ def sanitize_header_value(value):
 
 
 def validate_public_mail_host(host, port, *, require_resolution=True):
-    """Reject loopback, private, link-local, and non-global mail hosts to prevent SSRF."""
+    """Validate mail hosts and return the normalized hostname and pinned IP."""
     import ipaddress
     import socket
 
     cleaned = (host or '').strip().lower().rstrip('.')
-    if not cleaned or cleaned in ('localhost', 'ip6-localhost') or cleaned.endswith(('.localhost', '.local', '.internal')):
+    try:
+        cleaned = cleaned.encode('idna').decode('ascii').lower().rstrip('.')
+    except UnicodeError as exc:
+        raise ValueError('Invalid mail host.') from exc
+
+    if (
+        not cleaned
+        or cleaned in ('localhost', 'ip6-localhost', 'arpa')
+        or cleaned.endswith(('.localhost', '.local', '.internal', '.arpa'))
+    ):
         raise ValueError('Unsafe or private mail host is not allowed.')
 
     try:
         ip_obj = ipaddress.ip_address(cleaned.strip('[]'))
-        if not ip_obj.is_global:
+        ip_obj = getattr(ip_obj, 'ipv4_mapped', None) or ip_obj
+        if not ip_obj.is_global or ip_obj.is_multicast or ip_obj.is_reserved:
             raise ValueError('Unsafe or private mail host is not allowed.')
-        return
+        return cleaned.strip('[]'), str(ip_obj)
     except ValueError as exc:
         if 'Unsafe or private' in str(exc):
             raise
@@ -163,11 +173,18 @@ def validate_public_mail_host(host, port, *, require_resolution=True):
             raise ValueError('Could not resolve mail host.')
         return
 
+    validated_ips = []
+
     for _, _, _, _, sockaddr in addr_info:
         ip_str = sockaddr[0].split('%')[0]
         ip_obj = ipaddress.ip_address(ip_str)
-        if not ip_obj.is_global:
+        ip_obj = getattr(ip_obj, 'ipv4_mapped', None) or ip_obj
+        if not ip_obj.is_global or ip_obj.is_multicast or ip_obj.is_reserved:
             raise ValueError('Unsafe or private mail host is not allowed.')
+
+        validated_ips.append(str(ip_obj))
+
+    return cleaned, validated_ips[0]
 
 
 def render_step_preview(step, sample_lead=None):
