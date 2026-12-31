@@ -520,6 +520,27 @@ def _execute_condition_click_step(clead, step, now=None):
     _execute_condition_event_step(clead, step, event_detected, now=now)
 
 
+_OOO_FALLBACK_KEYWORDS = (
+    'out of office', 'out of the office', 'out-of-office', 'automatic reply',
+    'auto-reply', 'autoreply', 'auto reply', 'away from', 'away until',
+    'on leave', 'on vacation', 'on holiday', 'annual leave',
+)
+
+
+def _is_out_of_office_reply(reply_text, clead):
+    """
+    Classify a directly detected reply. The keyword fallback used when AI is
+    unavailable cannot return OUT_OF_OFFICE, so also check common OOO phrases.
+    """
+    category = analyze_reply(
+        reply_text, getattr(clead, 'organization', None), fallback_on_unavailable=True,
+    ).get('category')
+    if category == 'OUT_OF_OFFICE':
+        return True
+    text = (reply_text or '').lower()
+    return any(keyword in text for keyword in _OOO_FALLBACK_KEYWORDS)
+
+
 def _execute_condition_reply_step(clead, step, now=None):
     """
     CONDITION_REPLY behavior:
@@ -538,11 +559,10 @@ def _execute_condition_reply_step(clead, step, now=None):
     if has_reply and not clead.last_replied_at:
         clead.last_replied_at = now
         update_fields = ['last_replied_at']
-        # Only a reply classified as non-OOO counts as human evidence. When the
-        # text is unavailable the reply is left for the classified reply paths.
-        if reply_text and analyze_reply(
-            reply_text, getattr(clead, 'organization', None), fallback_on_unavailable=True,
-        ).get('category') != 'OUT_OF_OFFICE':
+        # Only a reply that is not an out-of-office message counts as human
+        # evidence. When no message text was fetched (reply_text is None) the
+        # reply is left for the classified reply paths.
+        if reply_text is not None and not _is_out_of_office_reply(reply_text, clead):
             clead.last_human_reply_at = now
             update_fields.append('last_human_reply_at')
         clead.save(update_fields=update_fields)

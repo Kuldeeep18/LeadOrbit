@@ -571,3 +571,18 @@ class ReplyCountAndMetricsTests(APITestCase):
         series = dict(zip(dash_res.data['time_series']['labels'], dash_res.data['time_series']['replied']))
         self.assertEqual(series[human_time.date().isoformat()], 1)
         self.assertEqual(series[(self.FIXED_NOW - timedelta(hours=1)).date().isoformat()], 0)
+
+    @override_settings(ENABLE_AUTO_REPLY_DETECTION=False, AI_PROVIDER='none')
+    def test_condition_step_direct_lookup_of_ooo_reply_without_ai_is_not_counted(self):
+        campaign, clead = self._run_condition_step_with_gmail_reply(
+            'I am away until next week.', yes_branch=True,
+        )
+        self.assertIsNone(clead.last_human_reply_at)
+        self._assert_all_metrics_consistent(campaign, expected_replied=0)
+
+    @override_settings(ENABLE_AUTO_REPLY_DETECTION=False, AI_PROVIDER='none')
+    def test_condition_step_direct_lookup_of_empty_snippet_is_counted(self):
+        campaign, clead = self._run_condition_step_with_gmail_reply('', yes_branch=False)
+        self.assertEqual(clead.status, 'REPLIED')
+        self.assertIsNotNone(clead.last_human_reply_at)
+        self._assert_all_metrics_consistent(campaign, expected_replied=1)
