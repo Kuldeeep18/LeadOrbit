@@ -4921,11 +4921,11 @@ class ConnectedAccountRoleTests(APITestCase):
                 self.assertFalse(ConnectedEmailAccount._default_manager.filter(pk=account.pk).exists())
 
     def test_post_is_scoped_to_authenticated_owner(self):
-        self.client.force_authenticate(self.member)
+        self.client.force_authenticate(self.manager)
         payload = {
-            'email_address': self.other.email_address,
+            'email_address': self.own.email_address,
             'organization': str(self.other_org.pk),
-            'connected_by': str(self.manager.pk),
+            'connected_by': str(self.member.pk),
             'smtp_host': 'smtp.example.test', 'smtp_port': 587,
             'smtp_password': 'synthetic-smtp-password',
             'imap_host': 'imap.example.test', 'imap_port': 993,
@@ -4934,15 +4934,15 @@ class ConnectedAccountRoleTests(APITestCase):
         response = self.client.post(self.endpoint, payload, format='json')
         self.assertEqual(response.status_code, 201)
         account = ConnectedEmailAccount._default_manager.get(pk=response.data['id'])
-        self.assertEqual(account.connected_by_id, self.member.pk)
+        self.assertEqual(account.connected_by_id, self.manager.pk)
         self.assertEqual(account.organization_id, self.org.pk)
-        self.other.refresh_from_db()
-        self.assertEqual(self.other.access_token, 'synthetic-access')
+        self.own.refresh_from_db()
+        self.assertEqual(self.own.access_token, 'synthetic-access')
         self.assertNotIn('synthetic-smtp-password', str(response.data))
         self.assertNotIn('synthetic-imap-password', str(response.data))
 
     def test_missing_credentials_do_not_echo_other_password(self):
-        self.client.force_authenticate(self.member)
+        self.client.force_authenticate(self.manager)
         payload = {
             'email_address': 'new@example.test',
             'smtp_host': 'smtp.example.test', 'smtp_port': 587,
@@ -6044,6 +6044,147 @@ class FindImapBounceCandidatesTests(SimpleTestCase):
         with self.assertLogs('campaigns.mailbox_service', 'WARNING'):
             self.assertEqual(self.find(inbox), [])
         self.assertEqual(inbox.fetched, [])
+
+
+class CustomMailboxRolePermissionTests(APITestCase):
+    ENDPOINT = '/api/v1/connected-accounts/'
+    TEST_ENDPOINT = '/api/v1/connected-accounts/test-connection/'
+
+    def setUp(self):
+        self.org = Organization.objects.create(name='Role Test Org')
+        self.other_org = Organization.objects.create(name='Other Role Org')
+        self.admin = User.objects.create_user(
+            email='admin@role.test',
+            password='StrongPassword123!',
+            organization=self.org,
+            role=User.ROLE_ADMIN,
+            is_email_verified=True,
+        )
+        self.manager = User.objects.create_user(
+            email='manager@role.test',
+            password='StrongPassword123!',
+            organization=self.org,
+            role=User.ROLE_MANAGER,
+            is_email_verified=True,
+        )
+        self.member = User.objects.create_user(
+            email='member@role.test',
+            password='StrongPassword123!',
+            organization=self.org,
+            role=User.ROLE_MEMBER,
+            is_email_verified=True,
+        )
+        self.unverified_manager = User.objects.create_user(
+            email='unverified-mgr@role.test',
+            password='StrongPassword123!',
+            organization=self.org,
+            role=User.ROLE_MANAGER,
+            is_email_verified=False,
+        )
+        self.other_admin = User.objects.create_user(
+            email='admin@other.test',
+            password='StrongPassword123!',
+            organization=self.other_org,
+            role=User.ROLE_ADMIN,
+            is_email_verified=True,
+        )
+        self.member_owned = ConnectedEmailAccount.objects.create(
+            email_address='member-owned@role.test',
+            organization=self.org,
+            connected_by=self.member,
+            provider='GOOGLE',
+            access_token='tok',
+        )
+        self.manager_owned = ConnectedEmailAccount.objects.create(
+            email_address='manager-owned@role.test',
+            organization=self.org,
+            connected_by=self.manager,
+            provider='CUSTOM',
+            smtp_host='smtp.role.test',
+            smtp_port=587,
+            smtp_password='secret',
+            imap_host='imap.role.test',
+            imap_port=993,
+            imap_password='secret',
+        )
+        self.other_org_account = ConnectedEmailAccount.objects.create(
+            email_address='other-org@other.test',
+            organization=self.other_org,
+            connected_by=self.other_admin,
+            provider='CUSTOM',
+            smtp_host='smtp.other.test',
+            smtp_port=587,
+            smtp_password='secret',
+            imap_host='imap.other.test',
+            imap_port=993,
+            imap_password='secret',
+        )
+
+    def _mailbox_payload(self, email_address='custom@role.test'):
+        return {
+            'email_address': email_address,
+            'smtp_host': 'smtp.role.test',
+            'smtp_port': 587,
+            'smtp_password': 'smtp-secret-password',
+            'imap_host': 'imap.role.test',
+            'imap_port': 993,
+            'imap_password': 'imap-secret-password',
+        }
+
+    def test_member_cannot_create_or_test_custom_mailbox_but_can_list_and_delete_owned(self):
+        self.client.force_authenticate(self.member)
+
+        post_res = self.client.post(self.ENDPOINT, self._mailbox_payload('member-new@role.test'), format='json')
+        self.assertEqual(post_res.status_code, 403)
+        self.assertFalse(
+            ConnectedEmailAccount._default_manager.filter(
+                organization=self.org,
+                email_address='member-new@role.test',
+            ).exists()
+        )
+
+        test_res = self.client.post(self.TEST_ENDPOINT, self._mailbox_payload(), format='json')
+        self.assertEqual(test_res.status_code, 403)
+
+        list_res = self.client.get(self.ENDPOINT)
+        self.assertEqual(list_res.status_code, 200)
+        self.assertEqual([item['email'] for item in list_res.data], ['member-owned@role.test'])
+
+        other_del = self.client.delete(f'{self.ENDPOINT}{self.manager_owned.pk}/')
+        self.assertEqual(other_del.status_code, 403)
+
+        own_del = self.client.delete(f'{self.ENDPOINT}{self.member_owned.pk}/')
+        self.assertEqual(own_del.status_code, 204)
+
+    def test_manager_and_admin_can_create_and_test_custom_mailbox(self):
+        from unittest.mock import MagicMock, patch
+
+        for actor, email in ((self.manager, 'mgr-custom@role.test'), (self.admin, 'adm-custom@role.test')):
+            with self.subTest(role=actor.role):
+                self.client.force_authenticate(actor)
+                with patch('campaigns.google_auth_views.validate_public_mail_host', return_value=None):
+                    create_res = self.client.post(self.ENDPOINT, self._mailbox_payload(email), format='json')
+                self.assertEqual(create_res.status_code, 201)
+                self.assertEqual(create_res.data['email'], email)
+
+                with patch('campaigns.views._validate_public_mail_host', return_value=None), \
+                     patch('campaigns.mailbox_service._connect_smtp', return_value=MagicMock()), \
+                     patch('campaigns.mailbox_service._connect_imap', return_value=MagicMock()):
+                    test_res = self.client.post(self.TEST_ENDPOINT, self._mailbox_payload(email), format='json')
+                self.assertEqual(test_res.status_code, 200)
+                self.assertTrue(test_res.data['ok'])
+
+    def test_unverified_manager_and_cross_org_access_denied(self):
+        self.client.force_authenticate(self.unverified_manager)
+        unverified_res = self.client.post(self.ENDPOINT, self._mailbox_payload('unv@role.test'), format='json')
+        self.assertEqual(unverified_res.status_code, 403)
+
+        self.client.force_authenticate(self.admin)
+        cross_del = self.client.delete(f'{self.ENDPOINT}{self.other_org_account.pk}/')
+        self.assertEqual(cross_del.status_code, 404)
+        self.assertTrue(
+            ConnectedEmailAccount._default_manager.filter(pk=self.other_org_account.pk).exists()
+        )
 
 
 class EmailRenderingUrlParenthesesTests(SimpleTestCase):

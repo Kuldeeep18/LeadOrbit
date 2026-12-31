@@ -261,7 +261,7 @@
                             </button>
                             <p id="google-connect-error" class="alert alert-danger small mt-2 mb-0" role="alert" hidden></p>
 
-                            <div class="border rounded-3 p-3 mt-4 bg-body-tertiary">
+                            <div id="custom-mailbox-section" class="border rounded-3 p-3 mt-4 bg-body-tertiary d-none" hidden>
                                 <div class="d-flex align-items-center justify-content-between gap-2 mb-3">
                                     <div class="fw-semibold">Custom SMTP/IMAP mailbox</div>
                                     <span class="badge text-bg-light">Manual setup</span>
@@ -329,6 +329,9 @@
                                 </div>
                                 <div id="custom-mailbox-test-status" class="small mt-2"></div>
                             </div>
+                            <p id="custom-mailbox-restricted-notice" class="small text-muted mt-3 mb-0 d-none" hidden>
+                                Custom mailbox setup requires an organization Manager or Admin.
+                            </p>
                         </div>
                     </div>
 
@@ -480,6 +483,23 @@
         let initialWebhookUrl = '';
         let initialCustomTrackingDomain = '';
 
+        function updateCustomMailboxAccess(user) {
+            const section = document.getElementById('custom-mailbox-section');
+            const notice = document.getElementById('custom-mailbox-restricted-notice');
+            if (!section || !notice) return;
+
+            const role = typeof user?.role === 'string' ? user.role.toUpperCase() : '';
+            const canManageCustomMailbox = Boolean(
+                user && user.is_active !== false && user.is_email_verified !== false &&
+                (role === 'ADMIN' || role === 'MANAGER')
+            );
+
+            section.hidden = !canManageCustomMailbox;
+            section.classList.toggle('d-none', !canManageCustomMailbox);
+            notice.hidden = canManageCustomMailbox;
+            notice.classList.toggle('d-none', canManageCustomMailbox);
+        }
+
         function updateGeminiKeyStatus(hasSavedKey) {
             const input = document.getElementById('gemini-api-key');
             const status = document.getElementById('gemini-key-status');
@@ -628,6 +648,7 @@
                     document.getElementById('profile-email').value = user.email;
                     document.getElementById('profile-role').value = user.role || 'MEMBER';
                     initTeamMembers(user, showConfirmModal);
+                    updateCustomMailboxAccess(user);
                     if (user.organization) {
                         document.getElementById('org-name').value = user.organization.name;
                         document.getElementById('org-id').value = user.organization.id;
@@ -641,9 +662,12 @@
                         document.getElementById('custom-tracking-domain').value = initialCustomTrackingDomain;
                         updateTrackingDomainStatus(user.organization);
                     }
+                } else {
+                    updateCustomMailboxAccess(null);
                 }
             } catch (e) {
                 console.error(e);
+                updateCustomMailboxAccess(null);
             }
 
             const copyOrgBtn = document.getElementById('copy-org-id-btn');

@@ -507,9 +507,15 @@ class ConnectedAccountsListView(APIView):
     Returns the list of connected email accounts for the current user's org.
 
     POST /api/v1/connected-accounts/
-    Creates or updates a custom SMTP/IMAP mailbox for the current user.
+    Creates or updates a custom SMTP/IMAP mailbox for organization managers/admins.
     """
     permission_classes = [IsAuthenticated, IsEmailVerified]
+
+    def get_permissions(self):
+        permissions = super().get_permissions()
+        if self.request.method == 'POST':
+            permissions.append(IsOrgManager())
+        return permissions
 
     def get(self, request):
         org = request.user.organization
