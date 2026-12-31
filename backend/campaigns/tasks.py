@@ -1589,7 +1589,10 @@ def _process_gmail_reply(lead_id, reply_id=None, reply_text=None, detected_at=No
                     or item['id'] in current.processed_reply_ids):
                 return False
             # Other stopped states must never be resumed by a delayed reply.
-            if current.status in ['ACTIVE', 'ENROLLED', 'FINISHED', 'REPLIED']:
+            if (
+                current.status in ['ACTIVE', 'ENROLLED', 'FINISHED', 'REPLIED']
+                or (current.status == 'PAUSED' and current.ooo_resume_at is not None)
+            ):
                 _handle_detected_campaign_reply(
                     current, now=parse_datetime(item['at']), reply_text=item['text'], classification=classification,
                 )
@@ -1628,6 +1631,7 @@ def poll_gmail_for_replies():
             Q(status__in=['ACTIVE', 'ENROLLED'])
             | Q(status='PAUSED', ooo_resume_at__isnull=False)
             | Q(status='FINISHED', next_execution_time__gte=finished_cutoff)
+            | Q(status='FINISHED', next_execution_time__isnull=True)
         ),
         campaign__connected_account__provider='GOOGLE',
     ).select_related('campaign__connected_account', 'lead')
@@ -1646,9 +1650,8 @@ def poll_gmail_for_replies():
         msg_ids = [mid for cl in leads for mid in cl.message_ids()]
         message_thread_ids = {}
         for cl in leads:
-            if cl.gmail_thread_id:
-                for mid in cl.message_ids():
-                    message_thread_ids.setdefault(mid, cl.gmail_thread_id)
+            if cl.gmail_thread_id and cl.last_sent_message_id:
+                message_thread_ids.setdefault(cl.last_sent_message_id, cl.gmail_thread_id)
 
         try:
             replies = check_for_replies(
