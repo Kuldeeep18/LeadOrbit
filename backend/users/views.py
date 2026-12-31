@@ -39,7 +39,9 @@ def generate_email_verification_token(user):
 
 def send_verification_email(user):
     token = generate_email_verification_token(user)
-    frontend_base = getattr(settings, 'FRONTEND_BASE_URL', 'http://127.0.0.1:8080').rstrip('/')
+    frontend_base = (getattr(settings, 'FRONTEND_BASE_URL', '') or '').strip().rstrip('/')
+    if not frontend_base:
+        raise ValueError('FRONTEND_BASE_URL is not configured.')
     verify_url = f"{frontend_base}/email-verification.html?token={token}"
     send_mail(
         subject='Verify your LeadOrbit email address',
@@ -186,6 +188,7 @@ class AuthViewSet(viewsets.GenericViewSet):
         user = User.objects.filter(
             id=payload.get('user_id'),
             email=payload.get('email'),
+            is_active=True,
         ).first()
         if not user:
             return Response(
