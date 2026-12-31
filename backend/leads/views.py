@@ -4,9 +4,11 @@ import os
 import re
 import uuid
 
+from django.db import transaction
 from django.db.models import CharField, Q, Value
 from django.db.models.functions import Coalesce, Concat
 from django.http import HttpResponse
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.dateparse import parse_date
 from rest_framework import viewsets, parsers, status
@@ -16,6 +18,7 @@ from rest_framework.pagination import PageNumberPagination
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from tenants.models import Organization
 from tenants.throttles import TenantAIThrottle, TenantRateThrottle
 from users.permissions import IsEmailVerified, IsOrgManager
 from .csv_mapping import STANDARD_FIELD_ALIASES, has_data_rows, read_headers, suggest_fields, validate_fields
@@ -402,41 +405,51 @@ class LeadScrapeStartView(APIView):
         from .serializers import LeadScrapeCreateSerializer, LeadScrapeJobSerializer
         from .tasks import ScrapeConfigurationError, require_scrape_gemini_key, scrape_leads_task
 
-        org = request.user.organization
-
-        if LeadScrapeJob.objects.filter(
-            organization=org,
-            status__in=['PENDING', 'RUNNING'],
-        ).exists():
-            return Response(
-                {'detail': 'A lead scrape job is already in progress for your organization.'},
-                status=status.HTTP_429_TOO_MANY_REQUESTS,
-            )
-
-        cooldown_cutoff = timezone.now() - timedelta(seconds=self.COOLDOWN_SECONDS)
-        if LeadScrapeJob.objects.filter(
-            organization=org,
-            created_at__gte=cooldown_cutoff,
-        ).exists():
-            return Response(
-                {'detail': 'Please wait 5 minutes between lead scrape jobs.'},
-                status=status.HTTP_429_TOO_MANY_REQUESTS,
-            )
-
+        # Read the request body before taking the lock; a slow client must not hold it.
         serializer = LeadScrapeCreateSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
 
-        try:
-            require_scrape_gemini_key(org)
-        except ScrapeConfigurationError as exc:
-            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        with transaction.atomic():
+            # Serialize scrape starts per organization so concurrent requests cannot
+            # both pass the active-job and cooldown checks before a job exists.
+            org = get_object_or_404(
+                Organization.objects.select_for_update(),
+                pk=request.user.organization_id,
+            )
 
-        job = LeadScrapeJob.objects.create(
-            organization=org,
-            query=serializer.validated_data['query'],
-            limit=serializer.validated_data['limit'],
-            sources=serializer.validated_data.get('sources') or ['yellowpages', 'web_search'],
-        )
+            if LeadScrapeJob.objects.filter(
+                organization=org,
+                status__in=['PENDING', 'RUNNING'],
+            ).exists():
+                return Response(
+                    {'detail': 'A lead scrape job is already in progress for your organization.'},
+                    status=status.HTTP_429_TOO_MANY_REQUESTS,
+                )
+
+            cooldown_cutoff = timezone.now() - timedelta(seconds=self.COOLDOWN_SECONDS)
+            if LeadScrapeJob.objects.filter(
+                organization=org,
+                created_at__gte=cooldown_cutoff,
+            ).exists():
+                return Response(
+                    {'detail': 'Please wait 5 minutes between lead scrape jobs.'},
+                    status=status.HTTP_429_TOO_MANY_REQUESTS,
+                )
+
+            serializer.is_valid(raise_exception=True)
+
+            try:
+                require_scrape_gemini_key(org)
+            except ScrapeConfigurationError as exc:
+                return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+            job = LeadScrapeJob.objects.create(
+                organization=org,
+                query=serializer.validated_data['query'],
+                limit=serializer.validated_data['limit'],
+                sources=serializer.validated_data.get('sources') or ['yellowpages', 'web_search'],
+            )
+
+        # Queue only after the commit, so the worker can always load the job.
         scrape_leads_task.delay(str(job.id))
         return Response(LeadScrapeJobSerializer(job).data, status=status.HTTP_202_ACCEPTED)
 
