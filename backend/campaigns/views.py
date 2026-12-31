@@ -614,6 +614,40 @@ from django.utils import timezone
 from django.conf import settings as django_settings
 from pathlib import Path
 
+def _advance_tracking_condition_if_eligible(campaign_lead_id, campaign_id, expected_channel_type, now):
+    """Advance CONDITION_OPEN / CONDITION_CLICK only while campaign and lead are active and subscribed."""
+    from .tasks import _execute_condition_click_step, _execute_condition_open_step
+
+    with transaction.atomic():
+        campaign = (
+            Campaign.objects.all_tenants()
+            .select_for_update()
+            .filter(id=campaign_id)
+            .first()
+        )
+        if campaign is None or campaign.status != 'ACTIVE':
+            return False
+        locked = (
+            CampaignLead.objects.all_tenants()
+            .select_for_update()
+            .filter(id=campaign_lead_id, campaign_id=campaign_id)
+            .first()
+        )
+        if locked is None or locked.status not in ('ENROLLED', 'ACTIVE'):
+            return False
+        if locked.lead.global_unsubscribe:
+            return False
+        step = locked.current_step
+        if not step or step.channel_type != expected_channel_type:
+            return False
+        locked.campaign = campaign
+        if expected_channel_type == 'CONDITION_OPEN':
+            _execute_condition_open_step(locked, step, now=now)
+        else:
+            _execute_condition_click_step(locked, step, now=now)
+        return True
+
+
 class WebhookView(APIView):
     """
     Receives webhooks from email service provider (e.g. SendGrid/Mailgun)
@@ -714,8 +748,6 @@ class WebhookView(APIView):
                 now = timezone.now()
                 from campaigns.tasks import (
                     _campaign_tracking_enabled,
-                    _execute_condition_click_step,
-                    _execute_condition_open_step,
                     _handle_detected_campaign_reply,
                     _mark_campaign_lead_bounced,
                     _queue_outgoing_webhook,
@@ -742,21 +774,17 @@ class WebhookView(APIView):
                     elif event_type == 'open' and _campaign_tracking_enabled(cl.campaign, 'track_opens'):
                         cl.last_opened_at = now
                         cl.save(update_fields=['last_opened_at'])
-                        from django.db import transaction
                         transaction.on_commit(
                             lambda cl=cl, now=now: _queue_outgoing_webhook(cl, 'email.opened', now=now)
                         )
-                        if cl.current_step and cl.current_step.channel_type == 'CONDITION_OPEN':
-                            _execute_condition_open_step(cl, cl.current_step, now=now)
+                        _advance_tracking_condition_if_eligible(cl.id, cl.campaign_id, 'CONDITION_OPEN', now)
                     elif event_type == 'click' and _campaign_tracking_enabled(cl.campaign, 'track_clicks'):
                         cl.last_clicked_at = now
                         cl.save(update_fields=['last_clicked_at'])
-                        from django.db import transaction
                         transaction.on_commit(
                             lambda cl=cl, now=now: _queue_outgoing_webhook(cl, 'email.clicked', now=now)
                         )
-                        if cl.current_step and cl.current_step.channel_type == 'CONDITION_CLICK':
-                            _execute_condition_click_step(cl, cl.current_step, now=now)
+                        _advance_tracking_condition_if_eligible(cl.id, cl.campaign_id, 'CONDITION_CLICK', now)
             except Exception as e:
                 logger.exception(
                     'Webhook processing error for event=%s email=%s: %s',
@@ -1083,15 +1111,12 @@ class ClickTrackingView(APIView):
                 now = timezone.now()
                 lead.last_clicked_at = now
                 lead.save(update_fields=['last_clicked_at'])
-                from django.db import transaction
                 from .tasks import _queue_outgoing_webhook
                 transaction.on_commit(
                     lambda: _queue_outgoing_webhook(lead, 'email.clicked', now=now)
                 )
 
-                if lead.current_step and lead.current_step.channel_type == 'CONDITION_CLICK':
-                    from .tasks import _execute_condition_click_step
-                    _execute_condition_click_step(lead, lead.current_step, now=now)
+                _advance_tracking_condition_if_eligible(lead.id, lead.campaign_id, 'CONDITION_CLICK', now)
         except (CampaignLead.DoesNotExist, ValidationError):
             pass  # Still send the reader on even if the lead was deleted.
 
@@ -1266,7 +1291,7 @@ class OpenTrackingView(APIView):
         from django.core.exceptions import ValidationError
         from django.db import transaction
         from django.utils import timezone
-        from .tasks import _campaign_tracking_enabled, _execute_condition_open_step, _queue_outgoing_webhook
+        from .tasks import _campaign_tracking_enabled, _queue_outgoing_webhook
         from .utils import read_open_token
 
         token = request.GET.get('t', '')
@@ -1292,8 +1317,7 @@ class OpenTrackingView(APIView):
                     lambda: _queue_outgoing_webhook(lead, 'email.opened', now=now)
                 )
 
-                if lead.current_step and lead.current_step.channel_type == 'CONDITION_OPEN':
-                    _execute_condition_open_step(lead, lead.current_step, now=now)
+                _advance_tracking_condition_if_eligible(lead.id, lead.campaign_id, 'CONDITION_OPEN', now)
         except (CampaignLead.DoesNotExist, ValidationError):
             pass
 

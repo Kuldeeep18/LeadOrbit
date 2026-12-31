@@ -627,6 +627,63 @@ class CampaignWorkflowTests(APITestCase):
         self.assertIsNotNone(campaign_lead.last_clicked_at)
         click_condition.assert_called_once()
 
+    def test_tracking_does_not_advance_paused_campaign_or_paused_or_unsubscribed_lead(self):
+        from campaigns.utils import generate_open_token
+
+        cases = (
+            ('paused_campaign', 'PAUSED', 'ACTIVE', False),
+            ('paused_lead', 'ACTIVE', 'PAUSED', False),
+            ('unsubscribed_lead', 'ACTIVE', 'ACTIVE', True),
+        )
+        for label, camp_status, clead_status, unsub in cases:
+            with self.subTest(case=label):
+                campaign_c, click_cl, click_step = self._create_tracking_campaign_lead(
+                    f'Click {label}',
+                    f'click-{label}@recipient.test',
+                    {'track_clicks': True},
+                    channel_type='CONDITION_CLICK',
+                )
+                campaign_o, open_cl, open_step = self._create_tracking_campaign_lead(
+                    f'Open {label}',
+                    f'open-{label}@recipient.test',
+                    {'track_opens': True},
+                    channel_type='CONDITION_OPEN',
+                )
+                for camp, cl in ((campaign_c, click_cl), (campaign_o, open_cl)):
+                    camp.status = camp_status
+                    camp.save(update_fields=['status'])
+                    cl.status = clead_status
+                    cl.save(update_fields=['status'])
+                    if unsub:
+                        cl.lead.global_unsubscribe = True
+                        cl.lead.save(update_fields=['global_unsubscribe'])
+
+                dest = f'https://example.test/{label}'
+                click_token = generate_click_token(click_cl.id, click_step.id, dest)
+                open_token = generate_open_token(open_cl.id, open_step.id)
+
+                with patch('campaigns.tasks._execute_condition_click_step') as click_cond, patch(
+                    'campaigns.tasks._execute_condition_open_step'
+                ) as open_cond:
+                    r_click = self.client.get('/api/v1/clicks/track/', {'t': click_token, 'dest': dest})
+                    r_open = self.client.get('/api/v1/opens/track/', {'t': open_token})
+                    r_wh_click = self._post_webhook({'event': 'click', 'email': f'click-{label}@recipient.test'})
+                    r_wh_open = self._post_webhook({'event': 'open', 'email': f'open-{label}@recipient.test'})
+
+                self.assertEqual(r_click.status_code, status.HTTP_302_FOUND)
+                self.assertEqual(r_click['Location'], dest)
+                self.assertEqual(r_open.status_code, status.HTTP_200_OK)
+                self.assertEqual(r_wh_click.status_code, status.HTTP_200_OK)
+                self.assertEqual(r_wh_open.status_code, status.HTTP_200_OK)
+                click_cond.assert_not_called()
+                open_cond.assert_not_called()
+                click_cl.refresh_from_db()
+                open_cl.refresh_from_db()
+                self.assertEqual(click_cl.status, clead_status)
+                self.assertEqual(open_cl.status, clead_status)
+                self.assertEqual(click_cl.current_step_id, click_step.id)
+                self.assertEqual(open_cl.current_step_id, open_step.id)
+
     def _make_campaign(self, status='ACTIVE', last_sent_days_ago=None, created_days_ago=0):
         campaign = Campaign.objects.create(
             organization=self.organization, name='Stale check', status=status,
