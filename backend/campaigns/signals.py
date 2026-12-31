@@ -3,9 +3,25 @@ Django signals to automatically maintain cached counters on Campaign model.
 This ensures real-time consistency when CampaignLead records are modified.
 """
 
+from django.db.models import Count, Q
 from django.db.models.signals import post_save, post_delete, pre_save
 from django.dispatch import receiver
 from .models import CampaignLead, Campaign
+
+
+def human_reply_filter():
+    """
+    Match CampaignLead rows with a non-OOO human reply.
+
+    Includes leads stopped with status='REPLIED' as well as leads that kept
+    progressing (e.g. stop_on_reply=False or CONDITION_REPLY Yes branch) with
+    last_replied_at recorded, while excluding active OUT_OF_OFFICE pauses that
+    have no human reply classification.
+    """
+    return Q(status='REPLIED') | (
+        Q(last_replied_at__isnull=False)
+        & ~Q(status='PAUSED', ooo_resume_at__isnull=False, reply_classification__isnull=True)
+    )
 
 
 def _update_campaign_counters(campaign):
@@ -13,13 +29,11 @@ def _update_campaign_counters(campaign):
     Recalculate and update all cached counters for a campaign in a single aggregate query.
     Called when a CampaignLead changes.
     """
-    from django.db.models import Count, Q
-
     stats = CampaignLead.objects.all_tenants().filter(campaign=campaign, organization_id=campaign.organization_id).aggregate(
         leads_count=Count('id'),
         sent_count=Count('id', filter=Q(status__in=['ACTIVE', 'FINISHED', 'REPLIED', 'BOUNCED'])),
         open_count=Count('id', filter=Q(last_opened_at__isnull=False)),
-        reply_count=Count('id', filter=Q(status='REPLIED')),
+        reply_count=Count('id', filter=human_reply_filter()),
         clicked_count=Count('id', filter=Q(last_clicked_at__isnull=False)),
         bounced_count=Count('id', filter=Q(status='BOUNCED')),
     )

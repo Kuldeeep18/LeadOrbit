@@ -10,6 +10,7 @@ Usage:
 from django.core.management.base import BaseCommand, CommandError
 from django.db.models import Q
 from campaigns.models import Campaign, CampaignLead
+from campaigns.signals import human_reply_filter
 
 
 class Command(BaseCommand):
@@ -75,8 +76,8 @@ class Command(BaseCommand):
         # Opened: leads with last_opened_at not null
         open_count = qs.filter(last_opened_at__isnull=False).count()
 
-        # Replied: leads with status 'REPLIED'
-        reply_count = qs.filter(status='REPLIED').count()
+        # Replied: leads with status 'REPLIED' or a non-OOO human reply timestamp
+        reply_count = qs.filter(human_reply_filter()).count()
 
         # Clicked: leads with last_clicked_at not null
         clicked_count = qs.filter(last_clicked_at__isnull=False).count()

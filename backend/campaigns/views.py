@@ -28,6 +28,7 @@ from tenants.throttles import CampaignTestSendThrottle, TenantAIThrottle, Tenant
 from users.permissions import IsOrgManager
 
 from .models import Campaign, CampaignLead, SequenceStep, EmailTemplate
+from .signals import human_reply_filter
 from .serializers import CampaignSerializer, SequenceStepSerializer, EmailTemplateSerializer, StepPreviewSerializer
 from .email_rendering import is_test_message_id, is_test_subject
 from .step_preview import dispatch_test_email, prepare_step_preview
@@ -439,7 +440,7 @@ class CampaignViewSet(viewsets.ModelViewSet):
         stats = campaign.enrolled_leads.aggregate(
             total=Count('id'),
             active=Count('id', filter=Q(status='ACTIVE')),
-            replied=Count('id', filter=Q(status='REPLIED')),
+            replied=Count('id', filter=human_reply_filter()),
             bounced=Count('id', filter=Q(status='BOUNCED')),
             opened=Count('id', filter=Q(last_opened_at__isnull=False)),
             clicked=Count('id', filter=Q(last_clicked_at__isnull=False)),
@@ -857,6 +858,7 @@ class DashboardAnalyticsView(APIView):
         )
         replied_by_day = dict(
             CampaignLead.objects.filter(
+                human_reply_filter(),
                 organization=org,
                 last_replied_at__gte=window_start,
             )
