@@ -428,6 +428,9 @@ class ScrapeConfigurationError(RuntimeError):
     """Configuration errors safe to display to the workspace."""
 
 
+SCRAPE_FAILED_MESSAGE = 'Lead scraping failed unexpectedly. Please try again later.'
+
+
 def require_scrape_gemini_key(organization=None):
     if not getattr(organization, 'enable_ai_personalization', True):
         raise ScrapeConfigurationError('AI personalization is disabled for this workspace.')
@@ -586,10 +589,11 @@ def scrape_leads_task(self, job_id):
                         continue
 
                 raw_linkedin = str(item.get('linkedin_url') or '').strip()
-                if raw_linkedin.lower().startswith(('http://', 'https://')):
-                    linkedin_url = raw_linkedin[:255]
-                else:
-                    linkedin_url = None
+                linkedin_url = (
+                    raw_linkedin[:255]
+                    if raw_linkedin and _validate_linkedin_url(raw_linkedin)
+                    else None
+                )
 
                 raw_first = str(item.get('first_name') or '').strip()
                 raw_last = str(item.get('last_name') or '').strip()
@@ -633,7 +637,10 @@ def scrape_leads_task(self, job_id):
     except Exception as exc:
         task_logger.exception(f"LeadScrapeJob {job_id} failed: {exc}")
         job.status = 'FAILED'
-        job.error_message = str(exc)
+        # The workspace can read error_message; full details stay in the server log.
+        job.error_message = (
+            str(exc) if isinstance(exc, ScrapeConfigurationError) else SCRAPE_FAILED_MESSAGE
+        )
         job.progress_message = 'Scraping failed.'
         job.completed_at = timezone.now()
         job.save(update_fields=['status', 'error_message', 'progress_message', 'completed_at'])

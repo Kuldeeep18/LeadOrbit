@@ -1991,6 +1991,97 @@ class LeadScrapeTests(APITestCase):
         self.assertEqual(res_concurrent.status_code, 429)
 
     @override_settings(GEMINI_API_KEY='server-key')
+    def test_scrape_start_checks_for_active_jobs_after_locking_the_organization(self):
+        from leads.models import LeadScrapeJob
+        from tenants.models import Organization
+
+        lock = Organization.objects.select_for_update
+
+        def lock_after_competing_request(*args, **kwargs):
+            # Another request commits its job while this one waits for the lock.
+            LeadScrapeJob.objects.create(organization=self.org, query='Competing')
+            return lock(*args, **kwargs)
+
+        with patch('leads.tasks.scrape_leads_task.delay') as delay, \
+             patch.object(Organization.objects, 'select_for_update', side_effect=lock_after_competing_request) as locked:
+            response = self.client.post(
+                '/api/v1/leads/scrape/', {'query': 'Dentists', 'limit': 10}, format='json',
+            )
+
+        locked.assert_called_once_with()
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(LeadScrapeJob.objects.filter(organization=self.org).count(), 1)
+        delay.assert_not_called()
+
+    @override_settings(GEMINI_API_KEY='server-key')
+    def test_scrape_start_enforces_cooldown_per_organization(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from leads.models import LeadScrapeJob
+
+        payload = {'query': 'Dentists', 'limit': 10}
+        LeadScrapeJob.objects.create(organization=self.other_org, query='Other', status='RUNNING')
+        job = LeadScrapeJob.objects.create(organization=self.org, query='Done', status='COMPLETED')
+        with patch('leads.tasks.scrape_leads_task.delay') as delay:
+            response = self.client.post('/api/v1/leads/scrape/', payload, format='json')
+            self.assertEqual(response.status_code, 429)
+            self.assertIn('5 minutes', response.data['detail'])
+            delay.assert_not_called()
+
+            LeadScrapeJob.objects.filter(pk=job.pk).update(created_at=timezone.now() - timedelta(minutes=6))
+            response = self.client.post('/api/v1/leads/scrape/', payload, format='json')
+            self.assertEqual(response.status_code, 202)
+            delay.assert_called_once_with(response.data['id'])
+
+    @override_settings(GEMINI_API_KEY='server-key')
+    def test_scrape_start_removes_duplicate_sources(self):
+        from leads.models import LeadScrapeJob
+
+        with patch('leads.tasks.scrape_leads_task.delay'):
+            response = self.client.post(
+                '/api/v1/leads/scrape/',
+                {'query': 'Dentists', 'sources': ['web_search', 'yellowpages', 'web_search']},
+                format='json',
+            )
+        self.assertEqual(response.status_code, 202)
+        job = LeadScrapeJob.objects.get(organization=self.org)
+        self.assertEqual(job.sources, ['web_search', 'yellowpages'])
+
+    @override_settings(GEMINI_API_KEY='server-key')
+    def test_scrape_leads_task_drops_invalid_linkedin_urls(self):
+        from leads.models import Lead, LeadScrapeJob
+        from leads.tasks import scrape_leads_task
+
+        cases = {
+            'ok@acme.com': ('https://www.linkedin.com/in/jane', 'https://www.linkedin.com/in/jane'),
+            'space@acme.com': ('https://linkedin.com/in/jane doe', None),
+            'userinfo@acme.com': ('https://linkedin.com@evil.example/in/jane', None),
+            'port@acme.com': ('https://linkedin.com:99999/in/jane', None),
+            'nohost@acme.com': ('https://', None),
+        }
+        job = LeadScrapeJob.objects.create(organization=self.org, query='Acme', sources=['yellowpages'])
+        extracted = [{'email': email, 'linkedin_url': raw} for email, (raw, _) in cases.items()]
+        with patch('leads.tasks._is_allowed_by_robots', return_value=True), \
+             patch('leads.tasks._fetch_page_html', return_value='<html>ok</html>'), \
+             patch('leads.tasks._extract_leads_with_gemini', return_value=extracted):
+            self.assertEqual(scrape_leads_task(str(job.id)), len(cases))
+        saved = dict(Lead.objects.filter(organization=self.org).values_list('email', 'linkedin_url'))
+        self.assertEqual(saved, {email: expected for email, (_, expected) in cases.items()})
+
+    @override_settings(GEMINI_API_KEY='server-key')
+    def test_scrape_leads_task_hides_unexpected_error_details(self):
+        from leads.models import LeadScrapeJob
+        from leads.tasks import SCRAPE_FAILED_MESSAGE, scrape_leads_task
+
+        job = LeadScrapeJob.objects.create(organization=self.org, query='Acme', sources=['yellowpages'])
+        with patch('leads.tasks._build_source_urls', side_effect=RuntimeError('db.internal:5432 refused')):
+            with self.assertRaises(RuntimeError):
+                scrape_leads_task(str(job.id))
+        job.refresh_from_db()
+        self.assertEqual(job.status, 'FAILED')
+        self.assertEqual(job.error_message, SCRAPE_FAILED_MESSAGE)
+
+    @override_settings(GEMINI_API_KEY='server-key')
     def test_scrape_leads_task_deduplicates_and_inserts(self):
         from unittest.mock import patch
         from leads.models import Lead, LeadScrapeJob
