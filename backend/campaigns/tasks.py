@@ -1540,6 +1540,8 @@ def resume_ooo_paused_lead(campaign_lead_id, expected_resume_at):
     )
     if not updated:
         return {'status': 'skipped', 'reason': 'state_changed'}
+    from .signals import _update_campaign_counters
+    _update_campaign_counters(clead.campaign)
     logger.info("Resumed OOO-paused campaign lead %s", clead.pk)
     return {'status': 'resumed', 'campaign_lead_id': str(clead.pk)}
 
@@ -1614,7 +1616,7 @@ def _process_gmail_reply(lead_id, reply_id=None, reply_text=None, detected_at=No
                 _handle_detected_campaign_reply(
                     current, now=parse_datetime(item['at']), reply_text=item['text'], classification=classification,
                 )
-                if was_ooo_paused and current.ooo_resume_at is not None:
+                if was_ooo_paused and current.status != 'PAUSED' and current.ooo_resume_at is not None:
                     current.ooo_resume_at = None
                     current.save(update_fields=['ooo_resume_at'])
             else:
