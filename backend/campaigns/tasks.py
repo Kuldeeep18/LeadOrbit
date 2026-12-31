@@ -1519,10 +1519,17 @@ def resume_ooo_paused_lead(campaign_lead_id, expected_resume_at):
         return {'status': 'skipped', 'reason': 'stale_resume_task'}
 
     now = timezone.now()
-    clead.status = 'ACTIVE'
-    clead.next_execution_time = now
-    clead.ooo_resume_at = None
-    clead.save(update_fields=['status', 'next_execution_time', 'ooo_resume_at'])
+    updated = CampaignLead.objects.all_tenants().filter(
+        pk=campaign_lead_id,
+        status='PAUSED',
+        ooo_resume_at=clead.ooo_resume_at,
+    ).update(
+        status='ACTIVE',
+        next_execution_time=now,
+        ooo_resume_at=None,
+    )
+    if not updated:
+        return {'status': 'skipped', 'reason': 'state_changed'}
     logger.info("Resumed OOO-paused campaign lead %s", clead.pk)
     return {'status': 'resumed', 'campaign_lead_id': str(clead.pk)}
 
