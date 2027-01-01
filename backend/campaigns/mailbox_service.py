@@ -2,6 +2,8 @@ import imaplib
 import logging
 import smtplib
 import ssl
+import ipaddress
+import socket
 from email import policy
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -38,7 +40,6 @@ def _smtp_login_parts(account):
         account.smtp_password or '',
     )
 
-
 def _imap_login_parts(account):
     """Return the IMAP username/password pair for a connected mailbox."""
     return (
@@ -46,17 +47,79 @@ def _imap_login_parts(account):
         account.imap_password or '',
     )
 
+def _create_pinned_socket(ip, port, timeout):
+    """Connect directly to a validated numeric IP without DNS resolution."""
+
+    address = ipaddress.ip_address(ip)
+    family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
+
+    sock = socket.socket(family, socket.SOCK_STREAM)
+
+    try:
+        sock.settimeout(timeout)
+
+        destination = (
+            (str(address), port, 0, 0)
+            if address.version == 6
+            else (str(address), port)
+        )
+
+        sock.connect(destination)
+        return sock
+
+    except BaseException:
+        sock.close()
+        raise
+
+
+class _PinnedSMTP(smtplib.SMTP):
+    def __init__(self, host, port, *, pinned_ip, **kwargs):
+        self._pinned_ip = pinned_ip
+        super().__init__(host, port, **kwargs)
+    def _get_socket(self, host, port, timeout):
+        return _create_pinned_socket(self._pinned_ip, port, timeout)
+
+
+class _PinnedSMTP_SSL(smtplib.SMTP_SSL):
+    def __init__(self, host, port, *, pinned_ip, **kwargs):
+        self._pinned_ip = pinned_ip
+        super().__init__(host, port, **kwargs)
+
+    def _get_socket(self, host, port, timeout):
+        sock = _create_pinned_socket(self._pinned_ip, port, timeout)
+        try:
+            return self.context.wrap_socket(
+                sock, server_hostname=self._host
+            )
+        except BaseException:
+            sock.close()
+            raise
+
 
 def _connect_smtp(account):
     """Open and authenticate an SMTP client using the account settings."""
-    validate_public_mail_host(account.smtp_host, account.smtp_port, require_resolution=True)
+    if not account.smtp_use_ssl and not account.smtp_use_tls:
+        raise ValueError('SMTP requires SSL or STARTTLS.')
+    hostname, pinned_ip = validate_public_mail_host(
+        account.smtp_host, account.smtp_port, require_resolution=True
+    )
     context = ssl.create_default_context()
+
     if account.smtp_use_ssl:
-        client = smtplib.SMTP_SSL(
-            account.smtp_host, account.smtp_port, timeout=20, context=context,
+        client = _PinnedSMTP_SSL(
+            hostname,
+            account.smtp_port,
+            pinned_ip=pinned_ip,
+            timeout=20,
+            context=context,
         )
     else:
-        client = smtplib.SMTP(account.smtp_host, account.smtp_port, timeout=20)
+        client = _PinnedSMTP(
+            hostname,
+            account.smtp_port,
+            pinned_ip=pinned_ip,
+            timeout=20,
+        )
         client.ehlo()
         if account.smtp_use_tls:
             client.starttls(context=context)
@@ -111,15 +174,46 @@ def send_smtp_email(account, to_email, subject, body_html, unsubscribe_url=None,
     logger.info(f"SMTP sent to {safe_to_email} | messageId={message_id}")
     return message_id.strip('<>')
 
+class _PinnedIMAP4(imaplib.IMAP4):
+    def __init__(self, host, port, *, pinned_ip, **kwargs):
+        self._pinned_ip = pinned_ip
+        super().__init__(host, port, **kwargs)
+
+    def _create_socket(self, timeout):
+        return _create_pinned_socket(
+            self._pinned_ip, self.port, timeout
+        )
+
+
+class _PinnedIMAP4_SSL(imaplib.IMAP4_SSL):
+    def __init__(self, host, port, *, pinned_ip, **kwargs):
+        self._pinned_ip = pinned_ip
+        super().__init__(host, port, **kwargs)
+
+    def _create_socket(self, timeout):
+        sock = _create_pinned_socket(
+            self._pinned_ip, self.port, timeout
+        )
+        try:
+            return self.ssl_context.wrap_socket(
+                sock, server_hostname=self.host
+            )
+        except BaseException:
+            sock.close()
+            raise
+
 
 def _connect_imap(account):
     """Open and authenticate an IMAP client using the account settings."""
-    validate_public_mail_host(account.imap_host, account.imap_port, require_resolution=True)
+    hostname, pinned_ip = validate_public_mail_host(
+        account.imap_host, account.imap_port, require_resolution=True
+    )
     context = ssl.create_default_context()
     if account.imap_use_ssl:
-        client = imaplib.IMAP4_SSL(
-            account.imap_host,
+        client = _PinnedIMAP4_SSL(
+            hostname,
             account.imap_port,
+            pinned_ip=pinned_ip,
             ssl_context=context,
             timeout=IMAP_TIMEOUT_SECONDS,
         )
@@ -127,7 +221,12 @@ def _connect_imap(account):
         client.login(username, password)
         return client
 
-    client = imaplib.IMAP4(account.imap_host, account.imap_port, timeout=IMAP_TIMEOUT_SECONDS)
+    client = _PinnedIMAP4(
+        hostname,
+        account.imap_port,
+        pinned_ip=pinned_ip,
+        timeout=IMAP_TIMEOUT_SECONDS,
+    )
     try:
         client.starttls(ssl_context=context)
         username, password = _imap_login_parts(account)

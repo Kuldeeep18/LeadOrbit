@@ -33,6 +33,7 @@ from campaigns.mailbox_service import (
     send_smtp_email,
 )
 from campaigns.tasks import (
+    _advance_to_next_step,
     _detect_reply_for_campaign_lead,
     _execute_condition_event_step,
     _execute_condition_reply_step,
@@ -626,6 +627,63 @@ class CampaignWorkflowTests(APITestCase):
         campaign_lead.refresh_from_db()
         self.assertIsNotNone(campaign_lead.last_clicked_at)
         click_condition.assert_called_once()
+
+    def test_tracking_does_not_advance_paused_campaign_or_paused_or_unsubscribed_lead(self):
+        from campaigns.utils import generate_open_token
+
+        cases = (
+            ('paused_campaign', 'PAUSED', 'ACTIVE', False),
+            ('paused_lead', 'ACTIVE', 'PAUSED', False),
+            ('unsubscribed_lead', 'ACTIVE', 'ACTIVE', True),
+        )
+        for label, camp_status, clead_status, unsub in cases:
+            with self.subTest(case=label):
+                campaign_c, click_cl, click_step = self._create_tracking_campaign_lead(
+                    f'Click {label}',
+                    f'click-{label}@recipient.test',
+                    {'track_clicks': True},
+                    channel_type='CONDITION_CLICK',
+                )
+                campaign_o, open_cl, open_step = self._create_tracking_campaign_lead(
+                    f'Open {label}',
+                    f'open-{label}@recipient.test',
+                    {'track_opens': True},
+                    channel_type='CONDITION_OPEN',
+                )
+                for camp, cl in ((campaign_c, click_cl), (campaign_o, open_cl)):
+                    camp.status = camp_status
+                    camp.save(update_fields=['status'])
+                    cl.status = clead_status
+                    cl.save(update_fields=['status'])
+                    if unsub:
+                        cl.lead.global_unsubscribe = True
+                        cl.lead.save(update_fields=['global_unsubscribe'])
+
+                dest = f'https://example.test/{label}'
+                click_token = generate_click_token(click_cl.id, click_step.id, dest)
+                open_token = generate_open_token(open_cl.id, open_step.id)
+
+                with patch('campaigns.tasks._execute_condition_click_step') as click_cond, patch(
+                    'campaigns.tasks._execute_condition_open_step'
+                ) as open_cond:
+                    r_click = self.client.get('/api/v1/clicks/track/', {'t': click_token, 'dest': dest})
+                    r_open = self.client.get('/api/v1/opens/track/', {'t': open_token})
+                    r_wh_click = self._post_webhook({'event': 'click', 'email': f'click-{label}@recipient.test'})
+                    r_wh_open = self._post_webhook({'event': 'open', 'email': f'open-{label}@recipient.test'})
+
+                self.assertEqual(r_click.status_code, status.HTTP_302_FOUND)
+                self.assertEqual(r_click['Location'], dest)
+                self.assertEqual(r_open.status_code, status.HTTP_200_OK)
+                self.assertEqual(r_wh_click.status_code, status.HTTP_200_OK)
+                self.assertEqual(r_wh_open.status_code, status.HTTP_200_OK)
+                click_cond.assert_not_called()
+                open_cond.assert_not_called()
+                click_cl.refresh_from_db()
+                open_cl.refresh_from_db()
+                self.assertEqual(click_cl.status, clead_status)
+                self.assertEqual(open_cl.status, clead_status)
+                self.assertEqual(click_cl.current_step_id, click_step.id)
+                self.assertEqual(open_cl.current_step_id, open_step.id)
 
     def _make_campaign(self, status='ACTIVE', last_sent_days_ago=None, created_days_ago=0):
         campaign = Campaign.objects.create(
@@ -2342,6 +2400,171 @@ class CampaignWorkflowTests(APITestCase):
         self.assertEqual(campaign_lead.current_step_id, next_step.id)
         self.assertGreater(campaign_lead.next_execution_time, timezone.now())
         self.assertIsNotNone(campaign_lead.last_replied_at)
+
+    def _create_nested_condition_campaign(self, *, include_trunk=False, include_b_no=False):
+        raw_steps = [
+            {'type': 'CONDITION_OPEN', 'condition_time': '1 day'},
+            {
+                'type': 'CONDITION_CLICK',
+                'condition_time': '1 day',
+                'condition_branch': 'yes',
+                'condition_parent_index': 0,
+            },
+            {
+                'type': 'EMAIL',
+                'subject': 'B Yes email',
+                'body': 'yes',
+                'condition_branch': 'yes',
+                'condition_parent_index': 1,
+            },
+        ]
+        if include_b_no:
+            raw_steps.append({
+                'type': 'EMAIL',
+                'subject': 'B No email',
+                'body': 'b-no',
+                'condition_branch': 'no',
+                'condition_parent_index': 1,
+            })
+        raw_steps.append({
+            'type': 'EMAIL',
+            'subject': 'A No email',
+            'body': 'a-no',
+            'condition_branch': 'no',
+            'condition_parent_index': 0,
+        })
+        if include_trunk:
+            raw_steps.append({'type': 'WAIT', 'delay_value': 15, 'delay_unit': 'minutes'})
+
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Nested condition campaign',
+            status='ACTIVE',
+            settings={'steps': raw_steps},
+        )
+        steps = []
+        for idx, raw in enumerate(raw_steps):
+            steps.append(SequenceStep.objects.create(
+                organization=self.organization,
+                campaign=campaign,
+                step_order=idx + 1,
+                channel_type=raw['type'],
+                delay_minutes=15 if raw['type'] == 'WAIT' else 0,
+                template_subject=raw.get('subject', ''),
+                template_body=raw.get('body', ''),
+            ))
+        return campaign, steps
+
+    def test_nested_yes_branch_finishes_without_activating_outer_no_branch(self):
+        campaign, steps = self._create_nested_condition_campaign(include_trunk=False)
+        e_step = steps[2]
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='nested-finish@acme.test',
+        )
+        clead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=e_step,
+            status='ACTIVE',
+        )
+
+        _advance_to_next_step(clead, e_step, now=timezone.now())
+
+        clead.refresh_from_db()
+        self.assertEqual(clead.status, 'FINISHED')
+        self.assertIsNone(clead.current_step_id)
+
+    def test_nested_yes_and_no_branches_skip_outer_no_and_reach_trunk_step(self):
+        campaign, steps = self._create_nested_condition_campaign(
+            include_trunk=True,
+            include_b_no=True,
+        )
+        e_step = steps[2]
+        b_no_step = steps[3]
+        trunk_step = steps[5]
+
+        for label, completed_step in (('yes', e_step), ('b-no', b_no_step)):
+            lead = Lead.objects.create(
+                organization=self.organization,
+                email=f'nested-{label}@acme.test',
+            )
+            clead = CampaignLead.objects.create(
+                organization=self.organization,
+                campaign=campaign,
+                lead=lead,
+                current_step=completed_step,
+                status='ACTIVE',
+            )
+
+            _advance_to_next_step(clead, completed_step, now=timezone.now())
+
+            clead.refresh_from_db()
+            self.assertEqual(clead.status, 'ACTIVE')
+            self.assertEqual(clead.current_step_id, trunk_step.id)
+
+    def test_advance_to_next_step_guards_against_cyclic_branch_parents(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Cyclic branch campaign',
+            status='ACTIVE',
+            settings={
+                'steps': [
+                    {
+                        'type': 'CONDITION_OPEN',
+                        'condition_branch': 'yes',
+                        'condition_parent_index': 1,
+                    },
+                    {
+                        'type': 'EMAIL',
+                        'subject': 'Cycle step',
+                        'body': 'body',
+                        'condition_branch': 'yes',
+                        'condition_parent_index': 0,
+                    },
+                    {'type': 'WAIT', 'delay_value': 5, 'delay_unit': 'minutes'},
+                ],
+            },
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='CONDITION_OPEN',
+            delay_minutes=0,
+        )
+        completed_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=2,
+            channel_type='EMAIL',
+            delay_minutes=0,
+        )
+        wait_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=3,
+            channel_type='WAIT',
+            delay_minutes=5,
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='cyclic-branch@acme.test',
+        )
+        clead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=completed_step,
+            status='ACTIVE',
+        )
+
+        _advance_to_next_step(clead, completed_step, now=timezone.now())
+
+        clead.refresh_from_db()
+        self.assertEqual(clead.status, 'ACTIVE')
+        self.assertEqual(clead.current_step_id, wait_step.id)
 
 
     @override_settings(ENABLE_AUTO_REPLY_DETECTION=True)
@@ -4201,6 +4424,8 @@ class DashboardAnalyticsTimeSeriesTests(APITestCase):
             status=status_value,
             last_opened_at=last_opened_at,
             last_replied_at=last_replied_at,
+            # Mirrors migration 0024, which backfills REPLIED rows.
+            last_human_reply_at=last_replied_at if status_value == 'REPLIED' else None,
         )
         if created_at is not None:
             CampaignLead.objects.filter(pk=cl.pk).update(created_at=created_at)
@@ -5567,8 +5792,8 @@ class MailboxCredentialAndTransportSecurityTests(APITestCase):
             imap_username='',
             imap_password='',
         )
-        with patch('campaigns.mailbox_service.smtplib.SMTP') as smtp_mock, \
-             patch('campaigns.mailbox_service.imaplib.IMAP4_SSL') as imap_mock:
+        with patch('campaigns.mailbox_service._PinnedSMTP') as smtp_mock, \
+             patch('campaigns.mailbox_service._PinnedIMAP4_SSL') as imap_mock:
             with self.assertRaises(ValueError):
                 _connect_smtp(account)
             with self.assertRaises(ValueError):
@@ -5581,15 +5806,14 @@ class MailboxCredentialAndTransportSecurityTests(APITestCase):
         account.imap_host = 'rebind.example.test'
         private_addr = [(2, 1, 6, '', ('10.0.0.5', 587))]
         with patch('socket.getaddrinfo', return_value=private_addr), \
-             patch('campaigns.mailbox_service.smtplib.SMTP') as smtp_mock, \
-             patch('campaigns.mailbox_service.imaplib.IMAP4_SSL') as imap_mock:
+             patch('campaigns.mailbox_service._PinnedSMTP') as smtp_mock, \
+             patch('campaigns.mailbox_service._PinnedIMAP4_SSL') as imap_mock:
             with self.assertRaises(ValueError):
                 _connect_smtp(account)
             with self.assertRaises(ValueError):
                 _connect_imap(account)
             smtp_mock.assert_not_called()
             imap_mock.assert_not_called()
-
 
 class MailboxTlsContextTests(SimpleTestCase):
     def _account(self, **overrides):
@@ -5609,19 +5833,58 @@ class MailboxTlsContextTests(SimpleTestCase):
         }
         values.update(overrides)
         return SimpleNamespace(**values)
+    def test_mail_host_rejects_arpa_domains(self):
+        from campaigns.email_rendering import validate_public_mail_host
 
+        with patch('socket.getaddrinfo') as dns:
+            with self.assertRaises(ValueError):
+                validate_public_mail_host('example.arpa', 587)
+
+            dns.assert_not_called()
+    def test_mail_host_rejects_unicode_arpa_domains(self):
+        from campaigns.email_rendering import validate_public_mail_host
+
+        with patch('socket.getaddrinfo') as dns:
+            with self.assertRaises(ValueError):
+                validate_public_mail_host('example\u3002arpa', 587)
+
+            dns.assert_not_called()
     def assert_verified_context(self, context):
         import ssl
 
         self.assertIsInstance(context, ssl.SSLContext)
         self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(context.check_hostname)
+    def test_mail_host_rejects_mapped_loopback(self):
+        from campaigns.email_rendering import validate_public_mail_host
+
+        with patch('socket.getaddrinfo') as dns:
+            with self.assertRaises(ValueError):
+                validate_public_mail_host('::ffff:127.0.0.1', 587)
+
+            dns.assert_not_called()
+    def test_smtp_rejects_plaintext_authentication(self):
+        from campaigns.mailbox_service import _connect_smtp
+
+        account = self._account(
+            smtp_use_ssl=False,
+            smtp_use_tls=False,
+            smtp_port=587,
+        )
+        with patch('campaigns.mailbox_service.validate_public_mail_host'), \
+             patch('campaigns.mailbox_service._PinnedSMTP') as smtp:
+            with self.assertRaises(ValueError):
+                _connect_smtp(account)
+
+            smtp.assert_not_called()
 
     def test_smtp_ssl_uses_verified_context(self):
         from campaigns.mailbox_service import _connect_smtp
 
-        with patch('campaigns.mailbox_service.validate_public_mail_host'), \
-             patch('campaigns.mailbox_service.smtplib.SMTP_SSL') as smtp_ssl:
+        with patch(
+            'campaigns.mailbox_service.validate_public_mail_host',
+            return_value=('smtp.example.test', '8.8.8.8'),
+        ), patch('campaigns.mailbox_service._PinnedSMTP_SSL') as smtp_ssl:
             _connect_smtp(self._account())
 
         self.assert_verified_context(smtp_ssl.call_args.kwargs['context'])
@@ -5629,29 +5892,45 @@ class MailboxTlsContextTests(SimpleTestCase):
     def test_smtp_starttls_uses_verified_context(self):
         from campaigns.mailbox_service import _connect_smtp
 
-        account = self._account(smtp_port=587, smtp_use_ssl=False, smtp_use_tls=True)
-        with patch('campaigns.mailbox_service.validate_public_mail_host'), \
-             patch('campaigns.mailbox_service.smtplib.SMTP') as smtp:
+        account = self._account(
+            smtp_port=587,
+            smtp_use_ssl=False,
+            smtp_use_tls=True,
+        )
+
+        with patch(
+            'campaigns.mailbox_service.validate_public_mail_host',
+            return_value=('smtp.example.test', '8.8.8.8'),
+        ), patch('campaigns.mailbox_service._PinnedSMTP') as smtp:
             _connect_smtp(account)
 
         client = smtp.return_value
-        self.assert_verified_context(client.starttls.call_args.kwargs['context'])
+        self.assert_verified_context(
+            client.starttls.call_args.kwargs['context']
+        )
 
     def test_imap_ssl_uses_verified_context(self):
         from campaigns.mailbox_service import _connect_imap
 
-        with patch('campaigns.mailbox_service.validate_public_mail_host'), \
-             patch('campaigns.mailbox_service.imaplib.IMAP4_SSL') as imap_ssl:
+        with patch(
+            'campaigns.mailbox_service.validate_public_mail_host',
+            return_value=('imap.example.test', '8.8.8.8'),
+        ), patch('campaigns.mailbox_service._PinnedIMAP4_SSL') as imap_ssl:
             _connect_imap(self._account())
 
-        self.assert_verified_context(imap_ssl.call_args.kwargs['ssl_context'])
+        self.assert_verified_context(
+            imap_ssl.call_args.kwargs['ssl_context']
+        )
 
     def test_non_ssl_imap_starts_tls_before_login(self):
         from campaigns.mailbox_service import _connect_imap
 
         account = self._account(imap_port=143, imap_use_ssl=False)
-        with patch('campaigns.mailbox_service.validate_public_mail_host'), \
-             patch('campaigns.mailbox_service.imaplib.IMAP4') as imap:
+
+        with patch(
+            'campaigns.mailbox_service.validate_public_mail_host',
+            return_value=('imap.example.test', '8.8.8.8'),
+        ), patch('campaigns.mailbox_service._PinnedIMAP4') as imap:
             _connect_imap(account)
 
         client = imap.return_value
@@ -5659,14 +5938,19 @@ class MailboxTlsContextTests(SimpleTestCase):
             [call[0] for call in client.method_calls],
             ['starttls', 'login'],
         )
-        self.assert_verified_context(client.starttls.call_args.kwargs['ssl_context'])
+        self.assert_verified_context(
+            client.starttls.call_args.kwargs['ssl_context']
+        )
 
     def test_non_ssl_imap_does_not_login_when_starttls_fails(self):
         from campaigns.mailbox_service import _connect_imap
 
         account = self._account(imap_port=143, imap_use_ssl=False)
-        with patch('campaigns.mailbox_service.validate_public_mail_host'), \
-             patch('campaigns.mailbox_service.imaplib.IMAP4') as imap:
+
+        with patch(
+            'campaigns.mailbox_service.validate_public_mail_host',
+            return_value=('imap.example.test', '8.8.8.8'),
+        ), patch('campaigns.mailbox_service._PinnedIMAP4') as imap:
             client = imap.return_value
             client.starttls.side_effect = OSError('STARTTLS unavailable')
 
@@ -5675,7 +5959,107 @@ class MailboxTlsContextTests(SimpleTestCase):
 
         client.login.assert_not_called()
         client.shutdown.assert_called_once_with()
+    def test_smtp_socket_uses_pinned_ip_without_second_dns_lookup(self):
+        import socket
+        from campaigns.email_rendering import validate_public_mail_host
+        from campaigns.mailbox_service import _PinnedSMTP
 
+        public_addr = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('8.8.8.8', 587))
+        ]
+        private_addr = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 587))
+        ]
+
+        with patch(
+            'socket.getaddrinfo',
+            side_effect=[public_addr, private_addr],
+        ) as dns, patch('socket.socket') as socket_mock:
+
+            hostname, pinned_ip = validate_public_mail_host(
+                'smtp.example.test', 587
+            )
+
+            client = _PinnedSMTP.__new__(_PinnedSMTP)
+            client._pinned_ip = pinned_ip
+
+            client._get_socket(hostname, 587, 20)
+
+            dns.assert_called_once()
+            socket_mock.return_value.connect.assert_called_once_with(
+                ('8.8.8.8', 587)
+            )
+    def test_imap_socket_uses_pinned_ip_without_second_dns_lookup(self):
+        import socket
+        from campaigns.email_rendering import validate_public_mail_host
+        from campaigns.mailbox_service import _PinnedIMAP4
+
+        public_addr = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('8.8.8.8', 143))
+        ]
+        private_addr = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 143))
+        ]
+
+        with patch(
+            'socket.getaddrinfo',
+            side_effect=[public_addr, private_addr],
+        ) as dns, patch('socket.socket') as socket_mock:
+
+            hostname, pinned_ip = validate_public_mail_host(
+                'imap.example.test', 143
+            )
+
+            client = _PinnedIMAP4.__new__(_PinnedIMAP4)
+            client._pinned_ip = pinned_ip
+            client.host = hostname
+            client.port = 143
+
+            client._create_socket(20)
+
+            dns.assert_called_once()
+            socket_mock.return_value.connect.assert_called_once_with(
+                ('8.8.8.8', 143)
+            )
+    def test_smtp_ssl_preserves_tls_hostname(self):
+        from campaigns.mailbox_service import _PinnedSMTP_SSL
+
+        client = _PinnedSMTP_SSL.__new__(_PinnedSMTP_SSL)
+        client._pinned_ip = '8.8.8.8'
+        client._host = 'smtp.example.test'
+        client.context = MagicMock()
+
+        with patch(
+            'campaigns.mailbox_service._create_pinned_socket'
+        ) as connect:
+            client._get_socket('smtp.example.test', 465, 20)
+
+            connect.assert_called_once_with('8.8.8.8', 465, 20)
+
+            client.context.wrap_socket.assert_called_once_with(
+                connect.return_value,
+                server_hostname='smtp.example.test',
+            )
+    def test_imap_ssl_preserves_tls_hostname(self):
+        from campaigns.mailbox_service import _PinnedIMAP4_SSL
+
+        client = _PinnedIMAP4_SSL.__new__(_PinnedIMAP4_SSL)
+        client._pinned_ip = '8.8.8.8'
+        client.host = 'imap.example.test'
+        client.port = 993
+        client.ssl_context = MagicMock()
+
+        with patch(
+            'campaigns.mailbox_service._create_pinned_socket'
+        ) as connect:
+            client._create_socket(20)
+
+            connect.assert_called_once_with('8.8.8.8', 993, 20)
+
+            client.ssl_context.wrap_socket.assert_called_once_with(
+                connect.return_value,
+                server_hostname='imap.example.test',
+            )
 
 class SendEmailStepClaimLockRaceTests(APITestCase):
     """Regression tests for LO-231 (#962): explicit sending claim lease vs overlapping scheduler ticks."""

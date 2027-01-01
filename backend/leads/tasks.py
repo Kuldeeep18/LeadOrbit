@@ -1,3 +1,4 @@
+import csv
 import idna
 import ipaddress
 import json
@@ -44,14 +45,28 @@ def _sanitize_error_text(value, max_length):
     return f'{text[:max_length - 3]}...'
 
 
-def _append_import_error(error_log, row_number, email, error_message):
-    if len(error_log) >= MAX_IMPORT_ERROR_LOG:
-        return False
+def _append_import_error(error_log, row_number, email, error_message, preserve=False):
     entry = {
         'row': row_number,
         'email': _sanitize_error_text(email, MAX_IMPORT_ERROR_EMAIL_LEN),
         'error': _sanitize_error_text(error_message, MAX_IMPORT_ERROR_MSG_LEN),
     }
+    # A preserved entry (the malformed-CSV error) must be recorded even
+    # when earlier row errors already filled the log: drop the oldest
+    # retained entries until both caps admit it, instead of silently
+    # losing the reason the import stopped.
+    while error_log and (
+        len(error_log) >= MAX_IMPORT_ERROR_LOG
+        or len(
+            json.dumps([*error_log, entry], separators=(',', ':')).encode('utf-8')
+        )
+        > MAX_IMPORT_ERROR_LOG_BYTES
+    ):
+        if not preserve:
+            return False
+        error_log.pop(0)
+    if len(error_log) >= MAX_IMPORT_ERROR_LOG:
+        return False
     serialized_size = len(
         json.dumps([*error_log, entry], separators=(',', ':')).encode('utf-8')
     )
@@ -185,6 +200,47 @@ def _mapped_rows(file_contents, fields):
         yield normalized, custom_variables
 
 
+def _contains_nul(value):
+    if isinstance(value, str):
+        return '\x00' in value
+    if isinstance(value, dict):
+        return any(
+            _contains_nul(key) or _contains_nul(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_contains_nul(item) for item in value)
+    return False
+
+
+def _iter_import_rows(rows):
+    """Yield import rows, converting a mid-file csv.Error into a sentinel.
+
+    CSV parsing is lazy, so malformed bytes can surface only while iterating.
+    Yielding ``(None, error)`` lets the caller record the failure and still
+    persist the import job counters instead of aborting the task.
+    """
+    iterator = iter(rows)
+    while True:
+        try:
+            row = next(iterator)
+            # Python's csv module accepts NUL bytes in text input, but they
+            # indicate malformed CSV data and must not reach lead records.
+            if _contains_nul(row):
+                # The parser already returned this row, so its boundaries
+                # are known: reject just this row and keep importing the
+                # rows after it. Only an actual csv.Error stops iteration,
+                # because parser recovery is not guaranteed there.
+                yield None, (csv.Error('line contains NUL'), False)
+                continue
+            yield row
+        except StopIteration:
+            return
+        except csv.Error as exc:
+            yield None, (exc, True)
+            return
+
+
 @shared_task
 def import_leads_from_csv(file_contents, organization_id, job_id=None, column_mapping=None):
     try:
@@ -199,21 +255,27 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None, column_ma
         except (LeadImportJob.DoesNotExist, ValidationError, ValueError):
             logger.warning("Lead import job %s was not found for organization %s", job_id, organization_id)
 
-    if column_mapping is None:
-        reader = read_csv(file_contents, as_dict=True)
-        email_headers = {normalize_header(alias) for alias in STANDARD_FIELD_ALIASES['email']}
-        has_email_header = any(normalize_header(header) in email_headers for header in (reader.fieldnames or []))
-        rows = ((_normalize_row(row), _extract_custom_variables(row)) for row in reader)
-    else:
-        has_email_header = 'email' in column_mapping
-        rows = _mapped_rows(file_contents, column_mapping)
-
     leads_created = 0
     leads_updated = 0
     failed_count = 0
     error_log = []
     total_rows = 0
     seen_emails = set()
+    csv_error = None
+    try:
+        if column_mapping is None:
+            reader = read_csv(file_contents, as_dict=True)
+            email_headers = {normalize_header(alias) for alias in STANDARD_FIELD_ALIASES['email']}
+            has_email_header = any(normalize_header(header) in email_headers for header in (reader.fieldnames or []))
+            rows = ((_normalize_row(row), _extract_custom_variables(row)) for row in reader)
+        else:
+            has_email_header = 'email' in column_mapping
+            rows = _mapped_rows(file_contents, column_mapping)
+    except csv.Error as exc:
+        csv_error = exc
+        has_email_header = True
+        rows = ()
+
     blocked_domains = {
         _canonical_domain(domain)
         for domain in BlockedDomain.objects.all_tenants().filter(organization=org)
@@ -233,8 +295,41 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None, column_ma
         logger.info(summary)
         return summary
 
-    for row_number, (normalized_row, custom_variables) in enumerate(rows, start=2):
+    if csv_error is not None:
+        total_rows = 1
+        failed_count = 1
+        _append_import_error(
+            error_log, 1, '', f'Malformed CSV: {csv_error}', preserve=True
+        )
+        logger.warning(
+            "Malformed CSV in lead import for organization %s: %s",
+            org.id,
+            csv_error,
+        )
+
+    for row_number, (normalized_row, custom_variables) in enumerate(
+        _iter_import_rows(rows), start=2
+    ):
         total_rows += 1
+        if normalized_row is None:
+            failed_count += 1
+            csv_exc, is_terminal = custom_variables
+            # Only the terminal csv.Error is preserved in a full error
+            # log; a rejected NUL row follows the normal cap so it cannot
+            # evict earlier validation errors.
+            _append_import_error(
+                error_log,
+                row_number,
+                '',
+                f'Malformed CSV: {csv_exc}',
+                preserve=is_terminal,
+            )
+            logger.warning(
+                "Malformed CSV in lead import for organization %s: %s",
+                org.id,
+                csv_exc,
+            )
+            continue
 
         email = _get_field(normalized_row, *STANDARD_FIELD_ALIASES['email'])
         if not email:

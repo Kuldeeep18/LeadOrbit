@@ -328,10 +328,20 @@
             width: 18px;
             height: 2px;
             background: #334155;
+            flex-shrink: 0;
+        }
+
+        .sequence-flow-wrapper.horizontal .branch-column .connector-line {
+            width: 24px;
         }
 
         .sequence-flow-wrapper.horizontal .branch-label {
             margin-bottom: 0;
+            flex-shrink: 0;
+        }
+
+        .branch-column .add-btn {
+            flex-shrink: 0;
         }
 
         /* Vertical Layout (Top to Bottom) */
@@ -360,6 +370,7 @@
 
         .sequence-flow-wrapper.vertical .branch-container {
             display: flex;
+            align-items: flex-start;
             gap: 80px;
             position: relative;
         }
@@ -380,6 +391,10 @@
             flex-direction: column;
             align-items: center;
             min-width: 140px;
+        }
+
+        .sequence-flow-wrapper.vertical .branch-column .connector-line {
+            height: 20px;
         }
 
         /* ── Flow Nodes (n8n Style Cards) ── */
@@ -1627,6 +1642,138 @@ async function copyCampaignId() {
             return { type: 'CALL', description, delay_minutes: 0 };
         }
 
+        function isConditionStep(step) {
+            return Boolean(step && typeof step.type === 'string' && step.type.startsWith('CONDITION_'));
+        }
+
+        function getValidBranchParentIndex(stepList, stepIndex) {
+            const step = stepList[stepIndex];
+            if (!step) return null;
+            if (step.condition_branch !== 'yes' && step.condition_branch !== 'no') return null;
+            const parentIdx = step.condition_parent_index;
+            if (!Number.isInteger(parentIdx) || parentIdx < 0 || parentIdx >= stepList.length) return null;
+            if (parentIdx === stepIndex || !isConditionStep(stepList[parentIdx])) return null;
+
+            const visited = new Set([stepIndex]);
+            let cursor = parentIdx;
+            while (cursor !== null) {
+                if (visited.has(cursor)) return null;
+                visited.add(cursor);
+                const ancestor = stepList[cursor];
+                if (!ancestor || (ancestor.condition_branch !== 'yes' && ancestor.condition_branch !== 'no')) {
+                    break;
+                }
+                const nextParent = ancestor.condition_parent_index;
+                if (!Number.isInteger(nextParent) || nextParent < 0 || nextParent >= stepList.length) {
+                    break;
+                }
+                if (!isConditionStep(stepList[nextParent])) break;
+                cursor = nextParent;
+            }
+            return parentIdx;
+        }
+
+        function getSubtreeEndIndex(stepIndex, visited = new Set()) {
+            if (visited.has(stepIndex) || stepIndex < 0 || stepIndex >= steps.length) {
+                return stepIndex + 1;
+            }
+            visited.add(stepIndex);
+            let endIndex = stepIndex + 1;
+            steps.forEach((_, idx) => {
+                if (getValidBranchParentIndex(steps, idx) === stepIndex) {
+                    const childEnd = getSubtreeEndIndex(idx, visited);
+                    if (childEnd > endIndex) endIndex = childEnd;
+                }
+            });
+            return endIndex;
+        }
+
+        function getBranchInsertIndex(parentIndex, branch) {
+            const yesChildren = [];
+            const noChildren = [];
+            steps.forEach((step, idx) => {
+                if (getValidBranchParentIndex(steps, idx) !== parentIndex) return;
+                if (step.condition_branch === 'yes') yesChildren.push(idx);
+                else if (step.condition_branch === 'no') noChildren.push(idx);
+            });
+
+            if (branch === 'yes') {
+                return yesChildren.length > 0
+                    ? getSubtreeEndIndex(yesChildren[yesChildren.length - 1])
+                    : parentIndex + 1;
+            }
+            if (noChildren.length > 0) {
+                return getSubtreeEndIndex(noChildren[noChildren.length - 1]);
+            }
+            return yesChildren.length > 0
+                ? getSubtreeEndIndex(yesChildren[yesChildren.length - 1])
+                : parentIndex + 1;
+        }
+
+        // Keep branch steps grouped contiguously under their parent condition in
+        // Yes-then-No order and realign condition_parent_index to final indexes.
+        function normalizeStepBranches(trackedStep = null) {
+            const selectedStep = trackedStep ?? (selectedNodeIndex !== null ? steps[selectedNodeIndex] : null);
+            const parentLinkByStep = new Map();
+            const childrenByParent = new Map();
+
+            steps.forEach((step, idx) => {
+                const parentIdx = getValidBranchParentIndex(steps, idx);
+                if (parentIdx === null) {
+                    delete step.condition_branch;
+                    delete step.condition_parent_index;
+                    return;
+                }
+                const parentStep = steps[parentIdx];
+                const branch = step.condition_branch;
+                parentLinkByStep.set(step, { parent: parentStep, branch });
+                if (!childrenByParent.has(parentStep)) {
+                    childrenByParent.set(parentStep, { yes: [], no: [] });
+                }
+                childrenByParent.get(parentStep)[branch].push(step);
+            });
+
+            const ordered = [];
+            const emitted = new Set();
+
+            const emitStep = (step) => {
+                if (emitted.has(step)) return;
+                emitted.add(step);
+                ordered.push(step);
+                if (isConditionStep(step) && childrenByParent.has(step)) {
+                    const groups = childrenByParent.get(step);
+                    groups.yes.forEach(emitStep);
+                    groups.no.forEach(emitStep);
+                }
+            };
+
+            steps.forEach(step => {
+                if (!parentLinkByStep.has(step)) emitStep(step);
+            });
+            steps.forEach(emitStep);
+
+            const indexByStep = new Map();
+            ordered.forEach((step, idx) => indexByStep.set(step, idx));
+
+            ordered.forEach(step => {
+                const link = parentLinkByStep.get(step);
+                if (!link) return;
+                const parentIdx = indexByStep.get(link.parent);
+                if (Number.isInteger(parentIdx)) {
+                    step.condition_parent_index = parentIdx;
+                    step.condition_branch = link.branch;
+                } else {
+                    delete step.condition_branch;
+                    delete step.condition_parent_index;
+                }
+            });
+
+            steps = ordered;
+            selectedNodeIndex = selectedStep && indexByStep.has(selectedStep)
+                ? indexByStep.get(selectedStep)
+                : null;
+        }
+
         // Branch steps point at their condition by array index, so keep those
         // indexes in sync when steps are inserted or removed above the condition.
         function shiftBranchParents(fromIndex, delta) {
@@ -1998,9 +2145,9 @@ async function copyCampaignId() {
                 steps = generatedSteps;
                 selectedNodeIndex = steps.length > 0 ? 0 : null;
             } else {
-                const insertAt = steps.length;
+                const firstInserted = generatedSteps[0] || null;
                 steps = [...steps, ...generatedSteps];
-                selectedNodeIndex = insertAt;
+                normalizeStepBranches(firstInserted);
             }
 
             renderCanvas();
@@ -2186,6 +2333,7 @@ ${rows || `
 
         async function persistCampaign() {
             if (campaignLoadBlocked) throw new Error('Existing campaign could not be loaded. Reload before saving.');
+            normalizeStepBranches();
             const name = document.getElementById('campaign-name').value;
             // const settings = { steps: steps.map((s, i) => ({ ...s, id: s.id ?? null, step_order: i + 1 })) };
             const settings = {
@@ -2382,24 +2530,89 @@ return data;
                 </div>
             </div>`;
 
-            steps.forEach((step, i) => {
-                // Connector + add button
-                html += `<div class="connector">
-                    <div class="connector-line"></div>
-                    <button class="add-btn" data-insert="${i}" title="Add step here">
-                        <i class="bi bi-plus"></i>
-                    </button>
-                    <div class="connector-line"></div>
-                </div>`;
+            const renderRegularStepCard = (step, index) => {
+                const info = Object.hasOwn(ICONS, step.type) ? ICONS[step.type] : ICONS.EMAIL;
+                let delayText = '';
+                if (step.type === 'WAIT') {
+                    delayText = `Wait ${step.delay_value || 1} ${step.delay_unit || 'day(s)'}`;
+                }
+                let meta = step.type === 'EMAIL'
+                    ? String(step.subject || '').substring(0, 40)
+                    : (step.type === 'WAIT' ? delayText : info.meta);
 
-                if (step.type.startsWith('CONDITION_')) {
-                    // Condition node with branching
+                if (step.type === 'LINKEDIN') {
+                    const action = String(step.action || 'CONNECT');
+                    const detail = summarizeText(step.description || '', 36);
+                    meta = detail ? `${action}: ${detail}` : `LinkedIn ${action.toLowerCase()} action`;
+                }
+
+                if (step.type === 'MANUAL') {
+                    meta = step.description ? summarizeText(step.description, 42) : 'Manual follow-up task';
+                }
+
+                if (step.type === 'SMS') {
+                    meta = step.body ? summarizeText(step.body, 42) : 'Text message to lead';
+                }
+
+                if (step.type === 'CALL') {
+                    meta = step.description ? summarizeText(step.description, 42) : 'Phone call to lead';
+                }
+
+                const branchMeta = step.condition_branch === 'yes'
+                    ? '<span class="badge rounded-pill text-bg-success me-1">Yes path</span>'
+                    : (step.condition_branch === 'no'
+                        ? '<span class="badge rounded-pill text-bg-danger me-1">No path</span>'
+                        : '');
+
+                return `<div class="flow-node ${selectedNodeIndex === index ? 'selected' : ''}" data-index="${index}">
+                    <div class="node-port input-port"></div>
+                    <div class="node-port output-port"></div>
+                    <div class="d-flex align-items-center gap-3">
+                        <div class="node-icon ${info.cls}"><i class="bi ${info.icon}"></i></div>
+                        <div class="flex-grow-1">
+                            <div class="node-label">${info.label}</div>
+                            <div class="node-meta">${branchMeta}${step.type === 'EMAIL' && !meta ? '<span class="node-error">Content required</span>' : escapeHtml(meta)}</div>
+                        </div>
+                        <button class="btn btn-sm text-secondary p-0 ms-1" data-delete="${index}" title="Delete step"><i class="bi bi-x-lg"></i></button>
+                    </div>
+                </div>`;
+            };
+
+            const renderStepNode = (step, index, renderedSet) => {
+                if (renderedSet.has(index)) return '';
+                renderedSet.add(index);
+
+                if (isConditionStep(step)) {
                     const info = Object.hasOwn(ICONS, step.type) ? ICONS[step.type] : ICONS.EMAIL;
                     const condLabel = step.type === 'CONDITION_OPEN' ? 'Opened email' :
                         step.type === 'CONDITION_REPLY' ? 'Replied to email' : 'Clicked link';
                     const timeLabel = step.condition_time || '1 day';
 
-                    html += `<div class="flow-node ${selectedNodeIndex === i ? 'selected' : ''}" data-index="${i}">
+                    const yesChildren = [];
+                    const noChildren = [];
+                    steps.forEach((candidate, candidateIdx) => {
+                        if (getValidBranchParentIndex(steps, candidateIdx) !== index) return;
+                        if (candidate.condition_branch === 'yes') yesChildren.push(candidateIdx);
+                        else if (candidate.condition_branch === 'no') noChildren.push(candidateIdx);
+                    });
+
+                    const renderBranchColumn = (branch, childIndices) => {
+                        const label = branch === 'yes' ? 'Yes' : 'No';
+                        let colHtml = `<div class="branch-column" data-parent-index="${index}" data-branch-column="${branch}">
+                            <div class="branch-label ${branch}">${label}</div>`;
+                        childIndices.forEach(childIdx => {
+                            colHtml += `<div class="connector"><div class="connector-line"></div></div>`;
+                            colHtml += renderStepNode(steps[childIdx], childIdx, renderedSet);
+                        });
+                        if (childIndices.length > 0) {
+                            colHtml += `<div class="connector"><div class="connector-line"></div></div>`;
+                        }
+                        colHtml += `<button class="add-btn" data-branch-parent="${index}" data-branch="${branch}" title="Add step to ${label} branch"><i class="bi bi-plus"></i></button>
+                        </div>`;
+                        return colHtml;
+                    };
+
+                    return `<div class="flow-node ${selectedNodeIndex === index ? 'selected' : ''}" data-index="${index}">
                         <div class="node-port input-port"></div>
                         <div class="node-port output-port"></div>
                         <div class="d-flex align-items-center gap-3">
@@ -2408,70 +2621,31 @@ return data;
                                 <div class="node-label">${condLabel} within ${escapeHtml(timeLabel)}</div>
                                 ${conditionTrackingWarningHtml(step.type)}
                             </div>
-                            <button class="btn btn-sm text-secondary p-0 ms-1" data-delete="${i}" title="Delete step"><i class="bi bi-x-lg"></i></button>
+                            <button class="btn btn-sm text-secondary p-0 ms-1" data-delete="${index}" title="Delete step"><i class="bi bi-x-lg"></i></button>
                         </div>
-                    </div>`;
-
-                    // Yes/No branches
-                    html += `<div class="connector"><div class="connector-line"></div></div>`;
-                    html += `<div class="branch-container">
-                        <div class="branch-column">
-                            <div class="branch-label yes">Yes</div>
-                            <button class="add-btn" data-branch-parent="${i}" data-branch="yes"><i class="bi bi-plus"></i></button>
-                        </div>
-                        <div class="branch-column">
-                            <div class="branch-label no">No</div>
-                            <button class="add-btn" data-branch-parent="${i}" data-branch="no"><i class="bi bi-plus"></i></button>
-                        </div>
-                    </div>`;
-                } else {
-                    // Regular node
-                    const info = Object.hasOwn(ICONS, step.type) ? ICONS[step.type] : ICONS.EMAIL;
-                    let delayText = '';
-                    if (step.type === 'WAIT') {
-                        delayText = `Wait ${step.delay_value || 1} ${step.delay_unit || 'day(s)'}`;
-                    }
-                    let meta = step.type === 'EMAIL'
-                        ? String(step.subject || '').substring(0, 40)
-                        : (step.type === 'WAIT' ? delayText : info.meta);
-
-                    if (step.type === 'LINKEDIN') {
-                        const action = String(step.action || 'CONNECT');
-                        const detail = summarizeText(step.description || '', 36);
-                        meta = detail ? `${action}: ${detail}` : `LinkedIn ${action.toLowerCase()} action`;
-                    }
-
-                    if (step.type === 'MANUAL') {
-                        meta = step.description ? summarizeText(step.description, 42) : 'Manual follow-up task';
-                    }
-
-                    if (step.type === 'SMS') {
-                        meta = step.body ? summarizeText(step.body, 42) : 'Text message to lead';
-                    }
-
-                    if (step.type === 'CALL') {
-                        meta = step.description ? summarizeText(step.description, 42) : 'Phone call to lead';
-                    }
-
-                    const branchMeta = step.condition_branch === 'yes'
-                        ? '<span class="badge rounded-pill text-bg-success me-1">Yes path</span>'
-                        : (step.condition_branch === 'no'
-                            ? '<span class="badge rounded-pill text-bg-danger me-1">No path</span>'
-                            : '');
-
-                    html += `<div class="flow-node ${selectedNodeIndex === i ? 'selected' : ''}" data-index="${i}">
-                        <div class="node-port input-port"></div>
-                        <div class="node-port output-port"></div>
-                        <div class="d-flex align-items-center gap-3">
-                            <div class="node-icon ${info.cls}"><i class="bi ${info.icon}"></i></div>
-                            <div class="flex-grow-1">
-                                <div class="node-label">${info.label}</div>
-                                <div class="node-meta">${branchMeta}${step.type === 'EMAIL' && !meta ? '<span class="node-error">Content required</span>' : escapeHtml(meta)}</div>
-                            </div>
-                            <button class="btn btn-sm text-secondary p-0 ms-1" data-delete="${i}" title="Delete step"><i class="bi bi-x-lg"></i></button>
-                        </div>
+                    </div>
+                    <div class="connector"><div class="connector-line"></div></div>
+                    <div class="branch-container" data-condition-index="${index}">
+                        ${renderBranchColumn('yes', yesChildren)}
+                        ${renderBranchColumn('no', noChildren)}
                     </div>`;
                 }
+
+                return renderRegularStepCard(step, index);
+            };
+
+            const renderedSet = new Set();
+            steps.forEach((step, i) => {
+                if (getValidBranchParentIndex(steps, i) !== null) return;
+                // Connector + add button
+                html += `<div class="connector">
+                    <div class="connector-line"></div>
+                    <button class="add-btn" data-insert="${i}" title="Add step here">
+                        <i class="bi bi-plus"></i>
+                    </button>
+                    <div class="connector-line"></div>
+                </div>`;
+                html += renderStepNode(step, i, renderedSet);
             });
 
             // Final add button
@@ -2565,7 +2739,7 @@ return data;
                 btn.addEventListener('click', () => {
                     const parentIndex = parseInt(btn.dataset.branchParent);
                     const branch = btn.dataset.branch;
-                    addInsertIndex = parentIndex + 1;
+                    addInsertIndex = getBranchInsertIndex(parentIndex, branch);
                     addBranchTarget = { parentIndex, branch };
                     document.querySelectorAll('.picker-tabs .ptab').forEach(t => {
                         t.classList.remove('active');
@@ -2584,17 +2758,30 @@ return data;
                     e.stopPropagation();
                     const idx = parseInt(btn.dataset.delete);
                     if (await confirmAction('Delete this step?', 'Delete')) {
+                        const deletedStep = steps[idx];
+                        const deletedParentIdx = getValidBranchParentIndex(steps, idx);
+                        const deletedBranch = deletedParentIdx !== null ? deletedStep.condition_branch : null;
+                        const selectedStepRef = (selectedNodeIndex !== null && selectedNodeIndex !== idx)
+                            ? steps[selectedNodeIndex]
+                            : null;
+
                         steps.splice(idx, 1);
-                        // Branch steps of a deleted condition become regular steps.
+                        // Promote branch children of a deleted condition into its outer
+                        // branch if nested, or onto the main trunk otherwise.
                         steps.forEach(s => {
                             if (s.condition_parent_index === idx) {
-                                delete s.condition_branch;
-                                delete s.condition_parent_index;
+                                if (deletedParentIdx !== null) {
+                                    s.condition_branch = deletedBranch;
+                                    s.condition_parent_index = deletedParentIdx;
+                                } else {
+                                    delete s.condition_branch;
+                                    delete s.condition_parent_index;
+                                }
                             }
                         });
                         shiftBranchParents(idx + 1, -1);
-                        if (selectedNodeIndex === idx) selectedNodeIndex = null;
-                        else if (selectedNodeIndex > idx) selectedNodeIndex--;
+                        selectedNodeIndex = null;
+                        normalizeStepBranches(selectedStepRef);
                         renderCanvas();
                         renderEditor();
                     }
@@ -3007,13 +3194,16 @@ return data;
 
                 shiftBranchParents(addInsertIndex, 1);
                 steps.splice(addInsertIndex, 0, newStep);
-                selectedNodeIndex = addInsertIndex;
+                normalizeStepBranches(newStep);
                 addBranchTarget = null;
                 stepPicker.close();
                 renderCanvas();
                 renderEditor();
                 const input = document.querySelector('#editor-content input, #editor-content select, #editor-content textarea');
-                restoreFocus(input, () => document.querySelector(`[data-insert="${selectedNodeIndex + 1}"]`));
+                restoreFocus(input, () => (
+                    document.querySelector(`[data-insert="${selectedNodeIndex + 1}"]`)
+                    || document.querySelector(`.flow-node[data-index="${selectedNodeIndex}"]`)
+                ));
             });
         });
 
@@ -3286,6 +3476,7 @@ document.getElementById('campaign-name').value = data.name;
                         // Restore steps from settings
                         if (Array.isArray(data.settings?.steps)) {
                             steps = data.settings.steps.map((step, index) => ({ ...step, id: savedSequenceSteps.find(saved => saved.step_order === index + 1)?.id ?? null }));
+                            normalizeStepBranches();
                         } else if (Array.isArray(data.steps)) {
                             steps = data.steps.map(saved => ({
                                 id: saved.id,

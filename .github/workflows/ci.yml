@@ -59,7 +59,10 @@ jobs:
 
       - name: Check frontend JavaScript syntax
         run: |
-          for file in frontend/*.js; do
+          for file in frontend/*.js frontend/*.mjs frontend/tests/*.js; do
             echo "Checking $file"
             node --check "$file"
           done
+
+      - name: Run frontend unit tests
+        run: npm --prefix frontend run test:unit
