@@ -143,6 +143,10 @@
             font-weight: 500;
             color: #94a3b8;
             transition: all .15s;
+            background: transparent;
+            border: 0;
+            font-family: inherit;
+            line-height: inherit;
         }
 
         .tab-pills .tab.active {
@@ -519,6 +523,30 @@
             font-weight: 500;
         }
 
+        .flow-node .node-select {
+            flex: 1 1 auto;
+            min-width: 0;
+            padding: 0;
+            border: 0;
+            background: transparent;
+            color: inherit;
+            font: inherit;
+            text-align: left;
+        }
+
+        .flow-node .node-select .node-label,
+        .flow-node .node-select .node-meta {
+            display: block;
+        }
+
+        .tab-pills .tab:focus-visible,
+        .flow-node .node-select:focus-visible,
+        .add-btn:focus-visible,
+        .merge-tag:focus-visible {
+            outline: 2px solid var(--focus-ring, #60a5fa);
+            outline-offset: 2px;
+        }
+
         /* ── Connectors & Add Buttons (n8n style) ──── */
         .add-btn {
             width: 26px;
@@ -818,6 +846,8 @@
             font-weight: 500;
             transition: all .1s;
             border: 1px solid rgba(59, 130, 246, 0.3);
+            font-family: inherit;
+            line-height: inherit;
         }
 
         .merge-tag:hover {
@@ -1087,7 +1117,7 @@
     <!-- ─── Top Bar ─────────────────────────── -->
     <div class="top-bar">
         <div class="d-flex align-items-center gap-3">
-            <a href="/campaigns.html" style="color:#64748b; text-decoration:none; font-size:1.2rem;"><i
+            <a href="/campaigns.html" aria-label="Back to campaigns" style="color:#64748b; text-decoration:none; font-size:1.2rem;"><i
                     class="bi bi-x-lg" aria-hidden="true"></i></a>
             <i class="bi bi-diagram-3" style="color:#94a3b8;" aria-hidden="true"></i>
        <input type="text" class="campaign-name" id="campaign-name" value="New Campaign" aria-label="Campaign name">
@@ -1107,16 +1137,16 @@
     </button>
 </div>
 
-<button class="status-toggle off" id="status-toggle" data-bs-toggle="tooltip" data-bs-placement="top" title="Campaign is being prepared and has not started." aria-label="Toggle campaign status"></button>
+<button type="button" class="status-toggle off" id="status-toggle" data-bs-toggle="tooltip" data-bs-placement="top" title="Campaign is being prepared and has not started." aria-label="Toggle campaign status"></button>
             <button type="button" class="btn btn-sm p-0" style="color:#94a3b8;" id="settings-icon" aria-label="Campaign settings"><i class="bi bi-gear" aria-hidden="true"></i></button>
         </div>
         <div class="d-flex align-items-center gap-3">
-            <div class="tab-pills">
-                <div class="tab active" data-tab="sequence"><i class="bi bi-diagram-3 me-1" aria-hidden="true"></i> Sequence</div>
-                <div class="tab" data-tab="leads"><i class="bi bi-people me-1" aria-hidden="true"></i> Lead list</div>
-                <div class="tab" data-tab="launch"><i class="bi bi-rocket me-1" aria-hidden="true"></i> Launch</div>
+            <div class="tab-pills" role="tablist" aria-label="Campaign builder sections">
+                <button type="button" class="tab active" data-tab="sequence" id="builder-tab-sequence" role="tab" aria-selected="true" aria-controls="canvas"><i class="bi bi-diagram-3 me-1" aria-hidden="true"></i> Sequence</button>
+                <button type="button" class="tab" data-tab="leads" id="builder-tab-leads" role="tab" aria-selected="false" aria-controls="canvas" tabindex="-1"><i class="bi bi-people me-1" aria-hidden="true"></i> Lead list</button>
+                <button type="button" class="tab" data-tab="launch" id="builder-tab-launch" role="tab" aria-selected="false" aria-controls="canvas" tabindex="-1"><i class="bi bi-rocket me-1" aria-hidden="true"></i> Launch</button>
             </div>
-            <button class="btn btn-primary btn-sm px-3 fw-semibold" id="next-step-btn">
+            <button type="button" class="btn btn-primary btn-sm px-3 fw-semibold" id="next-step-btn">
                 Next step <i class="bi bi-chevron-right ms-1" aria-hidden="true"></i>
             </button>
         </div>
@@ -1132,7 +1162,7 @@
     <div id="campaign-save-status" role="status" aria-live="polite" aria-atomic="true" class="visually-hidden"></div>
     <div class="main-layout">
         <!-- Canvas -->
-        <div class="canvas-area" id="canvas">
+        <div class="canvas-area" id="canvas" role="tabpanel" aria-labelledby="builder-tab-sequence">
             <!-- Rendered dynamically -->
         </div>
 
@@ -2156,9 +2186,13 @@ async function copyCampaignId() {
 
         function switchTab(tabName) {
             activeTab = tabName;
-            document.querySelectorAll('.tab-pills .tab').forEach(t => t.classList.remove('active'));
-            const tabNode = document.querySelector(`.tab-pills .tab[data-tab="${tabName}"]`);
-            if (tabNode) tabNode.classList.add('active');
+            document.querySelectorAll('.tab-pills .tab').forEach(tab => {
+                const isActive = tab.dataset.tab === tabName;
+                tab.classList.toggle('active', isActive);
+                tab.setAttribute('aria-selected', String(isActive));
+                tab.tabIndex = isActive ? 0 : -1;
+            });
+            document.getElementById('canvas').setAttribute('aria-labelledby', `builder-tab-${tabName}`);
 
             if (tabName === 'sequence') {
                 document.getElementById('editor-panel').classList.remove('hidden');
@@ -2497,10 +2531,10 @@ return data;
                         <span class="template-chip"><i class="bi bi-clock-history"></i> ${template.eta}</span>
                     </div>
                     <div class="d-flex gap-2">
-                        <button class="btn btn-sm btn-primary flex-grow-1" data-template-apply="${template.key}">
+                        <button type="button" class="btn btn-sm btn-primary flex-grow-1" data-template-apply="${template.key}">
                             Use
                         </button>
-                        <button class="btn btn-sm btn-outline-secondary" data-template-append="${template.key}">
+                        <button type="button" class="btn btn-sm btn-outline-secondary" data-template-append="${template.key}">
                             Append
                         </button>
                     </div>
@@ -2569,11 +2603,12 @@ return data;
                     <div class="node-port output-port"></div>
                     <div class="d-flex align-items-center gap-3">
                         <div class="node-icon ${info.cls}"><i class="bi ${info.icon}"></i></div>
-                        <div class="flex-grow-1">
-                            <div class="node-label">${info.label}</div>
-                            <div class="node-meta">${branchMeta}${step.type === 'EMAIL' && !meta ? '<span class="node-error">Content required</span>' : escapeHtml(meta)}</div>
-                        </div>
-                        <button class="btn btn-sm text-secondary p-0 ms-1" data-delete="${index}" title="Delete step"><i class="bi bi-x-lg"></i></button>
+                        <button type="button" class="node-select" aria-pressed="${selectedNodeIndex === index}">
+                            <span class="visually-hidden">Edit step ${index + 1}:</span>
+                            <span class="node-label">${info.label}</span>
+                            <span class="node-meta">${branchMeta}${step.type === 'EMAIL' && !meta ? '<span class="node-error">Content required</span>' : escapeHtml(meta)}</span>
+                        </button>
+                        <button type="button" class="btn btn-sm text-secondary p-0 ms-1" data-delete="${index}" title="Delete step" aria-label="Delete step ${index + 1}"><i class="bi bi-x-lg" aria-hidden="true"></i></button>
                     </div>
                 </div>`;
             };
@@ -2607,7 +2642,7 @@ return data;
                         if (childIndices.length > 0) {
                             colHtml += `<div class="connector"><div class="connector-line"></div></div>`;
                         }
-                        colHtml += `<button class="add-btn" data-branch-parent="${index}" data-branch="${branch}" title="Add step to ${label} branch"><i class="bi bi-plus"></i></button>
+                        colHtml += `<button type="button" class="add-btn" data-branch-parent="${index}" data-branch="${branch}" title="Add step to ${label} branch" aria-label="Add step to ${label} branch of step ${index + 1}"><i class="bi bi-plus" aria-hidden="true"></i></button>
                         </div>`;
                         return colHtml;
                     };
@@ -2618,10 +2653,13 @@ return data;
                         <div class="d-flex align-items-center gap-3">
                             <div class="node-icon ${info.cls}"><i class="bi ${info.icon}"></i></div>
                             <div class="flex-grow-1">
-                                <div class="node-label">${condLabel} within ${escapeHtml(timeLabel)}</div>
+                                <button type="button" class="node-select" aria-pressed="${selectedNodeIndex === index}">
+                                    <span class="visually-hidden">Edit step ${index + 1}:</span>
+                                    <span class="node-label">${condLabel} within ${escapeHtml(timeLabel)}</span>
+                                </button>
                                 ${conditionTrackingWarningHtml(step.type)}
                             </div>
-                            <button class="btn btn-sm text-secondary p-0 ms-1" data-delete="${index}" title="Delete step"><i class="bi bi-x-lg"></i></button>
+                            <button type="button" class="btn btn-sm text-secondary p-0 ms-1" data-delete="${index}" title="Delete step" aria-label="Delete step ${index + 1}"><i class="bi bi-x-lg" aria-hidden="true"></i></button>
                         </div>
                     </div>
                     <div class="connector"><div class="connector-line"></div></div>
@@ -2640,8 +2678,8 @@ return data;
                 // Connector + add button
                 html += `<div class="connector">
                     <div class="connector-line"></div>
-                    <button class="add-btn" data-insert="${i}" title="Add step here">
-                        <i class="bi bi-plus"></i>
+                    <button type="button" class="add-btn" data-insert="${i}" title="Add step here" aria-label="Add step before step ${i + 1}">
+                        <i class="bi bi-plus" aria-hidden="true"></i>
                     </button>
                     <div class="connector-line"></div>
                 </div>`;
@@ -2651,8 +2689,8 @@ return data;
             // Final add button
             html += `<div class="connector">
                 <div class="connector-line"></div>
-                <button class="add-btn" data-insert="${steps.length}" title="Add step">
-                    <i class="bi bi-plus"></i>
+                <button type="button" class="add-btn" data-insert="${steps.length}" title="Add step" aria-label="Add step at the end">
+                    <i class="bi bi-plus" aria-hidden="true"></i>
                 </button>
                 <div class="connector-line"></div>
             </div>`;
@@ -2713,9 +2751,14 @@ return data;
             canvas.querySelectorAll('.flow-node[data-index]').forEach(node => {
                 node.addEventListener('click', (e) => {
                     if (e.target.closest('[data-delete]')) return;
+                    const fromSelectButton = e.target.closest('.node-select');
                     selectedNodeIndex = parseInt(node.dataset.index);
                     renderCanvas();
                     renderEditor();
+                    // Rendering replaces the button that was pressed, so put focus back on the new one.
+                    if (fromSelectButton) {
+                        canvas.querySelector(`.flow-node[data-index="${selectedNodeIndex}"] .node-select`)?.focus();
+                    }
                 });
             });
 
@@ -2834,7 +2877,7 @@ return data;
                 `).join('');
                 senderHtml = `
                     <div class="mb-3">
-                        <div class="ep-label">Sender for email steps</div>
+                        <label class="ep-label d-block" for="sender-account-select">Sender for email steps</label>
                         <select id="sender-account-select" class="ep-input">${options}</select>
                     </div>`;
             } else {
@@ -2862,14 +2905,14 @@ return data;
                     <div class="d-flex justify-content-between align-items-center">
                         <div class="ep-label">Content</div>
                         <div class="d-flex gap-2">
-                            <button class="btn btn-sm btn-outline-secondary" id="open-template-library-btn"><i class="bi bi-card-text me-1"></i> Templates</button>
-                            <button class="btn btn-sm btn-outline-secondary" id="save-template-btn"><i class="bi bi-save me-1"></i> Save as Template</button>
+                            <button type="button" class="btn btn-sm btn-outline-secondary" id="open-template-library-btn"><i class="bi bi-card-text me-1"></i> Templates</button>
+                            <button type="button" class="btn btn-sm btn-outline-secondary" id="save-template-btn"><i class="bi bi-save me-1"></i> Save as Template</button>
                         </div>
                     </div>
                 </div>
 
                 <div class="mb-3">
-                    <div class="ep-label">Insert Tag</div>
+                    <label class="ep-label d-block" for="merge-tag-select">Insert Tag</label>
                         <select class="ep-input" id="merge-tag-select">
                             <option value="">Select a merge tag</option>
                             <option value="{{firstName}}">{{firstName}}</option>
@@ -2880,23 +2923,23 @@ return data;
                         </select>
                 </div>
                 <div class="mb-3">
-                    <div class="ep-label">Subject <span class="text-muted fw-normal">&middot; Add Cc</span></div>
+                    <div class="ep-label"><label for="ep-subject">Subject</label> <span class="text-muted fw-normal">&middot; Add Cc</span></div>
                     <input type="text" class="ep-input" id="ep-subject" placeholder="Subject" value="${escapeHtml(step.subject || '')}">
                     <div class="subject-counter" id="ep-subject-counter" aria-live="polite"></div>
                 </div>
                 <div class="mb-3">
-                    <div class="ep-label">Body</div>
+                    <label class="ep-label d-block" for="ep-body">Body</label>
                     <textarea class="ep-textarea" id="ep-body" placeholder="Write your email content...">${escapeHtml(step.body || '')}</textarea>
                 </div>
                 ${canPreviewSteps ? '<button type="button" class="btn btn-outline-primary w-100 mb-3" id="open-step-preview">Preview / Send Test</button>' : ''}
                 <div class="mb-3">
-                    <div class="ep-label">Merge Tags</div>
-                    <div class="d-flex flex-wrap gap-2">
-                        <span class="merge-tag" data-tag="{{firstName}}">{{firstName}}</span>
-                        <span class="merge-tag" data-tag="{{lastName}}">{{lastName}}</span>
-                        <span class="merge-tag" data-tag="{{email}}">{{email}}</span>
-                        <span class="merge-tag" data-tag="{{company}}">{{company}}</span>
-                        <span class="merge-tag" data-tag="{{icebreaker}}"><i class="bi bi-stars me-1"></i>{{icebreaker}}</span>
+                    <div class="ep-label" id="merge-tags-label">Merge Tags</div>
+                    <div class="d-flex flex-wrap gap-2" role="group" aria-labelledby="merge-tags-label">
+                        <button type="button" class="merge-tag" data-tag="{{firstName}}">{{firstName}}</button>
+                        <button type="button" class="merge-tag" data-tag="{{lastName}}">{{lastName}}</button>
+                        <button type="button" class="merge-tag" data-tag="{{email}}">{{email}}</button>
+                        <button type="button" class="merge-tag" data-tag="{{company}}">{{company}}</button>
+                        <button type="button" class="merge-tag" data-tag="{{icebreaker}}"><i class="bi bi-stars me-1" aria-hidden="true"></i>{{icebreaker}}</button>
                     </div>
                 </div>
             `;
@@ -2997,10 +3040,10 @@ return data;
                     </div>
                 </div>
                 <div class="mb-3">
-                    <div class="ep-label">Wait duration</div>
+                    <label class="ep-label d-block" for="ep-delay-val">Wait duration</label>
                     <div class="d-flex gap-2">
                         <input type="number" class="ep-input" id="ep-delay-val" value="${escapeHtml(step.delay_value || 1)}" min="1" style="width:100px;">
-                        <select class="ep-input" id="ep-delay-unit" style="width:150px;">
+                        <select class="ep-input" id="ep-delay-unit" aria-label="Wait duration unit" style="width:150px;">
                             <option value="minutes" ${step.delay_unit === 'minutes' ? 'selected' : ''}>Minutes</option>
                             <option value="hours" ${step.delay_unit === 'hours' ? 'selected' : ''}>Hours</option>
                             <option value="days" ${(step.delay_unit === 'days' || !step.delay_unit) ? 'selected' : ''}>Days</option>
@@ -3026,7 +3069,7 @@ return data;
                 </div>
                 ${trackingWarning}
                 <div class="mb-3">
-                    <div class="ep-label">Check within</div>
+                    <label class="ep-label d-block" for="ep-cond-time">Check within</label>
                     <select class="ep-input" id="ep-cond-time">
                         <option value="1 day" ${step.condition_time === '1 day' ? 'selected' : ''}>1 Day</option>
                         <option value="2 days" ${step.condition_time === '2 days' ? 'selected' : ''}>2 Days</option>
@@ -3049,7 +3092,7 @@ return data;
                     </div>
                 </div>
                 <div class="mb-3">
-                    <div class="ep-label">Action type</div>
+                    <label class="ep-label d-block" for="ep-linkedin-action">Action type</label>
                     <select class="ep-input" id="ep-linkedin-action">
                         <option value="CONNECT" ${(step.action === 'CONNECT' || !step.action) ? 'selected' : ''}>Send connection request</option>
                         <option value="MESSAGE" ${step.action === 'MESSAGE' ? 'selected' : ''}>Send LinkedIn message</option>
@@ -3057,7 +3100,7 @@ return data;
                     </select>
                 </div>
                 <div class="mb-3">
-                    <div class="ep-label">Action notes</div>
+                    <label class="ep-label d-block" for="ep-linkedin-desc">Action notes</label>
                     <textarea class="ep-textarea" id="ep-linkedin-desc" placeholder="e.g. Mention your previous email and ask if they are the right contact..." style="min-height:120px;">${escapeHtml(step.description || '')}</textarea>
                 </div>
                 <div class="alert alert-light border small mb-0">
@@ -3084,7 +3127,7 @@ return data;
                     </div>
                 </div>
                 <div class="mb-3">
-                    <div class="ep-label">Task description</div>
+                    <label class="ep-label d-block" for="ep-manual-desc">Task description</label>
                     <textarea class="ep-textarea" id="ep-manual-desc" placeholder="e.g. Research the lead's company on LinkedIn..." style="min-height:100px;">${escapeHtml(step.description || '')}</textarea>
                 </div>
             `;
@@ -3107,7 +3150,7 @@ return data;
                     </div>
                 </div>
                 <div class="mb-3">
-                    <div class="ep-label">Message body</div>
+                    <label class="ep-label d-block" for="ep-sms-body">Message body</label>
                     <textarea class="ep-textarea" id="ep-sms-body" placeholder="Hi {{firstName}}, just wanted to follow up on..." style="min-height:120px;">${escapeHtml(step.body || '')}</textarea>
                     <div class="d-flex justify-content-between mt-1">
                         <small class="text-muted" id="sms-char-count">${charCount} chars &middot; ${segments} segment${segments !== 1 ? 's' : ''}</small>
@@ -3115,11 +3158,11 @@ return data;
                     </div>
                 </div>
                 <div class="mb-3">
-                    <div class="ep-label">Merge Tags</div>
-                    <div class="d-flex flex-wrap gap-2">
-                        <span class="merge-tag" data-tag="{{firstName}}">{{firstName}}</span>
-                        <span class="merge-tag" data-tag="{{lastName}}">{{lastName}}</span>
-                        <span class="merge-tag" data-tag="{{company}}">{{company}}</span>
+                    <div class="ep-label" id="merge-tags-label">Merge Tags</div>
+                    <div class="d-flex flex-wrap gap-2" role="group" aria-labelledby="merge-tags-label">
+                        <button type="button" class="merge-tag" data-tag="{{firstName}}">{{firstName}}</button>
+                        <button type="button" class="merge-tag" data-tag="{{lastName}}">{{lastName}}</button>
+                        <button type="button" class="merge-tag" data-tag="{{company}}">{{company}}</button>
                     </div>
                 </div>
                 <div class="alert alert-light border small mb-0">
@@ -3160,7 +3203,7 @@ return data;
                     </div>
                 </div>
                 <div class="mb-3">
-                    <div class="ep-label">Call script / notes</div>
+                    <label class="ep-label d-block" for="ep-call-desc">Call script / notes</label>
                     <textarea class="ep-textarea" id="ep-call-desc" placeholder="e.g. Introduce yourself, mention the email you sent, and ask about their needs..." style="min-height:140px;">${escapeHtml(step.description || '')}</textarea>
                 </div>
                 <div class="alert alert-light border small mb-0">
@@ -3202,7 +3245,7 @@ return data;
                 const input = document.querySelector('#editor-content input, #editor-content select, #editor-content textarea');
                 restoreFocus(input, () => (
                     document.querySelector(`[data-insert="${selectedNodeIndex + 1}"]`)
-                    || document.querySelector(`.flow-node[data-index="${selectedNodeIndex}"]`)
+                    || document.querySelector(`.flow-node[data-index="${selectedNodeIndex}"] .node-select`)
                 ));
             });
         });
@@ -3286,6 +3329,24 @@ return data;
                     showToast(e.message || 'Unable to switch tab right now.', true);
                 }
             });
+        });
+
+        // Arrow keys only move focus. Opening a tab can save the campaign, so it waits for Enter or Space.
+        document.querySelector('.tab-pills').addEventListener('keydown', event => {
+            // Leave browser shortcuts such as Alt+Left alone.
+            if (event.altKey || event.ctrlKey || event.metaKey) return;
+            const tabs = Array.from(event.currentTarget.querySelectorAll('.tab'));
+            const current = tabs.indexOf(event.target.closest('.tab'));
+            if (current === -1) return;
+            const targets = {
+                ArrowRight: (current + 1) % tabs.length,
+                ArrowLeft: (current - 1 + tabs.length) % tabs.length,
+                Home: 0,
+                End: tabs.length - 1,
+            };
+            if (!Object.hasOwn(targets, event.key)) return;
+            event.preventDefault();
+            tabs[targets[event.key]].focus();
         });
 
         // Status toggle and contextual tooltip
