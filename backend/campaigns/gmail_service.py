@@ -260,7 +260,8 @@ def send_gmail(account, to_email, subject, body_html, unsubscribe_url=None, thre
     message['from'] = sanitize_header_value(account.email_address)
     message['subject'] = safe_subject
     message['Message-ID'] = make_msgid(
-        domain=account.email_address.rsplit('@', 1)[-1],
+        domain=(account.email_address.rsplit('@', 1)[-1]
+                if '@' in (account.email_address or '') else None),
         idstring=TEST_MESSAGE_ID_MARKER if is_test else None,
     )
     if is_test:
@@ -339,15 +340,17 @@ def check_for_replies(account, sent_message_ids, *, include_identity=False):
 def _is_reply_from_recipient(message, account_email):
     """
     Gmail threads bounce notices and the sender's own follow-ups with the
-    original message; neither of those is a reply from the lead.
+    original message; neither of those is a reply from the lead. Drafts,
+    trashed messages and messages without a usable From header are not
+    replies either.
     """
-    if 'SENT' in (message.get('labelIds') or []):
+    if {'SENT', 'DRAFT', 'TRASH'} & set(message.get('labelIds') or []):
         return False
     headers = (message.get('payload') or {}).get('headers') or []
     sender = next((h.get('value') or '' for h in headers if (h.get('name') or '').lower() == 'from'), '')
-    address = (parseaddr(sender)[1] or sender).strip().lower()
+    address = parseaddr(sender)[1].strip().lower()
     if not address:
-        return True
+        return False
     if account_email and address == account_email.strip().lower():
         return False
     return address.split('@', 1)[0] not in BOUNCE_SENDER_NAMES
