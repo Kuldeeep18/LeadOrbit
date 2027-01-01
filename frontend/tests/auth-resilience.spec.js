@@ -58,6 +58,19 @@ test.describe('Auth resilience, timeouts, and form attributes (#881)', () => {
     expect(timeoutMessage).toBe('Request timed out. Check if the backend is running on port 8000.');
   });
 
+  test('email verification removes the token while preserving other URL state', async ({ page }) => {
+    await page.goto('/email-verification.html');
+    await expect(page.locator('#verify-status')).toHaveText('Missing verification token.');
+
+    await page.route('**/auth/verify-email/expired/', route => route.fulfill({
+      status: 400, json: { detail: 'Token expired.' },
+    }));
+    await page.goto('/email-verification.html?token=expired&lang=en#status');
+    await expect(page.locator('#verify-status')).toHaveText('Token expired.');
+    await expect(page).toHaveURL('/email-verification.html?lang=en#status');
+    await expect(page.locator('meta[name="referrer"]')).toHaveAttribute('content', 'no-referrer');
+  });
+
   test('email verification handles non-JSON 5xx responses, network failures, and success', async ({ page }) => {
     await page.route('**/api/v1/auth/verify-email/**', route => route.fulfill({
       status: 502,
@@ -70,7 +83,8 @@ test.describe('Auth resilience, timeouts, and form attributes (#881)', () => {
 
     await page.unroute('**/api/v1/auth/verify-email/**');
     await page.route('**/api/v1/auth/verify-email/**', route => route.abort('failed'));
-    await page.goto('/email-verification.html?token=abc-123');
+    await page.getByRole('button', { name: 'Retry verification' }).click();
+    await expect(page).toHaveURL('/email-verification.html');
     await expect(page.locator('#verify-status')).toContainText('Cannot reach backend API at');
     await expect(page.locator('#login-link')).toBeHidden();
 
@@ -80,7 +94,8 @@ test.describe('Auth resilience, timeouts, and form attributes (#881)', () => {
       contentType: 'application/json',
       body: JSON.stringify({ detail: 'Email verified successfully!' }),
     }));
-    await page.goto('/email-verification.html?token=abc-123');
+    await page.getByRole('button', { name: 'Retry verification' }).click();
+    await expect(page).toHaveURL('/email-verification.html');
     await expect(page.locator('#verify-status')).toHaveText('Email verified successfully!');
     await expect(page.locator('#login-link')).toBeVisible();
   });
