@@ -10,10 +10,10 @@ We welcome contributions of all sizes, including bug fixes, documentation improv
 
 **Follow this workflow for every contribution: ⭐ Star the repository → Open a new issue yourself (or claim an existing one) → Raise a PR (`Closes #<issue-number>`) → Get merged.**
 
-1. **Star & Fork the Repository:** ⭐ Star [`Kuldeeep18/LeadOrbit`](https://github.com/Kuldeeep18/LeadOrbit) on GitHub and fork it to your account. Starring is verified before issue assignment and PR auto-merging.
+1. **Star & Fork the Repository:** ⭐ Star [`Kuldeeep18/LeadOrbit`](https://github.com/Kuldeeep18/LeadOrbit) on GitHub and fork it to your account. **Stargazers receive priority assignment and quick merging** on PRs!
 2. **Create a New Issue (or Claim an Existing One):**
    * **Create your own issue → submit a PR:** Spotted a genuine bug, missing test, documentation gap, or useful improvement not already covered? **Open a new issue yourself** using the Bug Report or Feature Request template (no duplicate or trivial spam issues), make sure you've **⭐ starred the repo**, and **submit a Pull Request right away** referencing `Closes #<issue-number>`. You don't need to wait for `/assign` when you authored the issue yourself.
-   * **Claim an existing issue:** Browse open unassigned issues and comment `/assign` (optionally with your short implementation plan). Once your star is verified and you don't already have an active assigned issue, the bot assigns it to you (max **one assigned open issue at a time**).
+   * **Claim an existing issue:** Browse open unassigned issues and comment `/assign` (optionally with your short implementation plan). You'll be assigned (max **one assigned open issue at a time**); if you haven't starred yet, we'll remind you to kindly ⭐ star the repo for quick merging and priority assignment (**stargazers have priority** if an issue is requested before a PR is opened).
    * **24-hour (1-day) issue hold limit:** If an assigned issue is held for more than **24 hours** without opening a linked Pull Request (`Closes #<issue-number>`), the automation automatically unassigns it or reassigns it to another waiting contributor.
    * **Linked issue required:** Pull Requests without a linked open issue (`Closes #<issue-number>`) will not be merged.
 3. **Raise a Pull Request:** Branch from `main`, test your changes locally, push to your fork, and open a Pull Request linking `Closes #<issue-number>`.

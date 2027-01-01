@@ -9,10 +9,10 @@ This document is the single source of truth for all contribution, starring, issu
 
 ---
 
-## 1. Repository Star Required (Stargazer Gate)
+## 1. Repository Starring & Stargazer Priority
 
-- Contributors **must star the repository** before an issue is assigned or a pull request is merged.
-- If a contributor opens a PR without starring first, post a **gentle reminder comment** asking them to star the repository.
+- **LeadOrbit priority assignment rule:** Contributors who **have starred** the repository receive **priority assignment** and **quick merging** (they win waiting queues and can take priority over an active hold held by a non-stargazer who has not opened a linked PR yet). If a contributor who has not starred yet requests `/assign` on an unassigned open issue in LeadOrbit, send them a polite nudge (*"Kindly ⭐ star the repo for quick merging and priority assignment"*) and still assign the issue cleanly.
+- **Other repositories & PR checks:** Contributors are expected to **star the repository** before assignment (on repos enforcing a hard star gate) or PR merging; if a contributor opens a PR without starring first, post a **gentle reminder comment** asking them to star the repository for quick merging.
 - **Re-check after starring:** If a contributor stars the repository *after* seeing the reminder, their PR must be re-evaluated and **never permanently ignored**.
 - **Verification note (API accuracy):** Always check live paginated stargazers via:
   ```bash
@@ -106,7 +106,7 @@ Every eligible WOCS PR must have **`wocs`** and **exactly one** lowercase level 
 
 | Repository | Target Branch | Required CI Checks | Pre-Merge Label Gate Workflow | Community Automation |
 |---|---|---|---|---|
-| `Kuldeeep18/LeadOrbit` | `main` | `backend-tests`, `frontend-checks` | `.github/workflows/wocs-label-check.yml` | `.github/workflows/community_automation.yml` (star gate, `/assign`, 24h hold, 2/day cap; **auto-merge disabled** — human maintainer review, labeling & merge) |
+| `Kuldeeep18/LeadOrbit` | `main` | `backend-tests`, `frontend-checks` | `.github/workflows/wocs-label-check.yml` | `.github/workflows/community_automation.yml` (stargazer priority, `/assign` with star nudge for non-stargazers, 24h hold, 2/day cap; **auto-merge disabled** — human maintainer review, labeling & merge) |
 | `Kuldeeep18/Smart-Link-Intelligence` | `dev` | `CI` (`check (3.10)`, `check (3.13)`) | `.github/workflows/wocs-label-check.yml` | `.github/workflows/community-automation.yml` (`/assign`, 2/day cap; **auto-merge disabled** — human maintainer review, labeling & merge) |
 | `Kuldeeep18/gitcompare` | `master` | `CI` (`Node 20`, `Node 22`) | `.github/workflows/wocs-label-check.yml` | Manual maintainer review & merge following this doc |
 | `Kuldeeep18/fullstack-audit-skill` | `main` | `tests` (`pytest`) | `.github/workflows/wocs-label-check.yml` | Manual maintainer review & merge following this doc |

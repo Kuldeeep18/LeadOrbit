@@ -5,10 +5,10 @@ LeadOrbit Community & Maintainer Automation.
 Enforces repository contribution rules for Winter of Code Social (WoCS):
 1. Issue comments:
    - Welcomes new contributors who haven't contributed yet.
-   - Fast auto-assignment when a user requests assignment (/assign, assign/, /claim, etc.),
-     provided:
-       * They have starred the repository.
-       * The issue is open and unassigned (or held > 24h with no open linked PR).
+   - Fast auto-assignment when a user requests assignment (/assign, assign/, /claim, etc.):
+       * Stargazers get priority assignment (including bumping a non-stargazer hold that has no open PR yet, and winning ties in waiting queues).
+       * Non-stargazers may still be assigned to an open unassigned issue, with a polite reminder to kindly star the repo for quick merging and priority assignment.
+       * The issue is open and unassigned (or held > 24h with no open linked PR, or held by a non-stargazer without an open PR when a stargazer requests it).
        * If they already hold another open assigned issue with no open linked PR, that earlier assignment is cancelled and switched to the new issue (1 issue at a time).
    - Releases/reassigns open issues held >= ISSUE_HOLD_TIMEOUT_HOURS (24h) without an open linked PR.
 2. Pull requests:
@@ -463,7 +463,9 @@ def _build_assigned_comment(
     issue_number: int,
     username: str,
     *,
+    is_starred: bool = True,
     previous_holders: list[str] | None = None,
+    priority_bumped: list[str] | None = None,
     switched_from: list[int] | None = None,
 ) -> str:
     marker = f"<!-- leadorbit-bot:assigned:@{username.lower()} -->"
@@ -473,16 +475,32 @@ def _build_assigned_comment(
         handoff_note += (
             f"*(Released after being held over {ISSUE_HOLD_TIMEOUT_HOURS}h without an open PR by {prev_mentions}.)*\n\n"
         )
+    if priority_bumped:
+        bumped_mentions = ", ".join(f"@{u}" for u in priority_bumped)
+        handoff_note += (
+            f"*(Assigned under **stargazer priority** — {bumped_mentions} had not starred the repo or opened a PR yet. "
+            "Kindly ⭐ star the repo for quick merging and priority assignment!)*\n\n"
+        )
     if switched_from:
         prev_issues = ", ".join(f"#{n}" for n in switched_from)
         handoff_note += (
             f"*(Your previous assignment on {prev_issues} without an open PR was automatically cancelled and switched here.)*\n\n"
         )
+    if is_starred:
+        lead_line = "You have been **assigned** to this issue! ✅ (Repository ⭐ star verified — thank you!)\n\n"
+    else:
+        lead_line = (
+            "You have been **assigned** to this issue!\n\n"
+            "⭐ **Quick Merging & Priority Assignment Notice:**\n"
+            "Kindly ⭐ **star** the repository for **quick merging** and **priority assignment**! "
+            "Please note that **stargazers receive priority** — if a stargazer requests this issue before you open a PR, "
+            "it may be reassigned to them, and stargazer PRs are prioritized for review and merging.\n\n"
+        )
     return (
         f"{marker}\n"
         f"Hi @{username} 👋\n\n"
         f"{handoff_note}"
-        "You have been **assigned** to this issue! ✅ (Repository ⭐ star verified — thank you!)\n\n"
+        f"{lead_line}"
         "Before opening your Pull Request:\n"
         "- 🍴 Work on a dedicated branch from your fork (never commit directly to `main`)\n"
         "- 🧪 Test your changes locally and verify every line yourself (no purely automated/AI-dumped PRs)\n"
@@ -503,7 +521,7 @@ def _post_stale_unassigned_comment(
 ) -> None:
     prev_mentions = ", ".join(f"@{u}" for u in stale_logins)
     suffix = (
-        "\n\nAny stargazer without another active issue can comment `/assign` to pick it up!"
+        "\n\nAny contributor without another active issue can comment `/assign` to pick it up (⭐ stargazers get priority!)."
         if open_for_assign
         else ""
     )
@@ -522,8 +540,10 @@ def _find_waiting_eligible_requester(
     *,
     after: datetime | None,
     exclude_users: set[str],
+    stargazers_only: bool = False,
 ) -> str | None:
-    """Return earliest waiting stargazer who asked to work on this issue after `after` and has no other open issue."""
+    """Return earliest waiting eligible requester after `after`, always prioritizing stargazers."""
+    non_star_fallback: str | None = None
     for comment in comments:
         user = comment.get("user") or {}
         login = (user.get("login") or "").strip()
@@ -537,13 +557,16 @@ def _find_waiting_eligible_requester(
             continue
         if not wants_issue_assignment(comment.get("body") or ""):
             continue
-        if not client.is_stargazer(login):
+        starred = client.is_stargazer(login)
+        if not starred and (stargazers_only or non_star_fallback is not None):
             continue
         other_assigned = [i for i in client.get_open_assigned_issues(login) if i.get("number") != issue_number]
         if other_assigned:
             continue
-        return login
-    return None
+        if starred:
+            return login
+        non_star_fallback = login
+    return non_star_fallback
 
 
 def release_stale_issue_assignments(
@@ -589,7 +612,15 @@ def release_stale_issue_assignments(
         )
         if next_member:
             client.assign_issue(num, next_member)
-            client.post_comment(num, _build_assigned_comment(num, next_member, previous_holders=stale_logins))
+            client.post_comment(
+                num,
+                _build_assigned_comment(
+                    num,
+                    next_member,
+                    is_starred=client.is_stargazer(next_member),
+                    previous_holders=stale_logins,
+                ),
+            )
             reassigned_count += 1
         else:
             _post_stale_unassigned_comment(client, num, stale_logins, hold_hours=hold_hours, open_for_assign=True)
@@ -674,7 +705,8 @@ def handle_issue_comment(
             "- ⭐ **Star** this repository\n"
             "- 🍴 **Fork** the repository\n"
             "- 📖 Read the [CONTRIBUTING.md](https://github.com/Kuldeeep18/LeadOrbit/blob/main/CONTRIBUTING.md) guide\n\n"
-            "Want to work on this issue? Once you've starred the repo, comment `/assign` and I'll assign it to you right away (one open issue per contributor at a time)!\n\n"
+            "Want to work on this issue? Kindly ⭐ **star** the repo for **quick merging** and **priority assignment**, "
+            "and comment `/assign` to pick it up (one open issue per contributor at a time)!\n\n"
             "Happy coding! 🚀",
         )
         return
@@ -703,44 +735,73 @@ def handle_issue_comment(
         return
 
     previous_holders: list[str] = []
+    latest_stale_at: datetime | None = None
+    priority_bump_candidates: list[str] = []
     open_prs: list[dict[str, Any]] | None = None
     if assignees:
         open_prs = client.get_open_prs(limit=200)
-        stale_logins, _ = find_stale_assignees(client, issue, comments, open_prs, now=now)
+        stale_logins, latest_stale_at = find_stale_assignees(client, issue, comments, open_prs, now=now)
         if stale_logins and len(stale_logins) == len(assignees):
             for login in stale_logins:
                 client.unassign_issue(issue_number, login)
             previous_holders = stale_logins
             assignees = []
+        elif (
+            is_starred
+            and all(not client.is_stargazer(a) for a in assignees)
+            and not any(assignee_has_open_pr_for_issue(open_prs, issue_number, a) for a in assignees)
+        ):
+            # Stargazers take priority assignment over non-stargazers who haven't opened a PR yet
+            # (deferred until after confirming the requester has no blocking active-PR issue).
+            priority_bump_candidates = list(assignees)
         else:
             marker = f"<!-- leadorbit-bot:already-assigned:@{commenter.lower()} -->"
             if not has_comment_marker(comments, marker):
                 assignee_list = ", ".join(f"@{a}" for a in assignees)
+                star_tip = (
+                    "\n\nKindly ⭐ **star** the repo for **quick merging** and **priority assignment**!"
+                    if not is_starred
+                    else ""
+                )
                 client.post_comment(
                     issue_number,
                     f"{marker}\n"
                     f"Hi @{commenter} 👋 — this issue is already assigned to {assignee_list}. "
                     f"Please pick another open unassigned issue so everyone has a fair chance to contribute! "
-                    f"(Assigned issues held over **{ISSUE_HOLD_TIMEOUT_HOURS} hours** without an open PR are automatically released.)",
+                    f"(Assigned issues held over **{ISSUE_HOLD_TIMEOUT_HOURS} hours** without an open PR are automatically released.)"
+                    f"{star_tip}",
                 )
             return
 
-    if not is_starred:
-        if previous_holders:
-            _post_stale_unassigned_comment(client, issue_number, previous_holders)
-        marker = f"<!-- leadorbit-bot:star-to-assign:@{commenter.lower()} -->"
-        if not has_comment_marker(comments, marker):
+    if not is_starred and previous_holders:
+        waiting_stargazer = _find_waiting_eligible_requester(
+            client,
+            issue_number,
+            comments,
+            after=latest_stale_at,
+            exclude_users={u.lower() for u in previous_holders} | {commenter.lower()},
+            stargazers_only=True,
+        )
+        if waiting_stargazer:
+            client.assign_issue(issue_number, waiting_stargazer)
             client.post_comment(
                 issue_number,
-                f"{marker}\n"
-                f"Hi @{commenter} 👋 — thanks for offering to work on this issue!\n\n"
-                "⭐ **Repository Star Required Before Assignment**:\n"
-                "Please **star** this repository (and fork it) first, then comment `/assign` again — "
-                "I'll automatically assign this issue to you right away.\n\n"
-                "Also remember: one open issue per contributor at a time, and please read "
-                "[CONTRIBUTING.md](https://github.com/Kuldeeep18/LeadOrbit/blob/main/CONTRIBUTING.md) before starting.",
+                _build_assigned_comment(
+                    issue_number,
+                    waiting_stargazer,
+                    is_starred=True,
+                    previous_holders=previous_holders,
+                ),
             )
-        return
+            marker = f"<!-- leadorbit-bot:already-assigned:@{commenter.lower()} -->"
+            if not has_comment_marker(comments, marker):
+                client.post_comment(
+                    issue_number,
+                    f"{marker}\n"
+                    f"Hi @{commenter} 👋 — waiting repository stargazer @{waiting_stargazer} received **priority assignment** here.\n\n"
+                    "Kindly ⭐ **star** the repo for **quick merging** and **priority assignment**, and feel free to comment `/assign` on another open unassigned issue!",
+                )
+            return
 
     open_assigned = [i for i in client.get_open_assigned_issues(commenter) if i.get("number") != issue_number]
     switched_from: list[int] = []
@@ -751,7 +812,7 @@ def handle_issue_comment(
         without_pr = [i for i in open_assigned if not assignee_has_open_pr_for_issue(open_prs, i["number"], commenter)]
         if with_pr:
             if previous_holders:
-                _post_stale_unassigned_comment(client, issue_number, previous_holders)
+                _post_stale_unassigned_comment(client, issue_number, previous_holders, open_for_assign=True)
             marker = f"<!-- leadorbit-bot:one-issue-limit:@{commenter.lower()} -->"
             if not has_comment_marker(comments, marker):
                 existing_nums = ", ".join(f"#{i['number']}" for i in with_pr[:3])
@@ -775,16 +836,23 @@ def handle_issue_comment(
                 "*(Per our 1-issue-at-a-time rule in `MERGING_RULES.md`.)*",
             )
 
+    priority_bumped: list[str] = []
+    for old_holder in priority_bump_candidates:
+        client.unassign_issue(issue_number, old_holder)
+        priority_bumped.append(old_holder)
+
     # Eligible! Assign immediately.
     client.assign_issue(issue_number, commenter)
     assigned_marker = f"<!-- leadorbit-bot:assigned:@{commenter.lower()} -->"
-    if previous_holders or switched_from or not has_comment_marker(comments, assigned_marker):
+    if previous_holders or priority_bumped or switched_from or not has_comment_marker(comments, assigned_marker):
         client.post_comment(
             issue_number,
             _build_assigned_comment(
                 issue_number,
                 commenter,
+                is_starred=is_starred,
                 previous_holders=previous_holders or None,
+                priority_bumped=priority_bumped or None,
                 switched_from=switched_from or None,
             ),
         )
@@ -835,10 +903,10 @@ def evaluate_pr(
                 f"Hi @{author} 👋\n\n"
                 "**LeadOrbit Bot here!**\n\n"
                 "Thanks for opening a pull request and contributing to the project.\n\n"
-                "⭐ **Repository Star Required**:\n"
-                "We noticed that you haven't starred the repository yet. Please ⭐ **star** the repository — "
+                "⭐ **Repository Star Encouraged for Quick Merging**:\n"
+                "We noticed that you haven't starred the repository yet. Kindly ⭐ **star** the repository for **quick merging** and **priority assignment** — "
                 "once you've starred it, the workflow will automatically detect your star "
-                "(or you can comment on this PR to trigger an instant re-check) and continue processing your PR!\n\n"
+                "(or you can comment on this PR to trigger an instant re-check) and prioritize your PR for review and merging!\n\n"
                 "Thanks for contributing! 🚀",
             )
         else:
@@ -1108,8 +1176,14 @@ def process_open_prs(client: GitHubClient, pr_number: int | None = None) -> int:
         prs = [pr]
     else:
         prs = client.get_open_prs(limit=200)
-        # Process oldest eligible PRs first so merge order is fair and deterministic.
-        prs = sorted(prs, key=lambda item: item.get("number", 0))
+        # Process stargazer PRs first (priority quick merging), then oldest PR numbers first.
+        prs = sorted(
+            prs,
+            key=lambda item: (
+                0 if client.is_stargazer(((item.get("author") or {}).get("login") or "")) else 1,
+                item.get("number", 0),
+            ),
+        )
 
     merged_count = 0
     for pr in prs:

@@ -173,15 +173,68 @@ class ParsingHelperTests(unittest.TestCase):
 
 
 class IssueCommentAutomationTests(unittest.TestCase):
-    def test_non_stargazer_is_not_assigned_and_gets_star_prompt(self):
+    def test_non_stargazer_is_assigned_with_priority_and_quick_merge_nudge(self):
         client = FakeClient(
             stargazers=[],
             issues={746: {"number": 746, "state": "open", "assignees": []}},
         )
         ca.handle_issue_comment(client, 746, "newuser", "User", "/assign")
-        self.assertEqual(client.assigned_calls, [])
+        self.assertEqual(client.assigned_calls, [(746, "newuser")])
         self.assertEqual(len(client.posted_comments), 1)
-        self.assertIn("Repository Star Required Before Assignment", client.posted_comments[0][1])
+        body = client.posted_comments[0][1]
+        self.assertIn("You have been **assigned**", body)
+        self.assertIn("quick merging", body.lower())
+        self.assertIn("priority assignment", body.lower())
+        self.assertNotIn("star verified", body.lower())
+
+    def test_stargazer_gets_priority_assignment_over_non_stargazer_without_pr(self):
+        now = datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc)
+        client = FakeClient(
+            stargazers=["alice"],
+            issues={746: {"number": 746, "state": "open", "assignees": [{"login": "newuser"}]}},
+            issue_events={
+                746: [{"event": "assigned", "assignee": {"login": "newuser"}, "created_at": "2026-12-16T14:00:00Z"}]
+            },
+        )
+        ca.handle_issue_comment(client, 746, "alice", "User", "/assign", now=now)
+        self.assertEqual(client.unassigned_calls, [(746, "newuser")])
+        self.assertEqual(client.assigned_calls, [(746, "alice")])
+        self.assertIn("stargazer priority", client.posted_comments[0][1].lower())
+        self.assertIn("You have been **assigned**", client.posted_comments[0][1])
+
+    def test_stargazer_does_not_bump_non_stargazer_who_already_opened_pr(self):
+        now = datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc)
+        client = FakeClient(
+            stargazers=["alice"],
+            issues={746: {"number": 746, "state": "open", "assignees": [{"login": "newuser"}]}},
+            issue_events={
+                746: [{"event": "assigned", "assignee": {"login": "newuser"}, "created_at": "2026-12-16T14:00:00Z"}]
+            },
+            open_prs=[{"number": 902, "title": "fix: thing", "author": {"login": "newuser"}, "body": "Closes #746"}],
+        )
+        ca.handle_issue_comment(client, 746, "alice", "User", "/assign", now=now)
+        self.assertEqual(client.unassigned_calls, [])
+        self.assertEqual(client.assigned_calls, [])
+        self.assertIn("already assigned to @newuser", client.posted_comments[0][1])
+
+    def test_ineligible_stargazer_with_active_pr_does_not_bump_non_stargazer(self):
+        now = datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc)
+        client = FakeClient(
+            stargazers=["alice"],
+            issues={
+                745: {"number": 745, "state": "open", "assignees": [{"login": "alice"}]},
+                746: {"number": 746, "state": "open", "assignees": [{"login": "newuser"}]},
+            },
+            issue_events={
+                746: [{"event": "assigned", "assignee": {"login": "newuser"}, "created_at": "2026-12-16T14:00:00Z"}]
+            },
+            open_assigned={"alice": [{"number": 745}]},
+            open_prs=[{"number": 901, "title": "fix: earlier", "author": {"login": "alice"}, "body": "Closes #745"}],
+        )
+        ca.handle_issue_comment(client, 746, "alice", "User", "/assign", now=now)
+        self.assertEqual(client.unassigned_calls, [])
+        self.assertEqual(client.assigned_calls, [])
+        self.assertIn("active PR", client.posted_comments[0][1])
 
     def test_stargazer_with_no_open_issues_is_assigned_immediately(self):
         client = FakeClient(
@@ -263,7 +316,7 @@ class IssueCommentAutomationTests(unittest.TestCase):
         self.assertEqual(client.assigned_calls, [])
         self.assertIn("already assigned to @bob", client.posted_comments[0][1])
 
-    def test_unstarred_assign_request_does_not_cancel_existing(self):
+    def test_unstarred_assign_request_switches_when_no_open_pr(self):
         client = FakeClient(
             stargazers=[],
             issues={
@@ -273,9 +326,10 @@ class IssueCommentAutomationTests(unittest.TestCase):
             open_assigned={"alice": [{"number": 746}]},
         )
         ca.handle_issue_comment(client, 747, "alice", "User", "/assign")
-        self.assertEqual(client.unassigned_calls, [])
-        self.assertEqual(client.assigned_calls, [])
-        self.assertIn("Repository Star Required", client.posted_comments[0][1])
+        self.assertEqual(client.unassigned_calls, [(746, "alice")])
+        self.assertEqual(client.assigned_calls, [(747, "alice")])
+        self.assertTrue(any(n == 746 and "cancelled" in body for n, body in client.posted_comments))
+        self.assertTrue(any(n == 747 and "quick merging" in body.lower() and "priority assignment" in body.lower() for n, body in client.posted_comments))
 
     def test_issue_held_under_24h_is_not_reassigned(self):
         now = datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc)
@@ -321,7 +375,7 @@ class IssueCommentAutomationTests(unittest.TestCase):
         self.assertEqual(client.assigned_calls, [])
         self.assertIn("already assigned to @alice", client.posted_comments[0][1])
 
-    def test_issue_held_over_24h_unassigns_even_if_requester_not_starred(self):
+    def test_issue_held_over_24h_assigns_non_stargazer_when_no_stargazer_waiting(self):
         now = datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc)
         client = FakeClient(
             stargazers=["alice"],
@@ -332,9 +386,67 @@ class IssueCommentAutomationTests(unittest.TestCase):
         )
         ca.handle_issue_comment(client, 815, "newuser", "User", "/assign", now=now)
         self.assertEqual(client.unassigned_calls, [(815, "alice")])
-        self.assertEqual(client.assigned_calls, [])
-        self.assertTrue(any("unassigned" in body for _, body in client.posted_comments))
-        self.assertTrue(any("Repository Star Required" in body for _, body in client.posted_comments))
+        self.assertEqual(client.assigned_calls, [(815, "newuser")])
+        self.assertTrue(any("quick merging" in body.lower() and "priority assignment" in body.lower() for _, body in client.posted_comments))
+
+    def test_issue_held_over_24h_prioritizes_waiting_stargazer_over_new_non_stargazer(self):
+        now = datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc)
+        client = FakeClient(
+            stargazers=["alice", "carol"],
+            issues={815: {"number": 815, "state": "open", "assignees": [{"login": "alice"}]}},
+            issue_events={
+                815: [{"event": "assigned", "assignee": {"login": "alice"}, "created_at": "2026-12-15T10:00:00Z"}]
+            },
+            comments={
+                815: [
+                    {"user": {"login": "carol", "type": "User"}, "body": "/assign", "created_at": "2026-12-15T18:00:00Z"},
+                ]
+            },
+        )
+        ca.handle_issue_comment(client, 815, "newuser", "User", "/assign", now=now)
+        self.assertEqual(client.unassigned_calls, [(815, "alice")])
+        self.assertEqual(client.assigned_calls, [(815, "carol")])
+        self.assertTrue(any("priority assignment" in body.lower() for _, body in client.posted_comments))
+
+    def test_sweep_waiting_queue_prioritizes_stargazer_who_asked_later_than_non_stargazer(self):
+        now = datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc)
+        client = FakeClient(
+            stargazers=["alice", "carol"],
+            issues={815: {"number": 815, "state": "open", "assignees": [{"login": "alice"}]}},
+            issue_events={
+                815: [{"event": "assigned", "assignee": {"login": "alice"}, "created_at": "2026-12-15T10:00:00Z"}]
+            },
+            comments={
+                815: [
+                    {"user": {"login": "newuser", "type": "User"}, "body": "/assign", "created_at": "2026-12-15T12:00:00Z"},
+                    {"user": {"login": "carol", "type": "User"}, "body": "/assign", "created_at": "2026-12-15T14:00:00Z"},
+                ]
+            },
+        )
+        released, reassigned = ca.release_stale_issue_assignments(client, open_prs=[], now=now)
+        self.assertEqual((released, reassigned), (1, 1))
+        self.assertEqual(client.unassigned_calls, [(815, "alice")])
+        self.assertEqual(client.assigned_calls, [(815, "carol")])
+
+    def test_sweep_falls_back_to_waiting_non_stargazer_when_no_stargazer_waiting(self):
+        now = datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc)
+        client = FakeClient(
+            stargazers=["alice"],
+            issues={815: {"number": 815, "state": "open", "assignees": [{"login": "alice"}]}},
+            issue_events={
+                815: [{"event": "assigned", "assignee": {"login": "alice"}, "created_at": "2026-12-15T10:00:00Z"}]
+            },
+            comments={
+                815: [
+                    {"user": {"login": "newuser", "type": "User"}, "body": "/assign", "created_at": "2026-12-15T12:00:00Z"},
+                ]
+            },
+        )
+        released, reassigned = ca.release_stale_issue_assignments(client, open_prs=[], now=now)
+        self.assertEqual((released, reassigned), (1, 1))
+        self.assertEqual(client.assigned_calls, [(815, "newuser")])
+        self.assertIn("quick merging", client.posted_comments[0][1].lower())
+        self.assertIn("priority assignment", client.posted_comments[0][1].lower())
 
     def test_sweep_releases_stale_issue_and_reassigns_waiting_stargazer(self):
         now = datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc)
@@ -802,6 +914,25 @@ class PrAutomationTests(unittest.TestCase):
         # Second run does not duplicate the comment
         self.assertEqual(ca.process_open_prs(client), 0)
         self.assertEqual(sum(1 for n, body in client.posted_comments if n == 797 and "ready-for-review" in body), 1)
+
+    def test_process_open_prs_evaluates_stargazer_prs_before_non_stargazers(self):
+        pr_non_star = self._make_pr(number=700, author="newuser")
+        pr_star = self._make_pr(number=705, author="alice", body="Closes #747\n\nStargazer fix.")
+        client = FakeClient(
+            stargazers=["alice"],
+            issues={
+                746: {"number": 746, "state": "open", "title": "LO-1 [Easy]: A", "assignees": [{"login": "newuser"}], "labels": [], "user": {"login": "kuldeeep18"}},
+                747: {"number": 747, "state": "open", "title": "LO-2 [Easy]: B", "assignees": [{"login": "alice"}], "labels": [], "user": {"login": "kuldeeep18"}},
+            },
+            open_prs=[pr_non_star, pr_star],
+            check_runs={"abc123456789": self._passing_checks()},
+        )
+        merged = ca.process_open_prs(client)
+        self.assertEqual(merged, 1)
+        self.assertEqual(client.merged_prs, [705])
+        # First comment posted must belong to stargazer PR #705, ahead of lower-numbered #700.
+        self.assertEqual(client.posted_comments[0][0], 705)
+        self.assertEqual(client.posted_comments[1][0], 700)
 
 
 if __name__ == "__main__":
