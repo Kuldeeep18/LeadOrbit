@@ -4379,6 +4379,48 @@ class ConnectedAccountTestConnectionTests(APITestCase):
         self.assertNotIn('secret internal banner', fail_res.data['detail'])
 
 
+    @patch('campaigns.mailbox_service._connect_imap')
+    @patch('campaigns.mailbox_service._connect_smtp')
+    def test_invalid_port_values_rejected(self, smtp, imap):
+        invalid_payloads = [
+            {'smtp_port': 0},
+            {'imap_port': 0},
+            {'smtp_port': ''},
+            {'imap_port': ''},
+            {'smtp_port': False},
+            {'smtp_port': True},
+            {'imap_port': False},
+            {'imap_port': True},
+            {'smtp_port': 65536},
+            {'imap_port': -1},
+        ]
+        for override in invalid_payloads:
+            with self.subTest(override=override):
+                res = self.client.post(
+                    '/api/v1/connected-accounts/test-connection/',
+                    {'smtp_host': 'smtp.example.com', **override},
+                    format='json',
+                )
+                self.assertEqual(res.status_code, 400)
+                self.assertFalse(res.data['ok'])
+                self.assertEqual(res.data['detail'], 'Ports must be between 1 and 65535.')
+        smtp.assert_not_called()
+        imap.assert_not_called()
+
+    @patch('campaigns.views._validate_public_mail_host', return_value=None)
+    @patch('campaigns.mailbox_service._connect_smtp')
+    def test_none_ports_default_to_standard_values(self, smtp, validate):
+        res = self.client.post(
+            '/api/v1/connected-accounts/test-connection/',
+            {'smtp_host': 'smtp.example.com', 'smtp_port': None, 'imap_port': None},
+            format='json',
+        )
+        self.assertEqual(res.status_code, 200)
+        account_stub = smtp.call_args[0][0]
+        self.assertEqual(account_stub.smtp_port, 587)
+        self.assertEqual(account_stub.imap_port, 993)
+
+
 class DashboardAnalyticsTimeSeriesTests(APITestCase):
     ENDPOINT = '/api/v1/analytics/dashboard/'
     FIXED_NOW = datetime(2026, 6, 15, 18, 30, 0, tzinfo=dt_timezone.utc)
