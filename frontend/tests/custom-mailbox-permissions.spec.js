@@ -85,3 +85,36 @@ test('failed /auth/me/ request does not expose custom mailbox controls', async (
     await expect(page.locator('#custom-mailbox-section')).toBeHidden();
     await expect(page.locator('#custom-mailbox-restricted-notice')).toBeVisible();
 });
+
+test('disconnected Google accounts show a reconnect warning instead of Active', async ({ page, mockApi }) => {
+    await signedIn(page);
+    await mockApi('**/api/v1/auth/me/', { ...member, organization });
+    await mockApi('**/api/v1/connected-accounts/', [
+        {
+            ...memberOwnedAccount,
+            id: 'acc-disconnected',
+            email: 'disconnected@example.test',
+            oauth_health_status: 'DISCONNECTED',
+        },
+        {
+            ...memberOwnedAccount,
+            id: 'acc-pending',
+            email: 'pending@example.test',
+            oauth_health_status: 'DISCONNECTED_PENDING',
+        },
+        {
+            ...memberOwnedAccount,
+            id: 'acc-healthy',
+            email: 'healthy@example.test',
+            oauth_health_status: 'HEALTHY',
+        },
+    ]);
+
+    await page.goto('/settings.html');
+
+    const accountList = page.locator('#connected-accounts-list');
+    await expect(accountList).toContainText('disconnected@example.test');
+    await expect(accountList.getByText('Reconnect needed')).toHaveCount(2);
+    await expect(accountList.getByText('Reconnect required')).toHaveCount(2);
+    await expect(accountList.getByText('Active')).toHaveCount(1);
+});
