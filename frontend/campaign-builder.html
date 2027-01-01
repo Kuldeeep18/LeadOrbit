@@ -1510,6 +1510,10 @@
 
         // ─── STATE ──────────────────────────
         let campaignId = null;
+        // Status to send while the toggle is off. Loading a campaign replaces
+        // this with its saved PAUSED, COMPLETED, or DRAFT status so that
+        // saving an edit never silently downgrades it to DRAFT.
+        let nonActiveCampaignStatus = 'DRAFT';
         let savedSequenceSteps = [];
         let savedSenderId = null;
         let canPreviewSteps = false;
@@ -2298,9 +2302,15 @@ ${rows || `
             `;
         }
 
+        function currentCampaignStatus() {
+            return document.getElementById('status-toggle').classList.contains('on')
+                ? 'ACTIVE'
+                : nonActiveCampaignStatus;
+        }
+
         function renderLaunchTab() {
             const canvas = document.getElementById('canvas');
-            const statusText = document.getElementById('status-toggle').classList.contains('on') ? 'ACTIVE' : 'DRAFT';
+            const statusText = currentCampaignStatus();
             canvas.innerHTML = `
                 <div class="flow-node w-100" style="max-width: 900px;">
                     <h4 class="mb-3">Launch campaign</h4>
@@ -2385,10 +2395,9 @@ ${rows || `
     daily_limit:
         parseInt(document.getElementById('setting-daily-limit').value) || 100
 };
-            const isActive = document.getElementById('status-toggle').classList.contains('on');
             const payload = {
                 name,
-                status: isActive ? 'ACTIVE' : 'DRAFT',
+                status: currentCampaignStatus(),
                 settings,
                 steps: settings.steps,
                 connected_account_id: selectedConnectedAccountId || null,
@@ -2416,6 +2425,9 @@ ${rows || `
 
             const data = await res.json();
 campaignId = data.id;
+            if (['PAUSED', 'COMPLETED', 'DRAFT'].includes(data.status)) {
+                nonActiveCampaignStatus = data.status;
+            }
             rememberSavedSequence(data);
             steps = steps.map((step, index) => ({ ...step, id: savedSequenceSteps.find(saved => saved.step_order === index + 1)?.id ?? null }));
 
@@ -3353,13 +3365,18 @@ return data;
         const statusToggle = document.getElementById('status-toggle');
 
         function updateStatusToggleTooltip() {
-            const isActive = statusToggle.classList.contains('on');
-            const description = isActive
-                ? 'Campaign is currently running and sending emails.'
-                : 'Campaign is being prepared and has not started.';
+            const descriptions = {
+                ACTIVE: 'Campaign is currently running and sending emails.',
+                PAUSED: 'Campaign is paused and is not sending emails.',
+                COMPLETED: 'Campaign has completed and is not sending emails.',
+                DRAFT: 'Campaign is being prepared and has not started.',
+            };
+            const description = descriptions[currentCampaignStatus()] || descriptions.DRAFT;
 
             statusToggle.setAttribute('title', description);
             statusToggle.setAttribute('data-bs-title', description);
+            statusToggle.setAttribute('aria-pressed', String(currentCampaignStatus() === 'ACTIVE'));
+            statusToggle.dataset.status = currentCampaignStatus();
 
             if (window.bootstrap?.Tooltip) {
                 const existingTooltip = bootstrap.Tooltip.getInstance(statusToggle);
@@ -3523,11 +3540,13 @@ updateCampaignIdDisplay();
 updateCampaignIdDisplay();
 
 document.getElementById('campaign-name').value = data.name;
-                        if (data.status === 'ACTIVE') {
-                            document.getElementById('status-toggle').classList.add('on');
-                            document.getElementById('status-toggle').classList.remove('off');
-                            updateStatusToggleTooltip();
+                        if (['PAUSED', 'COMPLETED', 'DRAFT'].includes(data.status)) {
+                            nonActiveCampaignStatus = data.status;
                         }
+                        const loadedStatusToggle = document.getElementById('status-toggle');
+                        loadedStatusToggle.classList.toggle('on', data.status === 'ACTIVE');
+                        loadedStatusToggle.classList.toggle('off', data.status !== 'ACTIVE');
+                        updateStatusToggleTooltip();
                         if (data.connected_account && data.connected_account.id) {
                             selectedConnectedAccountId = data.connected_account.id;
                         }

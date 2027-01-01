@@ -572,6 +572,67 @@ test.describe('5. Campaign builder', () => {
       expect.objectContaining({ step_order: 5, type: 'CALL', description: 'No B', condition_branch: 'no', condition_parent_index: 2 }),
     ]);
   });
+
+  test('saving an edit on a paused campaign keeps its PAUSED status', async ({ page, mockApi }) => {
+    await mockApi('**/api/v1/leads/', []);
+    await mockApi('**/api/v1/connected-accounts/', []);
+    await mockApi('**/api/v1/email-templates/', []);
+
+    const existing = {
+      id: 1006,
+      name: 'Paused Renewal',
+      status: 'PAUSED',
+      connected_account: null,
+      enrolled_lead_ids: [],
+      steps: [],
+      settings: {
+        stop_on_reply: true,
+        track_opens: true,
+        track_clicks: true,
+        daily_limit: 100,
+        steps: [
+          { type: 'EMAIL', subject: 'Still here', body: 'Paused body.' },
+        ],
+      },
+    };
+
+    let patchPayload;
+    await page.route('**/api/v1/campaigns/1006/', async route => {
+      if (route.request().method() === 'PATCH') {
+        patchPayload = route.request().postDataJSON();
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ...existing, ...patchPayload }),
+        });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(existing),
+      });
+    });
+
+    await page.goto('/campaign-builder.html?id=1006');
+    await expect(page.locator('#campaign-name')).toHaveValue('Paused Renewal');
+
+    const statusToggle = page.locator('#status-toggle');
+    await expect(statusToggle).toHaveClass(/off/);
+    await expect(statusToggle).toHaveAttribute('data-status', 'PAUSED');
+    await expect(statusToggle).toHaveAttribute(
+      'data-bs-title',
+      'Campaign is paused and is not sending emails.',
+    );
+
+    await page.locator('#campaign-name').fill('Paused Renewal edited');
+    await page.locator('#next-step-btn').click();
+
+    await expect.poll(() => patchPayload).toBeTruthy();
+    expect(patchPayload).toMatchObject({
+      name: 'Paused Renewal edited',
+      status: 'PAUSED',
+    });
+  });
 });
 
 test.describe('6. Leads and CSV import', () => {
