@@ -79,6 +79,7 @@ def _serialize_connected_account(account):
         'provider': account.provider,
         'provider_display': account.get_provider_display(),
         'connected': True,
+        'oauth_health_status': account.oauth_health_status or 'UNKNOWN',
         'supports_smtp': bool(account.smtp_host and account.smtp_port),
         'supports_imap': bool(account.imap_host and account.imap_port),
     }
@@ -447,7 +448,19 @@ class GoogleOAuthCallbackView(APIView):
                 existing.token_expiry = token_expiry
                 existing.provider = 'GOOGLE'
                 existing.connected_by = user
-                fields = ['access_token', 'token_expiry', 'provider', 'connected_by', 'updated_at']
+                # A successful reconnect proves the new grant works, so any
+                # earlier disconnection warning no longer applies.
+                existing.oauth_health_status = 'HEALTHY'
+                existing.oauth_health_notified_at = None
+                fields = [
+                    'access_token',
+                    'token_expiry',
+                    'provider',
+                    'connected_by',
+                    'oauth_health_status',
+                    'oauth_health_notified_at',
+                    'updated_at',
+                ]
                 if refresh_token:
                     fields.append('refresh_token')
                 existing.save(update_fields=fields)
@@ -466,6 +479,8 @@ class GoogleOAuthCallbackView(APIView):
                     refresh_token=refresh_token or '',
                     token_expiry=token_expiry,
                     provider='GOOGLE',
+                    oauth_health_status='HEALTHY',
+                    oauth_health_notified_at=None,
                     **ConnectedEmailAccount.initial_warmup_fields(org.global_daily_send_limit),
                 )
                 account.save()
