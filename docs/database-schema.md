@@ -16,7 +16,7 @@ The abstract base for everything that belongs to one organization:
 
 `Organization` itself and the two per-mailbox/per-campaign send counters are the exceptions; they are marked below.
 
-`TenantManager` scopes queries to the active organization. Two models opt out: `User` uses `UserManager` (a `BaseUserManager`) and `OrganizationInvite` uses a plain `models.Manager`, so neither is filtered for you and any query on them must filter by `organization` explicitly.
+`TenantManager` scopes queries to the active organization, with a deliberate fallback: inside a tenant request with no resolved tenant it returns no rows, but outside a tenant request, as in background workers and management commands, it returns rows for every organization unless you filter explicitly. Two models opt out of it entirely: `User` uses `UserManager` (a `BaseUserManager`) and `OrganizationInvite` uses a plain `models.Manager`, so neither is filtered for you and any query on them must filter by `organization` explicitly.
 
 ## Tenancy
 
@@ -31,7 +31,7 @@ The abstract base for everything that belongs to one organization:
 - `global_daily_send_limit`: positive integer, default 1000, required
 - `webhook_url`: URL, default empty
 - `webhook_secret`: encrypted text, default empty
-- `custom_tracking_domain`: VARCHAR(253), nullable, UNIQUE; `save()` strips it, drops a trailing dot, lowercases it and stores an empty value as NULL, which is also what resets the verification flag
+- `custom_tracking_domain`: VARCHAR(253), nullable, UNIQUE; `save()` strips it, drops a trailing dot, lowercases it and stores an empty value as NULL. Any change to a different value, including clearing it, sets `custom_tracking_domain_verified` to false and `custom_tracking_domain_verified_at` to NULL, and that happens even on a partial save, because `save()` adds both fields to `update_fields` when it clears them
 - `custom_tracking_domain_verified`: BOOLEAN, default false
 - `custom_tracking_domain_verified_at`: TIMESTAMP, nullable
 
@@ -39,7 +39,7 @@ The abstract base for everything that belongs to one organization:
 
 ### `User` (`AbstractBaseUser` + `PermissionsMixin` + `TenantModel`)
 
-- `email`: VARCHAR(255), UNIQUE
+- `email`: VARCHAR(254) (`EmailField`), UNIQUE
 - `role`: VARCHAR(20), default `MEMBER`
 - `is_active`, `is_staff`: BOOLEAN
 - `is_email_verified`: BOOLEAN, default false
@@ -50,7 +50,7 @@ The abstract base for everything that belongs to one organization:
 
 ### `OrganizationInvite`
 
-- `email`: VARCHAR(255)
+- `email`: VARCHAR(254) (`EmailField`)
 - `role`: VARCHAR(20), one of the first three roles above (`ADMIN`, `MANAGER`, `MEMBER`)
 - `created_by`: FK to `User`, nullable
 - `expires_at`: TIMESTAMP
@@ -60,7 +60,7 @@ The abstract base for everything that belongs to one organization:
 
 ### `Lead`
 
-- `email`: VARCHAR(255)
+- `email`: VARCHAR(254) (`EmailField`)
 - `first_name`, `last_name`: VARCHAR(100), nullable
 - `company`: VARCHAR(255), nullable
 - `phone`: VARCHAR(50), nullable
@@ -116,7 +116,7 @@ The domain is normalised and validated in `clean()` and `save()`.
 
 ### `ConnectedEmailAccount`
 
-- `email_address`: VARCHAR(255)
+- `email_address`: VARCHAR(254) (`EmailField`)
 - `provider`: VARCHAR(20), default `GOOGLE`
 - `connected_by`: FK to `User`, nullable
 - `access_token`: encrypted text
