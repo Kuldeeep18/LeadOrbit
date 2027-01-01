@@ -7,6 +7,7 @@ from django.conf import settings
 from django.core.exceptions import DisallowedHost
 from django.db import connection
 from django.http import HttpResponseNotFound
+from django.http.request import split_domain_port
 from django.utils.deprecation import MiddlewareMixin
 
 logger = logging.getLogger(__name__)
@@ -83,19 +84,30 @@ class CustomDomainMiddleware(MiddlewareMixin):
     """
     Resolve verified custom tracking domains to their Organization,
     internally route tracking aliases, and block all non-tracking paths.
+
+    Must be the first middleware: verified domains are not in ALLOWED_HOSTS, so
+    any middleware that calls request.get_host() before this one would reject them.
     """
-    _CLICK_ALIASES = {'/track/click', '/track/click/', '/c', '/c/'}
-    _OPEN_ALIASES = {'/track/open', '/track/open/', '/o', '/o/'}
+    # The slashless endpoints are aliases because the 404 below is returned
+    # before CommonMiddleware could redirect them to the trailing slash.
+    _CLICK_ALIASES = {'/track/click', '/track/click/', '/c', '/c/', '/api/v1/clicks/track'}
+    _OPEN_ALIASES = {'/track/open', '/track/open/', '/o', '/o/', '/api/v1/opens/track'}
     _ALLOWED_TRACKING_PATHS = {'/api/v1/clicks/track/', '/api/v1/opens/track/'}
 
     def process_request(self, request):
         request.custom_domain_org = None
         try:
             raw_host = request.get_host()
-        except (DisallowedHost, ValueError):
-            return None
+            # Let WhiteNoise serve static files on allowed hosts without a database query.
+            if request.path_info.startswith(settings.STATIC_URL):
+                return None
+        except DisallowedHost:
+            # Not in ALLOWED_HOSTS, but it may be a verified tracking domain. Any
+            # other host is left alone, so CommonMiddleware still answers 400.
+            raw_host = request._get_raw_host()
 
-        hostname = raw_host.split(':', 1)[0].strip().rstrip('.').lower()
+        # Returns an empty domain when the Host header is malformed.
+        hostname = split_domain_port(raw_host)[0].rstrip('.')
         if not hostname:
             return None
 
@@ -116,6 +128,9 @@ class CustomDomainMiddleware(MiddlewareMixin):
 
         if request.path_info not in self._ALLOWED_TRACKING_PATHS:
             return HttpResponseNotFound()
+
+        # Accept this host for this request only; ALLOWED_HOSTS stays unchanged.
+        request.get_host = lambda: raw_host
         return None
 
 class TenantMiddleware:

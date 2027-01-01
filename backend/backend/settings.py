@@ -98,6 +98,8 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    # First, so verified custom tracking domains are resolved before any ALLOWED_HOSTS check.
+    'tenants.middleware.CustomDomainMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'whitenoise.middleware.WhiteNoiseMiddleware',  # serves admin static files on PaaS hosts
     'corsheaders.middleware.CorsMiddleware',
@@ -105,7 +107,6 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
-    'tenants.middleware.CustomDomainMiddleware',  # verified custom tracking domains
     'tenants.middleware.TenantMiddleware',  # custom tenant isolation
     'tenants.middleware.TenantIsolationMiddleware',  # DEBUG tenant query guard
     'tenants.security.RateLimitMiddleware',  # API rate limiting
