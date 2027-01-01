@@ -2,6 +2,7 @@ from unittest.mock import Mock, patch
 
 import dns.exception
 import dns.resolver
+from django.core.exceptions import DisallowedHost
 from django.db import IntegrityError, transaction
 from django.test import RequestFactory, TestCase, override_settings
 from django.utils import timezone
@@ -138,6 +139,94 @@ class CustomDomainMiddlewareTests(TestCase):
     def test_unverified_or_unrelated_host_does_not_attach_org_or_rewrite(self):
         for host in ('track.unverified.example.com', 'evil.example.com'):
             request = self.factory.get('/track/click/?t=abc', HTTP_HOST=host)
-            self.middleware.process_request(request)
+            response = self.middleware.process_request(request)
+            self.assertIsNone(response)
             self.assertIsNone(request.custom_domain_org)
             self.assertEqual(request.path_info, '/track/click/')
+
+    def test_verified_domain_permits_tracking_endpoints_and_aliases(self):
+        cases = [
+            ('/api/v1/clicks/track/', '/api/v1/clicks/track/'),
+            ('/api/v1/opens/track/', '/api/v1/opens/track/'),
+            ('/track/click', '/api/v1/clicks/track/'),
+            ('/c/', '/api/v1/clicks/track/'),
+            ('/track/open', '/api/v1/opens/track/'),
+            ('/o/', '/api/v1/opens/track/'),
+            ('/api/v1/clicks/track', '/api/v1/clicks/track/'),
+            ('/api/v1/opens/track', '/api/v1/opens/track/'),
+        ]
+        for path, expected_path in cases:
+            with self.subTest(path=path):
+                request = self.factory.get(path, HTTP_HOST='track.verified.example.com')
+                response = self.middleware.process_request(request)
+                self.assertIsNone(response)
+                self.assertEqual(request.custom_domain_org, self.verified_org)
+                self.assertEqual(request.path_info, expected_path)
+
+    def test_verified_domain_returns_404_for_non_tracking_paths(self):
+        blocked_paths = [
+            '/',
+            '/admin/',
+            '/api/v1/token/',
+            '/api/v1/auth/register/',
+            '/api/v1/webhooks/email/',
+            '/api/v1/unsubscribe/123/token/',
+            '/api/v1/campaigns/',
+        ]
+        for path in blocked_paths:
+            with self.subTest(path=path):
+                request = self.factory.get(path, HTTP_HOST='track.verified.example.com')
+                response = self.middleware.process_request(request)
+                self.assertIsNotNone(response)
+                self.assertEqual(response.status_code, 404)
+
+    def test_primary_host_is_unaffected_for_non_tracking_paths(self):
+        for path in ('/admin/', '/api/v1/token/', '/api/v1/campaigns/'):
+            with self.subTest(path=path):
+                request = self.factory.get(path, HTTP_HOST='api.leadorbit.example.com')
+                response = self.middleware.process_request(request)
+                self.assertIsNone(response)
+                self.assertIsNone(request.custom_domain_org)
+
+    @override_settings(ALLOWED_HOSTS=['api.leadorbit.com'])
+    def test_verified_domain_is_accepted_under_strict_allowed_hosts(self):
+        request = self.factory.get('/c/', HTTP_HOST='Track.Verified.Example.com:443')
+        self.assertIsNone(self.middleware.process_request(request))
+        self.assertEqual(request.custom_domain_org, self.verified_org)
+        self.assertEqual(request.path_info, '/api/v1/clicks/track/')
+        self.assertEqual(request.get_host(), 'Track.Verified.Example.com:443')
+
+    @override_settings(ALLOWED_HOSTS=['api.leadorbit.com'])
+    def test_verified_domain_blocks_non_tracking_paths_under_strict_allowed_hosts(self):
+        request = self.factory.get('/admin/', HTTP_HOST='track.verified.example.com')
+        self.assertEqual(self.middleware.process_request(request).status_code, 404)
+        with self.assertRaises(DisallowedHost):
+            request.get_host()
+
+    @override_settings(ALLOWED_HOSTS=['api.leadorbit.com'])
+    def test_other_hosts_are_still_disallowed_under_strict_allowed_hosts(self):
+        for host in (
+            'track.unverified.example.com',
+            'evil.example.com',
+            'sub.track.verified.example.com',
+            'track.verified.example.com:evil',
+            'track.verified.example.com@evil.example.com',
+        ):
+            with self.subTest(host=host):
+                request = self.factory.get('/c/', HTTP_HOST=host)
+                self.assertIsNone(self.middleware.process_request(request))
+                self.assertIsNone(request.custom_domain_org)
+                self.assertEqual(request.path_info, '/c/')
+                with self.assertRaises(DisallowedHost):
+                    request.get_host()
+
+    @override_settings(ALLOWED_HOSTS=['api.leadorbit.com'])
+    def test_static_files_need_no_database_query_on_allowed_hosts(self):
+        request = self.factory.get('/static/admin/css/base.css', HTTP_HOST='api.leadorbit.com')
+        with self.assertNumQueries(0):
+            self.assertIsNone(self.middleware.process_request(request))
+
+    @override_settings(ALLOWED_HOSTS=['api.leadorbit.com'])
+    def test_static_files_are_blocked_on_verified_domain(self):
+        request = self.factory.get('/static/admin/css/base.css', HTTP_HOST='track.verified.example.com')
+        self.assertEqual(self.middleware.process_request(request).status_code, 404)

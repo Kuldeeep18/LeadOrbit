@@ -14,11 +14,12 @@ from datetime import timedelta
 from bs4 import BeautifulSoup
 from celery import shared_task
 from django.conf import settings as django_settings
-from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Exists, F, OuterRef, Q
 from django.utils import timezone
+from redis.exceptions import RedisError
 
+from tenants.security import increment_window_counter
 from .ai import analyze_reply, _fallback_classify_reply, personalize_email, VALID_REPLY_CLASSIFICATIONS
 from .email_rendering import plain_text_to_html
 from .gmail_service import (
@@ -37,6 +38,7 @@ from .notifications import notify_email_bounced
 from .models import (
     MAILBOX_WARMUP_LIMITS,
     Campaign,
+    CampaignDailySendCount,
     CampaignLead,
     ConnectedEmailAccount,
     DailySendCount,
@@ -51,57 +53,7 @@ logger = logging.getLogger(__name__)
 TRACKABLE_LINK_SCHEMES = ('http', 'https')
 
 
-def _is_global_ip_address(raw_ip):
-    """Return True only when raw_ip is a globally routable IPv4 or IPv6 address."""
-    clean_ip = str(raw_ip).split('%', 1)[0].strip()
-    if not clean_ip:
-        return False
-    try:
-        address = ipaddress.ip_address(clean_ip)
-    except ValueError:
-        return False
-    mapped = getattr(address, 'ipv4_mapped', None)
-    if mapped is not None:
-        address = mapped
-    return address.is_global
-
-
-def _is_safe_outgoing_webhook_url(url):
-    """Reject malformed URLs and destinations that resolve to local/private hosts."""
-    try:
-        parsed = urllib.parse.urlsplit(url)
-        hostname = (parsed.hostname or '').lower()
-        if (
-            parsed.scheme not in {'http', 'https'}
-            or not hostname
-            or parsed.username
-            or parsed.password
-            or hostname == 'localhost'
-            or hostname.endswith(('.localhost', '.local'))
-        ):
-            return False
-        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
-        try:
-            ipaddress.ip_address(hostname.split('%', 1)[0])
-        except ValueError:
-            try:
-                addrinfo = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
-            except (socket.gaierror, OSError):
-                return False
-            if not addrinfo:
-                return False
-            checked_any = False
-            for entry in addrinfo:
-                sockaddr = entry[4] if len(entry) > 4 else None
-                if not sockaddr:
-                    continue
-                if not _is_global_ip_address(sockaddr[0]):
-                    return False
-                checked_any = True
-            return checked_any
-        return _is_global_ip_address(hostname)
-    except (TypeError, ValueError):
-        return False
+from tenants.net_security import resolve_webhook_target, post_pinned_webhook
 
 
 @shared_task(bind=True, max_retries=3)
@@ -117,7 +69,8 @@ def dispatch_outgoing_webhook(self, org_id, event_type, payload):
     secret = organization.webhook_secret or ''
     if not webhook_url or not secret:
         return {'status': 'skipped', 'reason': 'webhook_not_configured'}
-    if not _is_safe_outgoing_webhook_url(webhook_url):
+    target = resolve_webhook_target(webhook_url)
+    if target is None:
         logger.warning("Rejected unsafe outgoing webhook URL for organization %s", org_id)
         return {'status': 'rejected', 'reason': 'unsafe_webhook_url'}
 
@@ -144,8 +97,8 @@ def dispatch_outgoing_webhook(self, org_id, event_type, payload):
     }
 
     try:
-        response = requests.post(
-            webhook_url,
+        response = post_pinned_webhook(
+            webhook_url, target,
             data=serialized_body,
             headers=headers,
             timeout=10,
@@ -217,7 +170,7 @@ def _get_campaign_steps(campaign):
     campaign saves that delete and recreate sequence steps.
     """
     return list(
-        SequenceStep.objects.filter(
+        SequenceStep.objects.all_tenants().filter(
             campaign=campaign
         ).order_by("step_order")
     )
@@ -295,19 +248,32 @@ def _activate_step(clead, step, now=None):
     now = now or timezone.now()
     clead.current_step = step
     clead.next_execution_time = now + timedelta(minutes=max(step.delay_minutes, 0))
+    clead.sending_claimed_at = None
+    clead.sending_claim_token = None
     clead.status = 'ACTIVE'
-    clead.save(update_fields=['current_step', 'next_execution_time', 'status'])
+    clead.save(
+        update_fields=[
+            'current_step',
+            'next_execution_time',
+            'sending_claimed_at',
+            'sending_claim_token',
+            'status',
+        ]
+    )
 
 
 def _maybe_mark_campaign_completed(campaign):
     if campaign.status == 'COMPLETED':
         return
 
-    if not campaign.enrolled_leads.exists():
+    enrollments = CampaignLead.objects.all_tenants().filter(
+        campaign_id=campaign.id, organization_id=campaign.organization_id,
+    )
+    if not enrollments.exists():
         return
 
     terminal_statuses = ['FINISHED', 'REPLIED', 'BOUNCED', 'SKIPPED']
-    has_unfinished = campaign.enrolled_leads.exclude(status__in=terminal_statuses).exists()
+    has_unfinished = enrollments.exclude(status__in=terminal_statuses).exists()
     if has_unfinished:
         return
 
@@ -336,6 +302,12 @@ def _mark_campaign_lead_bounced(
     if clead.next_execution_time is not None:
         clead.next_execution_time = None
         update_fields.append('next_execution_time')
+    if clead.sending_claimed_at is not None:
+        clead.sending_claimed_at = None
+        update_fields.append('sending_claimed_at')
+    if clead.sending_claim_token is not None:
+        clead.sending_claim_token = None
+        update_fields.append('sending_claim_token')
     if bounce_type and clead.bounce_type != bounce_type:
         clead.bounce_type = bounce_type
         update_fields.append('bounce_type')
@@ -363,12 +335,41 @@ def _mark_campaign_lead_bounced(
     return not was_bounced
 
 
+def _get_branch_ancestors(raw_steps, step_order):
+    """Return {condition_index: branch} for every ancestor condition of step_order."""
+    ancestors = {}
+    visited_orders = set()
+    current_order = step_order
+
+    while current_order not in visited_orders:
+        visited_orders.add(current_order)
+        meta = _get_step_metadata(raw_steps, current_order)
+        branch = meta.get('condition_branch')
+        parent_index = meta.get('condition_parent_index')
+        if not branch or parent_index is None:
+            break
+        if parent_index < 0 or parent_index >= len(raw_steps):
+            break
+        if parent_index in ancestors:
+            break
+        ancestors[parent_index] = branch
+        current_order = parent_index + 1
+
+    return ancestors
+
+
+def _has_conflicting_branch_ancestor(completed_ancestors, candidate_ancestors):
+    for condition_index, branch in completed_ancestors.items():
+        candidate_branch = candidate_ancestors.get(condition_index)
+        if candidate_branch and candidate_branch != branch:
+            return True
+    return False
+
+
 def _advance_to_next_step(clead, completed_step, now=None):
     now = now or timezone.now()
     raw_steps = _get_campaign_raw_steps(clead.campaign)
-    completed_meta = _get_step_metadata(raw_steps, completed_step.step_order)
-    completed_branch = completed_meta.get('condition_branch')
-    completed_parent_index = completed_meta.get('condition_parent_index')
+    completed_ancestors = _get_branch_ancestors(raw_steps, completed_step.step_order)
 
     next_step = None
     steps = _get_campaign_steps(clead.campaign)
@@ -376,13 +377,9 @@ def _advance_to_next_step(clead, completed_step, now=None):
     for candidate in steps:
         if candidate.step_order <= completed_step.step_order:
             continue
-        if completed_branch and completed_parent_index is not None:
-            candidate_meta = _get_step_metadata(raw_steps, candidate.step_order)
-            if (
-                candidate_meta.get('condition_parent_index') == completed_parent_index
-                and candidate_meta.get('condition_branch')
-                and candidate_meta.get('condition_branch') != completed_branch
-            ):
+        if completed_ancestors:
+            candidate_ancestors = _get_branch_ancestors(raw_steps, candidate.step_order)
+            if _has_conflicting_branch_ancestor(completed_ancestors, candidate_ancestors):
                 continue
         next_step = candidate
         break
@@ -393,8 +390,18 @@ def _advance_to_next_step(clead, completed_step, now=None):
 
     clead.current_step = None
     clead.next_execution_time = None
+    clead.sending_claimed_at = None
+    clead.sending_claim_token = None
     clead.status = 'FINISHED'
-    clead.save(update_fields=['current_step', 'next_execution_time', 'status'])
+    clead.save(
+        update_fields=[
+            'current_step',
+            'next_execution_time',
+            'sending_claimed_at',
+            'sending_claim_token',
+            'status',
+        ]
+    )
     _maybe_mark_campaign_completed(clead.campaign)
 
 
@@ -405,31 +412,37 @@ def _advance_after_reply_without_yes_branch(clead, completed_step, now=None):
     now = now or timezone.now()
     raw_steps = _get_campaign_raw_steps(clead.campaign)
     condition_index = completed_step.step_order - 1
-    branch_step_orders = {
-        index + 1
-        for index, raw_step in enumerate(raw_steps)
-        if isinstance(raw_step, dict)
-        and _coerce_int(raw_step.get('condition_parent_index')) == condition_index
-        and str(raw_step.get('condition_branch') or '').strip().lower() in {'yes', 'no'}
-    }
+    completed_ancestors = _get_branch_ancestors(raw_steps, completed_step.step_order)
 
-    next_step = next(
-        (
-            candidate
-            for candidate in _get_campaign_steps(clead.campaign)
-            if candidate.step_order > completed_step.step_order
-            and candidate.step_order not in branch_step_orders
-        ),
-        None,
-    )
+    next_step = None
+    for candidate in _get_campaign_steps(clead.campaign):
+        if candidate.step_order <= completed_step.step_order:
+            continue
+        candidate_ancestors = _get_branch_ancestors(raw_steps, candidate.step_order)
+        if condition_index in candidate_ancestors:
+            continue
+        if _has_conflicting_branch_ancestor(completed_ancestors, candidate_ancestors):
+            continue
+        next_step = candidate
+        break
     if next_step:
         _activate_step(clead, next_step, now=now)
         return
 
     clead.current_step = None
     clead.next_execution_time = None
+    clead.sending_claimed_at = None
+    clead.sending_claim_token = None
     clead.status = 'FINISHED'
-    clead.save(update_fields=['current_step', 'next_execution_time', 'status'])
+    clead.save(
+        update_fields=[
+            'current_step',
+            'next_execution_time',
+            'sending_claimed_at',
+            'sending_claim_token',
+            'status',
+        ]
+    )
     _maybe_mark_campaign_completed(clead.campaign)
 
 
@@ -447,34 +460,37 @@ def _execute_non_email_step(clead, step, now=None):
     _advance_to_next_step(clead, step, now=now)
 
 
-def _detect_reply_for_campaign_lead(clead):
+def _detect_reply_for_campaign_lead(clead, *, with_text=False):
+    def result(found, text=None):
+        return (found, text) if with_text else found
+
     if clead.last_replied_at:
-        return True
+        return result(True)
     if clead.status == "REPLIED":
-        return True
+        return result(True)
 
     message_ids = clead.message_ids()
     if not message_ids:
-        return False
+        return result(False)
 
     account = clead.campaign.connected_account
     # Reply lookup reads Gmail threads; custom SMTP/IMAP mailboxes rely on the webhook.
     if not account or account.provider != 'GOOGLE':
-        return False
+        return result(False)
 
     try:
         replies = check_for_replies(account, message_ids, include_identity=True)
     except Exception as err:
         logger.warning(f"Reply lookup failed for {clead.lead.email}: {err}")
-        return False
+        return result(False)
 
     matched = next((mid for mid in reversed(message_ids) if mid in replies), None)
     if matched is None:
-        return False
+        return result(False)
     reply_id, reply_text = _gmail_reply_identity(replies[matched])
     if getattr(django_settings, 'ENABLE_AUTO_REPLY_DETECTION', False):
         _claim_gmail_reply(clead.pk, reply_id, reply_text, timezone.now(), enqueue_only=True)
-    return True
+    return result(True, reply_text)
 
 
 def _execute_condition_event_step(clead, step, event_detected, now=None):
@@ -525,6 +541,27 @@ def _execute_condition_click_step(clead, step, now=None):
     _execute_condition_event_step(clead, step, event_detected, now=now)
 
 
+_OOO_FALLBACK_KEYWORDS = (
+    'out of office', 'out of the office', 'out-of-office', 'automatic reply',
+    'auto-reply', 'autoreply', 'auto reply', 'away from', 'away until',
+    'on leave', 'on vacation', 'on holiday', 'annual leave',
+)
+
+
+def _is_out_of_office_reply(reply_text, clead):
+    """
+    Classify a directly detected reply. The keyword fallback used when AI is
+    unavailable cannot return OUT_OF_OFFICE, so also check common OOO phrases.
+    """
+    category = analyze_reply(
+        reply_text, getattr(clead, 'organization', None), fallback_on_unavailable=True,
+    ).get('category')
+    if category == 'OUT_OF_OFFICE':
+        return True
+    text = (reply_text or '').lower()
+    return any(keyword in text for keyword in _OOO_FALLBACK_KEYWORDS)
+
+
 def _execute_condition_reply_step(clead, step, now=None):
     """
     CONDITION_REPLY behavior:
@@ -537,10 +574,19 @@ def _execute_condition_reply_step(clead, step, now=None):
     yes_branch_step_order = _find_branch_step_order(raw_steps, step.step_order, 'yes')
     no_branch_step_order = _find_branch_step_order(raw_steps, step.step_order, 'no')
 
-    has_reply = _detect_reply_for_campaign_lead(clead)
+    detected = _detect_reply_for_campaign_lead(clead, with_text=True)
+    # Callers that patch the lookup may still return a plain bool.
+    has_reply, reply_text = detected if isinstance(detected, tuple) else (bool(detected), None)
     if has_reply and not clead.last_replied_at:
         clead.last_replied_at = now
-        clead.save(update_fields=['last_replied_at'])
+        update_fields = ['last_replied_at']
+        # Only a reply that is not an out-of-office message counts as human
+        # evidence. When no message text was fetched (reply_text is None) the
+        # reply is left for the classified reply paths.
+        if reply_text is not None and not _is_out_of_office_reply(reply_text, clead):
+            clead.last_human_reply_at = now
+            update_fields.append('last_human_reply_at')
+        clead.save(update_fields=update_fields)
 
     logger.info(
         f"Reply condition evaluated for {clead.lead.email} | status={clead.status} | result={has_reply}"
@@ -637,9 +683,13 @@ def _handle_detected_campaign_reply(clead, now=None, reply_text='', classificati
     # Persist the reply and opt-out without restarting the sequence.
     if clead.status == 'REPLIED':
         category = classification.get('category')
+        if category != 'OUT_OF_OFFICE':
+            if reply_text:
+                clead.reply_classification = category if category in VALID_REPLY_CLASSIFICATIONS else _fallback_classify_reply(reply_text)
+                update_fields.append('reply_classification')
+            clead.last_human_reply_at = now
+            update_fields.append('last_human_reply_at')
         if reply_text and category != 'OUT_OF_OFFICE':
-            clead.reply_classification = category if category in VALID_REPLY_CLASSIFICATIONS else _fallback_classify_reply(reply_text)
-            update_fields.append('reply_classification')
             if clead.reply_classification == 'UNSUBSCRIBE' and not clead.lead.global_unsubscribe:
                 clead.lead.global_unsubscribe = True
                 clead.lead.save(update_fields=['global_unsubscribe'])
@@ -651,6 +701,7 @@ def _handle_detected_campaign_reply(clead, now=None, reply_text='', classificati
         clead.status = 'PAUSED'
         clead.next_execution_time = resume_at
         clead.ooo_resume_at = resume_at
+        # Never clear last_human_reply_at here: an earlier human reply stays counted.
         clead.save(update_fields=['last_replied_at', 'status', 'next_execution_time', 'ooo_resume_at'])
         if first_detected_reply:
             transaction.on_commit(
@@ -678,6 +729,10 @@ def _handle_detected_campaign_reply(clead, now=None, reply_text='', classificati
                 lambda: _queue_outgoing_webhook(clead, 'lead.replied', now=now)
             )
 
+    # Reaching here means the reply was not classified as OUT_OF_OFFICE.
+    clead.last_human_reply_at = now
+    update_fields.append('last_human_reply_at')
+
     has_reply_yes_branch = _campaign_has_condition_reply_yes_branch(clead.campaign)
 
     if clead.current_step and clead.current_step.channel_type == 'CONDITION_REPLY':
@@ -693,7 +748,7 @@ def _handle_detected_campaign_reply(clead, now=None, reply_text='', classificati
         # Recover leads that were closed before the reply was detected.
         if clead.status in {'FINISHED', 'REPLIED'}:
             condition_step = (
-                SequenceStep.objects.filter(
+                SequenceStep.objects.all_tenants().filter(
                     campaign=clead.campaign,
                     channel_type='CONDITION_REPLY',
                 )
@@ -745,7 +800,7 @@ def _lead_domain_is_blocked(lead):
 
     from django.db.models.functions import Lower
 
-    return BlockedDomain.objects.filter(
+    return BlockedDomain.objects.all_tenants().filter(
         organization_id=lead.organization_id,
     ).annotate(normalized_domain=Lower('domain')).filter(
         normalized_domain__in=candidates,
@@ -780,7 +835,7 @@ def _mark_matching_account_leads_bounced(account, failed_recipients, now=None):
         email_query |= Q(lead__email__iexact=recipient)
 
     bounced = 0
-    matching_leads = CampaignLead.objects.filter(
+    matching_leads = CampaignLead.objects.all_tenants().filter(
         email_query,
         campaign__connected_account=account,
         status__in=['ACTIVE', 'ENROLLED', 'FINISHED'],
@@ -877,13 +932,11 @@ def _check_org_email_rate_limit(organization_id, campaign_id=None):
 
     scope_id = organization_id if organization_id is not None else f"campaign:{campaign_id}"
     key = f"email_rate_limit:org:{scope_id}"
-    cache.add(key, 0, timeout=window)
     try:
-        count = cache.incr(key)
-    except ValueError:
-        cache.set(key, 1, timeout=window)
-        count = 1
-    return count <= limit
+        return increment_window_counter(key, window) <= limit
+    except RedisError:
+        logger.warning("Redis unavailable for email rate limit on %s", scope_id)
+        return False
 
 
 @shared_task
@@ -891,7 +944,7 @@ def update_warmup_limits():
     """Apply the limit for the current UTC calendar day to each warming mailbox."""
     today = timezone.now().date()
     final_day = len(MAILBOX_WARMUP_LIMITS) + 1
-    warming = ConnectedEmailAccount.objects.filter(
+    warming = ConnectedEmailAccount.objects.all_tenants().filter(
         warmup_enabled=True, warmup_start_date__lte=today,
     )
     updated = 0
@@ -920,8 +973,8 @@ def _reserve_daily_send(organization, today=None):
     The conditional UPDATE is atomic, so two workers can never both take the last slot.
     """
     today = today or timezone.now().date()
-    DailySendCount.objects.get_or_create(organization=organization, date=today)
-    taken = DailySendCount.objects.filter(
+    DailySendCount.objects.all_tenants().get_or_create(organization=organization, date=today)
+    taken = DailySendCount.objects.all_tenants().filter(
         organization=organization,
         date=today,
         count__lt=organization.global_daily_send_limit,
@@ -931,36 +984,198 @@ def _reserve_daily_send(organization, today=None):
 
 def _release_daily_send(organization, today):
     """Give back a slot taken by _reserve_daily_send when the email was not actually sent."""
-    DailySendCount.objects.filter(
+    DailySendCount.objects.all_tenants().filter(
         organization=organization,
         date=today,
         count__gt=0,
     ).update(count=F('count') - 1)
 
 
-def _reserve_campaign_send(organization, account, today):
-    if account is None or account.daily_send_limit is None:
+def _get_campaign_daily_limit(campaign):
+    """Return the validated positive per-campaign daily send limit, or None if unset."""
+    if campaign is None or not isinstance(campaign.settings, dict):
+        return None
+    raw = campaign.settings.get('daily_limit')
+    if raw is None or isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw if raw > 0 else None
+
+
+def _reserve_campaign_send(organization, account, today, campaign=None):
+    campaign_limit = _get_campaign_daily_limit(campaign)
+    has_mailbox_limit = account is not None and account.daily_send_limit is not None
+    if not has_mailbox_limit and campaign is None:
         return _reserve_daily_send(organization, today)
 
     with transaction.atomic():
         if not _reserve_daily_send(organization, today):
             return False
-        usage, _ = MailboxDailySendCount.objects.get_or_create(mailbox=account, date=today)
-        if MailboxDailySendCount.objects.filter(
-            pk=usage.pk, count__lt=account.daily_send_limit,
-        ).update(count=F('count') + 1):
-            return True
-        transaction.set_rollback(True)
-        return False
+        if has_mailbox_limit:
+            usage, _ = MailboxDailySendCount.objects.get_or_create(mailbox=account, date=today)
+            if not MailboxDailySendCount.objects.filter(
+                pk=usage.pk, count__lt=account.daily_send_limit,
+            ).update(count=F('count') + 1):
+                transaction.set_rollback(True)
+                return False
+        if campaign is not None:
+            # Always track per-campaign usage so tightening daily_limit later today still enforces prior sends.
+            campaign_usage, _ = CampaignDailySendCount.objects.get_or_create(campaign=campaign, date=today)
+            campaign_qs = CampaignDailySendCount.objects.filter(pk=campaign_usage.pk)
+            if campaign_limit is not None:
+                campaign_qs = campaign_qs.filter(count__lt=campaign_limit)
+            if not campaign_qs.update(count=F('count') + 1):
+                transaction.set_rollback(True)
+                return False
+        return True
 
 
-def _release_campaign_send(organization, account, today):
+def _release_campaign_send(organization, account, today, campaign=None):
     with transaction.atomic():
         _release_daily_send(organization, today)
         if account is not None and account.daily_send_limit is not None:
             MailboxDailySendCount.objects.filter(
                 mailbox=account, date=today, count__gt=0,
             ).update(count=F('count') - 1)
+        if campaign is not None:
+            CampaignDailySendCount.objects.filter(
+                campaign=campaign, date=today, count__gt=0,
+            ).update(count=F('count') - 1)
+
+
+SEND_CLAIM_LEASE_SECONDS = 5 * 60
+
+
+def _get_send_claim_lease_seconds():
+    raw = getattr(django_settings, 'CAMPAIGN_SEND_CLAIM_LEASE_SECONDS', SEND_CLAIM_LEASE_SECONDS)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return SEND_CLAIM_LEASE_SECONDS
+    return max(value, 1)
+
+
+def _send_claim_expiry_cutoff(now=None):
+    now = now or timezone.now()
+    return now - timedelta(seconds=_get_send_claim_lease_seconds())
+
+
+def _has_active_send_claim(clead, now=None):
+    if not clead.sending_claimed_at:
+        return False
+    return clead.sending_claimed_at > _send_claim_expiry_cutoff(now)
+
+
+def _queued_claim_token_for_step(step_id):
+    return f"queued:{step_id}"
+
+
+def _new_execution_claim_token():
+    return f"run:{uuid.uuid4().hex}"
+
+
+def _claim_campaign_lead_for_dispatch(campaign_lead_id, step_id, *, now=None):
+    """Atomically claim a CampaignLead for queued dispatch using a stable per-step token.
+
+    Using a stable ``queued:<step_id>`` token allows lease recovery under high
+    queue latency to refresh the lease without invalidating already-queued work
+    that is closest to executing.
+    """
+    now = now or timezone.now()
+    stale_cutoff = _send_claim_expiry_cutoff(now)
+    dispatch_token = _queued_claim_token_for_step(step_id)
+    updated = (
+        CampaignLead.objects.all_tenants()
+        .filter(
+            id=campaign_lead_id,
+            current_step_id=step_id,
+            status__in=['ENROLLED', 'ACTIVE'],
+            next_execution_time__isnull=False,
+            next_execution_time__lte=now,
+        )
+        .filter(Q(sending_claimed_at__isnull=True) | Q(sending_claimed_at__lte=stale_cutoff))
+        .filter(Exists(Campaign.objects.all_tenants().filter(pk=OuterRef('campaign_id'), status='ACTIVE')))
+        .update(sending_claimed_at=now, sending_claim_token=dispatch_token)
+    )
+    return dispatch_token if updated else None
+
+
+def _claim_campaign_lead_for_send(
+    campaign_lead_id,
+    step_id,
+    *,
+    now=None,
+    is_manual=False,
+    expected_token=None,
+):
+    """Atomically acquire a single-use running execution lease on a CampaignLead.
+
+    When ``expected_token`` is provided (e.g. a ``queued:<step_id>`` dispatch
+    token), atomically consumes it by rotating ``sending_claim_token`` to a
+    fresh ``run:<uuid>`` execution token so duplicate deliveries cannot both
+    proceed. Otherwise acquires a fresh ``run:<uuid>`` lease only when
+    unclaimed or when the previous lease has expired.
+    """
+    now = now or timezone.now()
+    claim_filters = {
+        'id': campaign_lead_id,
+        'current_step_id': step_id,
+        'status__in': ['ENROLLED', 'ACTIVE'],
+        'next_execution_time__isnull': False,
+    }
+    if not is_manual:
+        claim_filters['next_execution_time__lte'] = now
+
+    qs = CampaignLead.objects.all_tenants().filter(**claim_filters).filter(
+        Exists(Campaign.objects.all_tenants().filter(pk=OuterRef('campaign_id'), status='ACTIVE'))
+    )
+    if expected_token is not None:
+        qs = qs.filter(sending_claim_token=expected_token)
+    else:
+        stale_cutoff = _send_claim_expiry_cutoff(now)
+        qs = qs.filter(Q(sending_claimed_at__isnull=True) | Q(sending_claimed_at__lte=stale_cutoff))
+
+    execution_token = _new_execution_claim_token()
+    updated = qs.update(sending_claimed_at=now, sending_claim_token=execution_token)
+    return execution_token if updated else None
+
+
+def _refresh_send_claim(campaign_lead_id, claim_token, *, step_id=None, now=None):
+    """Verify the worker still owns ``claim_token`` and refresh its lease timestamp."""
+    if not claim_token:
+        return False
+    now = now or timezone.now()
+    filters = {
+        'id': campaign_lead_id,
+        'sending_claim_token': claim_token,
+        'status__in': ['ENROLLED', 'ACTIVE'],
+    }
+    if step_id is not None:
+        filters['current_step_id'] = step_id
+    updated = (
+        CampaignLead.objects.all_tenants()
+        .filter(**filters)
+        .filter(Exists(Campaign.objects.all_tenants().filter(pk=OuterRef('campaign_id'), status='ACTIVE')))
+        .update(sending_claimed_at=now)
+    )
+    return bool(updated)
+
+
+def _release_send_claim(campaign_lead_id, claim_token, *, expected_claimed_at=None, **extra_updates):
+    """Release an in-flight send lease only if the row still holds ``claim_token``."""
+    if not claim_token:
+        return 0
+    updates = {
+        'sending_claimed_at': None,
+        'sending_claim_token': None,
+        **extra_updates,
+    }
+    filters = {
+        'id': campaign_lead_id,
+        'sending_claim_token': claim_token,
+    }
+    if expected_claimed_at is not None:
+        filters['sending_claimed_at'] = expected_claimed_at
+    return CampaignLead.objects.all_tenants().filter(**filters).update(**updates)
 
 
 def _start_of_next_day(now=None):
@@ -969,25 +1184,43 @@ def _start_of_next_day(now=None):
 
 
 @shared_task(bind=True, max_retries=5)
-def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=None):
+def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=None, claim_token=None):
     """
     Dispatch an email through the selected connected account or fall back to mock logging.
     """
-    
+    active_claim_token = None
+    keep_claim_for_retry = False
+    provider_accepted = False
     try:
-        clead = CampaignLead.objects.select_related('lead', 'campaign__connected_account').get(id=campaign_lead_id)
-        step = SequenceStep.objects.get(id=step_id)
+        clead = CampaignLead.objects.all_tenants().select_related('lead', 'campaign__connected_account').get(id=campaign_lead_id)
+        step = SequenceStep.objects.all_tenants().get(id=step_id)
         now = timezone.now()
 
         if (
             clead.campaign.status != 'ACTIVE'
             or clead.status not in ('ENROLLED', 'ACTIVE')
+            or clead.current_step_id != step.id
             or (not is_manual and (clead.next_execution_time is None or clead.next_execution_time > now))
         ):
             logger.info(
                 f"Skipping email step for {clead.lead.email} on step {step.step_order} "
                 f"(campaign_status={clead.campaign.status}, lead_status={clead.status}, "
+                f"current_step_id={clead.current_step_id}, expected_step_id={step.id}, "
                 f"next_execution_time={clead.next_execution_time})."
+            )
+            return
+
+        if claim_token is not None:
+            if clead.sending_claim_token != claim_token:
+                logger.info(
+                    f"Skipping stale send claim for {clead.lead.email} on step {step.step_order}"
+                )
+                return
+            active_claim_token = claim_token
+        elif _has_active_send_claim(clead, now):
+            logger.info(
+                f"Skipping send for {clead.lead.email} on step {step.step_order}; "
+                f"an active sending lease is already held."
             )
             return
 
@@ -998,58 +1231,77 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
             clead.status = 'FINISHED'
             clead.current_step = None
             clead.next_execution_time = None
-            clead.save(update_fields=['status', 'current_step', 'next_execution_time'])
+            clead.sending_claimed_at = None
+            clead.sending_claim_token = None
+            clead.save(
+                update_fields=[
+                    'status',
+                    'current_step',
+                    'next_execution_time',
+                    'sending_claimed_at',
+                    'sending_claim_token',
+                ]
+            )
+            active_claim_token = None
+            _maybe_mark_campaign_completed(clead.campaign)
             return
 
         if step.channel_type != 'EMAIL':
+            if active_claim_token:
+                _release_send_claim(clead.id, active_claim_token)
+                active_claim_token = None
             _execute_non_email_step(clead, step)
             return
 
         if _skip_blocked_domain_lead(clead):
+            if active_claim_token:
+                _release_send_claim(clead.id, active_claim_token)
+                active_claim_token = None
             return
 
         if not _check_org_email_rate_limit(clead.campaign.organization_id, clead.campaign_id):
             logger.warning(
-                f"Rate limit exceeded for organization {clead.campaign.organization_id}; "
+                f"Rate limit blocked send for organization {clead.campaign.organization_id}; "
                 f"deferring email to {clead.lead.email}"
             )
             if not getattr(django_settings, 'CELERY_TASK_ALWAYS_EAGER', False):
                 window = int(getattr(django_settings, 'ORG_EMAIL_RATE_WINDOW_SECONDS', 60))
                 target_queue = 'fast' if (is_manual or priority == 'fast') else 'bulk'
+                if active_claim_token:
+                    keep_claim_for_retry = True
                 raise self.retry(countdown=min(window, 10), queue=target_queue)
             return
 
-        # Atomic guard: claim this send by nullifying next_execution_time only while
-        # the campaign and lead remain active and (for scheduled runs) due.
-        # Check campaign status via Exists so lead predicates stay on the updated row.
-        claim_filters = {
-            'id': campaign_lead_id,
-            'current_step_id': step_id,
-            'status__in': ['ENROLLED', 'ACTIVE'],
-            'next_execution_time__isnull': False,
-        }
-        if not is_manual:
-            claim_filters['next_execution_time__lte'] = now
-
-        claimed = (
-            CampaignLead.objects.filter(**claim_filters)
-            .filter(Exists(Campaign.objects.filter(pk=OuterRef('campaign_id'), status='ACTIVE')))
-            .update(next_execution_time=None)
+        # Atomic guard: consume any dispatch token (rotating to a single-use
+        # run:<uuid> execution token) or acquire a fresh execution lease
+        # without nullifying next_execution_time.
+        claimed_token = _claim_campaign_lead_for_send(
+            campaign_lead_id,
+            step_id,
+            now=now,
+            is_manual=is_manual,
+            expected_token=claim_token,
         )
-        if not claimed:
+        if not claimed_token:
             logger.info(
                 f"Skipping duplicate or ineligible send for {clead.lead.email} on step {step.step_order}"
             )
+            active_claim_token = None
             return
+        active_claim_token = claimed_token
 
         organization = clead.campaign.organization
         account = clead.campaign.connected_account
         quota_now = timezone.now()
-        if not _reserve_campaign_send(organization, account, quota_now.date()):
-            clead.next_execution_time = _start_of_next_day(quota_now)
-            clead.save(update_fields=['next_execution_time'])
+        if not _reserve_campaign_send(organization, account, quota_now.date(), campaign=clead.campaign):
+            _release_send_claim(
+                clead.id,
+                active_claim_token,
+                next_execution_time=_start_of_next_day(quota_now),
+            )
+            active_claim_token = None
             logger.info(
-                f"Organization or mailbox daily send limit reached; "
+                f"Organization, mailbox, or campaign daily send limit reached; "
                 f"deferring {clead.lead.email} to tomorrow."
             )
             return
@@ -1062,6 +1314,17 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                 body = rewrite_email_links(body, campaign_lead_id, step_id, organization=clead.organization)
             if _campaign_tracking_enabled(clead.campaign, 'track_opens'):
                 body = inject_open_tracking_pixel(body, campaign_lead_id, step_id, organization=clead.organization)
+
+            # Re-verify and extend lease right before calling the external provider
+            # so a worker whose lease expired during slow AI personalization never
+            # sends after another worker has taken over.
+            if not _refresh_send_claim(clead.id, active_claim_token, step_id=step.id):
+                logger.warning(
+                    f"Lost sending lease before provider dispatch for {clead.lead.email} "
+                    f"on step {step.step_order}; aborting duplicate send."
+                )
+                _release_campaign_send(organization, account, quota_now.date(), campaign=clead.campaign)
+                return
 
             if account:
                 history = clead.message_ids()
@@ -1079,6 +1342,7 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                         references=clead.gmail_references,
                         return_metadata=True,
                     )
+                    provider_accepted = True
                     # Older adapters and existing test doubles return only the API ID.
                     if isinstance(result, dict):
                         message_id = result['id']
@@ -1098,16 +1362,36 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                         unsubscribe_url=build_unsubscribe_url(clead.lead),
                         references=history,
                     )
+                    provider_accepted = True
                     logger.info(f"SMTP SENT to {clead.lead.email} | msg_id={message_id}")
                 else:
                     raise RuntimeError(f"Unsupported email provider: {account.provider}")
             else:
+                provider_accepted = True
                 logger.info(f"Mock SENDING EMAIL to {clead.lead.email} | Subject: {subject}")
         except Exception as send_err:
             logger.error(f"Email send failed for {clead.lead.email}: {send_err}")
-            _release_campaign_send(organization, account, quota_now.date())
-            clead.next_execution_time = timezone.now() + timedelta(minutes=15)
-            clead.save(update_fields=['next_execution_time'])
+            _release_campaign_send(organization, account, quota_now.date(), campaign=clead.campaign)
+            _release_send_claim(
+                clead.id,
+                active_claim_token,
+                next_execution_time=timezone.now() + timedelta(minutes=15),
+            )
+            active_claim_token = None
+            return
+
+        # Conditional finalization: only mutate lead state and advance step if
+        # this worker still owns the execution token, preventing an expired
+        # worker from clearing a replacement worker's claim.
+        if not CampaignLead.objects.all_tenants().filter(
+            pk=clead.id,
+            sending_claim_token=active_claim_token,
+        ).exists():
+            logger.warning(
+                f"Skipping post-send finalization for {clead.lead.email} on step {step.step_order}; "
+                f"sending lease was taken over."
+            )
+            active_claim_token = None
             return
 
         if account:
@@ -1118,12 +1402,21 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                 'gmail_thread_subject', 'gmail_references',
             ])
 
-        Campaign.objects.filter(id=clead.campaign_id).update(last_sent_at=timezone.now())
+        Campaign.objects.all_tenants().filter(id=clead.campaign_id).update(last_sent_at=timezone.now())
 
         _advance_to_next_step(clead, step)
+        active_claim_token = None
 
     except Exception as e:
+        if keep_claim_for_retry:
+            raise
         logger.error(f"Failed to send email step: {e}")
+    finally:
+        # Never release the claim if the provider already accepted the email
+        # and a post-send DB write failed; doing so would cause the next
+        # scheduler tick to resend the same step immediately.
+        if active_claim_token and not keep_claim_for_retry and not provider_accepted:
+            _release_send_claim(campaign_lead_id, active_claim_token)
 
 
 @shared_task
@@ -1144,12 +1437,15 @@ def process_active_leads_once(now=None, time_budget_seconds=None, campaign_id=No
     picked up by the next pass.
     """
     now = now or timezone.now()
+    stale_cutoff = _send_claim_expiry_cutoff(now)
     deadline = time.monotonic() + time_budget_seconds if time_budget_seconds else None
 
-    ready_leads = CampaignLead.objects.filter(
+    ready_leads = CampaignLead.objects.all_tenants().filter(
+        Q(next_execution_time__isnull=True) | Q(next_execution_time__lte=now),
+        Q(sending_claimed_at__isnull=True) | Q(sending_claimed_at__lte=stale_cutoff),
         status__in=['ENROLLED', 'ACTIVE'],
         campaign__status='ACTIVE',
-    ).select_related('campaign', 'current_step', 'lead')
+    ).select_related('campaign', 'current_step', 'lead').order_by('next_execution_time', 'created_at')
     if campaign_id is not None:
         ready_leads = ready_leads.filter(campaign_id=campaign_id)
 
@@ -1166,12 +1462,26 @@ def process_active_leads_once(now=None, time_budget_seconds=None, campaign_id=No
             clead.status = 'FINISHED'
             clead.current_step = None
             clead.next_execution_time = None
-            clead.save(update_fields=['status', 'current_step', 'next_execution_time'])
+            clead.sending_claimed_at = None
+            clead.sending_claim_token = None
+            clead.save(
+                update_fields=[
+                    'status',
+                    'current_step',
+                    'next_execution_time',
+                    'sending_claimed_at',
+                    'sending_claim_token',
+                ]
+            )
+            _maybe_mark_campaign_completed(clead.campaign)
             processed += 1
             continue
 
         lead_processed = False
         for _ in range(20):
+            if _has_active_send_claim(clead, now):
+                break
+
             if not clead.current_step:
                 if clead.status not in {'ENROLLED', 'ACTIVE'}:
                     break
@@ -1196,11 +1506,43 @@ def process_active_leads_once(now=None, time_budget_seconds=None, campaign_id=No
             if clead.current_step.channel_type == 'EMAIL':
                 prev_step_id = clead.current_step_id
                 prev_next_time = clead.next_execution_time
-                send_email_step.delay(clead.id, clead.current_step.id)
-                lead_processed = True
                 if not eager_mode:
+                    claim_token = _claim_campaign_lead_for_dispatch(
+                        clead.id,
+                        clead.current_step_id,
+                        now=now,
+                    )
+                    if not claim_token:
+                        break
+                    try:
+                        send_email_step.delay(
+                            str(clead.id),
+                            str(clead.current_step.id),
+                            claim_token=claim_token,
+                        )
+                    except Exception:
+                        _release_send_claim(
+                            clead.id,
+                            claim_token,
+                            expected_claimed_at=now,
+                        )
+                        raise
+                    lead_processed = True
                     break
-                clead.refresh_from_db(fields=['current_step', 'next_execution_time', 'status'])
+
+                send_email_step.delay(str(clead.id), str(clead.current_step.id))
+                lead_processed = True
+                clead.refresh_from_db(
+                    fields=[
+                        'current_step',
+                        'next_execution_time',
+                        'status',
+                        'sending_claimed_at',
+                        'sending_claim_token',
+                    ]
+                )
+                if _has_active_send_claim(clead, now):
+                    break
                 if clead.current_step_id == prev_step_id and clead.next_execution_time == prev_next_time:
                     # Task likely queued/mocked but not executed inline; avoid repeated dispatch.
                     break
@@ -1210,7 +1552,15 @@ def process_active_leads_once(now=None, time_budget_seconds=None, campaign_id=No
 
             _execute_non_email_step(clead, clead.current_step, now=now)
             lead_processed = True
-            clead.refresh_from_db(fields=['current_step', 'next_execution_time', 'status'])
+            clead.refresh_from_db(
+                fields=[
+                    'current_step',
+                    'next_execution_time',
+                    'status',
+                    'sending_claimed_at',
+                    'sending_claim_token',
+                ]
+            )
 
         if lead_processed:
             processed += 1
@@ -1222,7 +1572,7 @@ def process_active_leads_once(now=None, time_budget_seconds=None, campaign_id=No
 def resume_ooo_paused_lead(campaign_lead_id, expected_resume_at):
     """Resume only the OOO pause created for this exact scheduled timestamp."""
     try:
-        clead = CampaignLead.objects.get(pk=campaign_lead_id)
+        clead = CampaignLead.objects.all_tenants().get(pk=campaign_lead_id)
     except CampaignLead.DoesNotExist:
         return {'status': 'skipped', 'reason': 'lead_not_found'}
 
@@ -1253,7 +1603,7 @@ def _gmail_reply_identity(reply):
 def _claim_gmail_reply(lead_id, reply_id=None, reply_text=None, detected_at=None, *, enqueue_only=False):
     """Persist arrivals before leasing the oldest pending reply."""
     with transaction.atomic():
-        current = CampaignLead.objects.select_for_update().filter(pk=lead_id).first()
+        current = CampaignLead.objects.all_tenants().select_for_update().filter(pk=lead_id).first()
         if current is None:
             return None
         queue = list(current.pending_reply_queue)
@@ -1281,7 +1631,7 @@ def _claim_gmail_reply(lead_id, reply_id=None, reply_text=None, detected_at=None
 
 def _release_gmail_reply_claim(lead_id, token):
     with transaction.atomic():
-        current = CampaignLead.objects.select_for_update().filter(pk=lead_id).first()
+        current = CampaignLead.objects.all_tenants().select_for_update().filter(pk=lead_id).first()
         if current and (current.reply_processing_claim or {}).get('token') == token:
             current.reply_processing_claim = {}
             current.save(update_fields=['reply_processing_claim'])
@@ -1297,7 +1647,7 @@ def _process_gmail_reply(lead_id, reply_id=None, reply_text=None, detected_at=No
     try:
         classification = analyze_reply(item['text'], organization, fallback_on_unavailable=True)
         with transaction.atomic():
-            current = CampaignLead.objects.select_for_update().filter(pk=lead_id).first()
+            current = CampaignLead.objects.all_tenants().select_for_update().filter(pk=lead_id).first()
             if (current is None or (current.reply_processing_claim or {}).get('token') != token
                     or item['id'] in current.processed_reply_ids):
                 return False
@@ -1310,7 +1660,8 @@ def _process_gmail_reply(lead_id, reply_id=None, reply_text=None, detected_at=No
                 category = classification.get('category')
                 if category in VALID_REPLY_CLASSIFICATIONS:
                     current.reply_classification = category
-                    current.save(update_fields=['reply_classification'])
+                    current.last_human_reply_at = parse_datetime(item['at']) or timezone.now()
+                    current.save(update_fields=['reply_classification', 'last_human_reply_at'])
                     if category == 'UNSUBSCRIBE' and not current.lead.global_unsubscribe:
                         current.lead.global_unsubscribe = True
                         current.lead.save(update_fields=['global_unsubscribe'])
@@ -1332,7 +1683,7 @@ def poll_gmail_for_replies():
     if not getattr(django_settings, 'ENABLE_AUTO_REPLY_DETECTION', False):
         return "Reply polling disabled"
 
-    active_leads = CampaignLead.objects.filter(
+    active_leads = CampaignLead.objects.all_tenants().filter(
         Q(last_sent_message_id__isnull=False) | ~Q(sent_message_ids=[]),
         status__in=['ACTIVE', 'ENROLLED', 'FINISHED'],
         campaign__connected_account__provider='GOOGLE',
@@ -1391,7 +1742,7 @@ def poll_gmail_for_replies():
                 )
 
     # Retry durable pending replies even if Gmail now returns a newer message.
-    pending_ids = CampaignLead.objects.exclude(pending_reply_queue=[]).values_list('pk', flat=True)
+    pending_ids = CampaignLead.objects.all_tenants().exclude(pending_reply_queue=[]).values_list('pk', flat=True)
     for lead_id in list(pending_ids):
         try:
             _process_gmail_reply(lead_id)
@@ -1409,13 +1760,14 @@ def check_imap_bounces():
     if not getattr(django_settings, 'ENABLE_AUTO_BOUNCE_DETECTION', True):
         return "Bounce polling disabled"
 
-    accounts = (
-        ConnectedEmailAccount._default_manager.filter(
-            campaigns__enrolled_leads__last_sent_message_id__isnull=False,
-            campaigns__enrolled_leads__status__in=['ACTIVE', 'ENROLLED', 'FINISHED'],
-        )
-        .distinct()
+    # Exists keeps every condition on the same lead. A negated filter across the join
+    # would drop accounts that also have a lead with no sent messages.
+    sent_leads = CampaignLead.objects.all_tenants().filter(
+        Q(last_sent_message_id__isnull=False) | ~Q(sent_message_ids=[]),
+        campaign__connected_account=OuterRef('pk'),
+        status__in=['ACTIVE', 'ENROLLED', 'FINISHED'],
     )
+    accounts = ConnectedEmailAccount.objects.all_tenants().filter(Exists(sent_leads))
 
     total_bounced = 0
     scanned_messages = 0
@@ -1423,11 +1775,11 @@ def check_imap_bounces():
         try:
             if account.provider == 'GOOGLE':
                 candidates = find_gmail_bounce_candidates(account)
-            elif account.provider == 'CUSTOM':
+            elif account.provider in ('CUSTOM', 'SMTP') and account.imap_host:
                 candidates = find_imap_bounce_candidates(account)
             else:
                 logger.info(
-                    f"Skipping bounce polling for {account.email_address}: provider {account.provider} is not supported yet."
+                    f"Skipping bounce polling for {account.email_address}: no supported inbox for provider {account.provider}."
                 )
                 continue
         except Exception as exc:

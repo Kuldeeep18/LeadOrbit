@@ -262,6 +262,23 @@ test('lead form announces save pending and validation failure without injecting 
     release();
     await expect(page.locator('#lead-save-status')).toHaveText('Lead was not saved.');
     await expect(page.locator('#lead-form-error')).toContainText(markup);
+
+    // Verify the invalid email field is accessible.
+    const emailInput = page.locator('#lead-email');
+    const emailError = page.locator('#lead-email-error');
+
+    await expect(emailInput).toHaveAttribute('aria-invalid', 'true');
+    await expect(emailInput).toHaveAttribute('aria-describedby', 'lead-email-error');
+    await expect(emailError).toHaveText(markup);
+
+    // Correct the email and verify the invalid state is cleared.
+    await emailInput.fill('corrected@example.test');
+
+    await expect(emailInput).toHaveAttribute('aria-invalid', 'false');
+    await expect(emailInput).not.toHaveClass(/is-invalid/);
+    await expect(emailError).toBeEmpty();
+    await expect(page.locator('#lead-form-error')).toBeHidden();
+
     await expectNoInjectedMarkup(page);
 });
 
@@ -285,4 +302,91 @@ test('deleting a sequence step asks for confirmation in an accessible dialog', a
     await dialog.getByRole('button', { name: 'Delete' }).click();
     await expect(dialog).toBeHidden();
     await expect(stepNodes).toHaveCount(initialCount - 1);
+});
+
+test('builder top bar exposes a named back link and keyboard tabs', async ({ page, mockApi }) => {
+    await mockBuilder(mockApi);
+    await page.goto('/campaign-builder.html?id=campaign-id');
+    await expect(page.getByRole('link', { name: 'Back to campaigns' })).toHaveAttribute('href', '/campaigns.html');
+    const tabs = page.getByRole('tablist', { name: 'Campaign builder sections' });
+    const sequence = tabs.getByRole('tab', { name: 'Sequence' });
+    const leads = tabs.getByRole('tab', { name: 'Lead list' });
+    const launch = tabs.getByRole('tab', { name: 'Launch' });
+    await expect(page.locator('.flow-node[data-index]')).toHaveCount(7);
+    await expect(sequence).toHaveAttribute('aria-selected', 'true');
+
+    // Arrow keys move focus without opening a tab.
+    await sequence.focus();
+    await page.keyboard.press('ArrowLeft');
+    await expect(launch).toBeFocused();
+    await page.keyboard.press('Home');
+    await page.keyboard.press('ArrowRight');
+    await expect(leads).toBeFocused();
+    await expect(sequence).toHaveAttribute('aria-selected', 'true');
+
+    await page.keyboard.press('Enter');
+    await expect(page.getByRole('tabpanel', { name: 'Lead list' })).toContainText('Select leads for this campaign');
+    await expect(leads).toHaveAttribute('aria-selected', 'true');
+    await expect(leads).toHaveAttribute('tabindex', '0');
+    await expect(sequence).toHaveAttribute('aria-selected', 'false');
+    await expect(sequence).toHaveAttribute('tabindex', '-1');
+
+    await page.keyboard.press('End');
+    await page.keyboard.press('Space');
+    await expect(page.getByRole('tabpanel', { name: 'Launch' })).toContainText('Launch campaign');
+    await expect(launch).toBeFocused();
+});
+
+test('builder steps open from the keyboard and their icon buttons are named', async ({ page, mockApi }) => {
+    await mockBuilder(mockApi);
+    await page.goto('/campaign-builder.html?id=campaign-id');
+    const canvas = page.locator('#canvas');
+    const email = canvas.getByRole('button', { name: /^Edit step 1: Email/ });
+    const manual = canvas.getByRole('button', { name: /^Edit step 2:/ });
+    await email.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('#ep-body')).toBeVisible();
+    await expect(email).toHaveAttribute('aria-pressed', 'true');
+    await expect(email).toBeFocused();
+    await manual.focus();
+    await page.keyboard.press('Space');
+    await expect(page.locator('#ep-manual-desc')).toBeVisible();
+    await expect(manual).toBeFocused();
+    await expect(email).toHaveAttribute('aria-pressed', 'false');
+    await canvas.getByRole('button', { name: /^Edit step 6: Opened email/ }).press('Enter');
+    await expect(page.locator('#ep-cond-time')).toBeVisible();
+
+    for (const name of ['Delete step 1', 'Delete step 6', 'Add step before step 1', 'Add step at the end',
+        'Add step to Yes branch of step 6', 'Add step to No branch of step 6']) {
+        await expect(canvas.getByRole('button', { name, exact: true })).toHaveAttribute('type', 'button');
+    }
+});
+
+test('builder step fields have labels and merge tags work from the keyboard', async ({ page, mockApi }) => {
+    await mockBuilder(mockApi);
+    await page.goto('/campaign-builder.html?id=campaign-id');
+    const fields = [
+        [0, { 'Sender for email steps': 'sender-account-select', 'Insert Tag': 'merge-tag-select', Subject: 'ep-subject', Body: 'ep-body' }],
+        [1, { 'Task description': 'ep-manual-desc' }],
+        [2, { 'Action type': 'ep-linkedin-action', 'Action notes': 'ep-linkedin-desc' }],
+        [3, { 'Message body': 'ep-sms-body' }],
+        [4, { 'Call script / notes': 'ep-call-desc' }],
+        [5, { 'Check within': 'ep-cond-time' }],
+        [6, { 'Wait duration': 'ep-delay-val', 'Wait duration unit': 'ep-delay-unit' }],
+    ];
+    const panel = page.locator('#editor-content');
+    for (const [index, labels] of fields) {
+        await page.locator(`.flow-node[data-index="${index}"] .node-select`).press('Enter');
+        for (const [label, id] of Object.entries(labels)) {
+            await expect(panel.getByLabel(label, { exact: true })).toHaveAttribute('id', id);
+        }
+    }
+    for (const [index, id] of [[0, 'ep-body'], [3, 'ep-sms-body']]) {
+        await page.locator(`.flow-node[data-index="${index}"] .node-select`).press('Enter');
+        const field = page.locator('#' + id);
+        await field.fill('');
+        await panel.getByRole('group', { name: 'Merge Tags' }).getByRole('button', { name: '{{firstName}}' }).press('Enter');
+        await expect(field).toHaveValue('{{firstName}}');
+        await expect(field).toBeFocused();
+    }
 });

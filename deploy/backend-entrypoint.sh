@@ -13,7 +13,8 @@ case "$1" in
       --access-logfile -
     ;;
   worker)
-    exec celery -A backend worker --loglevel=INFO --concurrency="${CELERY_CONCURRENCY:-2}"
+    exec celery -A backend worker --loglevel=INFO --concurrency="${CELERY_CONCURRENCY:-2}" \
+      -Q "${CELERY_QUEUES:-default,fast,bulk}"
     ;;
   beat)
     exec celery -A backend beat --loglevel=INFO --schedule /tmp/celerybeat-schedule

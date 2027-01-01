@@ -1,20 +1,64 @@
 import logging
+import os
+import runpy
+import sys
 import uuid
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from django.core.cache import cache
 from django.http import HttpResponse
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from rest_framework.test import APITestCase
 
+from backend import settings as backend_settings
 from campaigns.views import CampaignViewSet
 from leads.models import Lead
 from tenants.middleware import TenantIsolationMiddleware
 from tenants.models import Organization
 from tenants.security import RateLimitMiddleware, SecurityHeadersMiddleware, get_client_ip
-from tenants.throttles import TenantAIThrottle, TenantRateThrottle
+from tenants.throttles import CampaignTestSendThrottle, TenantAIThrottle, TenantRateThrottle
 from users.models import User
+
+
+class CacheSettingsTests(SimpleTestCase):
+    def cache_config(self, testing=False, **env):
+        argv = ['manage.py', 'test' if testing else 'runserver']
+        with patch.dict(os.environ, {'DEBUG': 'True', **env}, clear=True), \
+                patch.object(sys, 'argv', argv), patch('dotenv.load_dotenv'):
+            return runpy.run_path(backend_settings.__file__)['CACHES']['default']
+
+    def test_explicit_cache_wins_even_with_eager_tasks(self):
+        for eager in ('true', 'false'):
+            with self.subTest(eager=eager):
+                config = self.cache_config(
+                    CACHE_URL='rediss://cache:6379/2',
+                    CELERY_BROKER_URL='redis://broker:6379/0',
+                    CELERY_TASK_ALWAYS_EAGER=eager,
+                )
+                self.assertEqual(config['BACKEND'], 'django.core.cache.backends.redis.RedisCache')
+                self.assertEqual(config['LOCATION'], 'rediss://cache:6379/2')
+                self.assertEqual(config['OPTIONS']['socket_connect_timeout'], 1)
+                self.assertEqual(config['OPTIONS']['socket_timeout'], 1)
+
+    def test_non_eager_workers_share_configured_redis_broker(self):
+        config = self.cache_config(
+            CELERY_BROKER_URL='redis://broker:6379/0', CELERY_TASK_ALWAYS_EAGER='false',
+        )
+        self.assertEqual(config['BACKEND'], 'django.core.cache.backends.redis.RedisCache')
+        self.assertEqual(config['LOCATION'], 'redis://broker:6379/0')
+
+    def test_local_cache_without_redis_or_during_tests(self):
+        for env in (
+            {},
+            {'CELERY_TASK_ALWAYS_EAGER': 'false'},
+            {'CELERY_BROKER_URL': 'redis://broker:6379/0', 'CELERY_TASK_ALWAYS_EAGER': 'true'},
+            {'CELERY_BROKER_URL': 'amqp://broker', 'CELERY_TASK_ALWAYS_EAGER': 'false'},
+            {'testing': True, 'CACHE_URL': 'redis://cache:6379/2'},
+        ):
+            with self.subTest(env=env):
+                config = self.cache_config(**env)
+                self.assertEqual(config['BACKEND'], 'django.core.cache.backends.locmem.LocMemCache')
 
 
 class ClientIpTests(SimpleTestCase):
@@ -72,6 +116,32 @@ class RedisRateLimitMiddlewareTests(TestCase):
         cache.clear()
         RateLimitMiddleware._requests.clear()
 
+    @override_settings(
+        API_RATE_LIMIT_PER_MINUTE=1,
+        CACHES={'default': {
+            'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+            'LOCATION': 'redis://localhost/2',
+        }},
+    )
+    def test_expired_redis_counter_starts_a_new_timed_window(self):
+        middleware = RateLimitMiddleware(lambda request: None)
+        request = RequestFactory().get('/api/v1/leads/')
+        with patch.object(cache._cache, 'get_client') as get_client:
+            client = get_client.return_value
+            transaction = client.pipeline.return_value.__enter__.return_value
+            # SET NX succeeds again once the previous window has expired.
+            transaction.execute.side_effect = [[None, 2], [True, 1]]
+            self.assertEqual(middleware.process_request(request).status_code, 429)
+            self.assertIsNone(middleware.process_request(request))
+
+        key = get_client.call_args.args[0]
+        self.assertEqual(client.pipeline.call_args_list, [call(transaction=True)] * 2)
+        self.assertEqual(transaction.method_calls, [
+            call.set(key, 0, ex=middleware.WINDOW_SECONDS, nx=True),
+            call.incr(key),
+            call.execute(),
+        ] * 2)
+
     def test_per_endpoint_rate_limits(self):
         from django.test import RequestFactory, override_settings
         from tenants.security import RateLimitMiddleware
@@ -89,6 +159,30 @@ class RedisRateLimitMiddlewareTests(TestCase):
 
             # General API endpoint still has its own quota
             self.assertIsNone(mw.process_request(rf.get('/api/v1/leads/')))
+
+    def test_public_auth_endpoints_use_the_auth_rate_limit(self):
+        from django.test import RequestFactory, override_settings
+        from tenants.security import RateLimitMiddleware
+
+        rf = RequestFactory()
+        mw = RateLimitMiddleware(lambda req: None)
+        paths = (
+            '/api/v1/auth/resend-verification/',
+            '/api/v1/auth/verify-email/',
+            '/api/v1/auth/google/login',
+            '/api/v1/auth/google/callback',
+        )
+        with override_settings(API_RATE_LIMIT_PER_MINUTE=5, AUTH_RATE_LIMIT_PER_MINUTE=2):
+            for path in paths:
+                with self.subTest(path=path):
+                    from django.core.cache import cache
+                    cache.clear()
+                    RateLimitMiddleware._requests.clear()
+                    self.assertIsNone(mw.process_request(rf.post(path)))
+                    self.assertIsNone(mw.process_request(rf.post(path)))
+                    blocked = mw.process_request(rf.post(path))
+                    self.assertIsNotNone(blocked)
+                    self.assertEqual(blocked.status_code, 429)
 
     def test_graceful_fallback_when_cache_unavailable(self):
         from unittest.mock import patch
@@ -112,6 +206,20 @@ class TenantThrottleKeyTests(SimpleTestCase):
         request = RequestFactory().get('/api/v1/leads/')
         request.user = user
         return request
+
+    def test_redis_failure_keeps_local_throttle_history(self):
+        from redis.exceptions import ConnectionError
+
+        for throttle in (TenantRateThrottle, TenantAIThrottle, CampaignTestSendThrottle):
+            for operation in ('get', 'set'):
+                with self.subTest(throttle=throttle, operation=operation):
+                    user = SimpleNamespace(is_authenticated=True, organization_id=uuid.uuid4(), pk=uuid.uuid4())
+                    request = self._request_for(user)
+                    with patch.object(throttle, 'rate', '1/minute', create=True), patch.object(
+                        cache, operation, side_effect=ConnectionError('Redis down')
+                    ):
+                        self.assertTrue(throttle().allow_request(request, None))
+                        self.assertFalse(throttle().allow_request(request, None))
 
     def test_same_tenant_uses_the_same_bucket(self):
         organization_id = uuid.uuid4()
@@ -474,3 +582,76 @@ class SecurityHeadersMiddlewareTests(SimpleTestCase):
                 self.assertEqual(result.status_code, status_code)
                 self.assertEqual(result['X-Content-Type-Options'], 'nosniff')
                 self.assertEqual(result['X-Frame-Options'], 'DENY')
+
+
+class JWTIsolationTests(APITestCase):
+    def test_real_bearer_token_scopes_manager_and_rejects_foreign_lead(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+        from tenants.middleware import get_current_tenant
+        org_a = Organization.objects.create(name='JWT A')
+        org_b = Organization.objects.create(name='JWT B')
+        user = User.objects.create_user(email='jwt-a@example.com', password='StrongPass123!', organization=org_a, role=User.ROLE_ADMIN)
+        own = Lead.objects.create(organization=org_a, email='own@example.com')
+        foreign = Lead.objects.create(organization=org_b, email='foreign@example.com')
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + str(RefreshToken.for_user(user).access_token))
+        from leads.views import LeadViewSet
+        # Deliberately remove view-level organization filtering to exercise
+        # the manager independently, after real JWT authentication.
+        with patch.object(LeadViewSet, 'get_queryset', lambda self: Lead.objects.all()):
+            self.assertEqual(self.client.get(f'/api/v1/leads/{own.pk}/').status_code, 200)
+            self.assertEqual(self.client.get(f'/api/v1/leads/{foreign.pk}/').status_code, 404)
+        self.assertIsNone(get_current_tenant())
+
+    def test_manager_fails_closed_inside_anonymous_request(self):
+        from tenants.middleware import TenantMiddleware
+        org = Organization.objects.create(name='Anonymous scope')
+        Lead.objects.create(organization=org, email='private@example.com')
+        def view(request):
+            self.assertFalse(Lead.objects.exists())
+            self.assertTrue(Lead.objects.all_tenants().exists())
+            return HttpResponse('ok')
+        TenantMiddleware(view)(RequestFactory().get('/'))
+
+    def test_real_jwt_rejects_foreign_campaign_and_account_mutations(self):
+        from campaigns.models import Campaign, ConnectedEmailAccount
+        from rest_framework_simplejwt.tokens import RefreshToken
+        org_a = Organization.objects.create(name='Mutation A')
+        org_b = Organization.objects.create(name='Mutation B')
+        user = User.objects.create_user(email='mutation-a@example.com', password='StrongPass123!', organization=org_a, role=User.ROLE_ADMIN)
+        campaign = Campaign.objects.create(organization=org_b, name='Private campaign')
+        account = ConnectedEmailAccount.objects.create(organization=org_b, email_address='private@example.com')
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + str(RefreshToken.for_user(user).access_token))
+        self.assertEqual(self.client.get(f'/api/v1/campaigns/{campaign.pk}/').status_code, 404)
+        self.assertEqual(self.client.delete(f'/api/v1/campaigns/{campaign.pk}/').status_code, 404)
+        self.assertEqual(self.client.delete(f'/api/v1/connected-accounts/{account.pk}/').status_code, 404)
+        self.assertTrue(Campaign.objects.all_tenants().filter(pk=campaign.pk).exists())
+        self.assertTrue(ConnectedEmailAccount.objects.all_tenants().filter(pk=account.pk).exists())
+
+
+class TenantContextCleanupTests(SimpleTestCase):
+    def test_nested_request_restores_context_on_exception(self):
+        from tenants.middleware import (
+            TenantMiddleware, get_current_tenant, in_tenant_request,
+            set_current_tenant,
+        )
+
+        outer = object()
+        inner = object()
+
+        def fail(request):
+            self.assertTrue(in_tenant_request())
+            self.assertIsNone(get_current_tenant())
+            set_current_tenant(inner)
+            raise RuntimeError('request failed')
+
+        def respond(request):
+            set_current_tenant(outer)
+            with self.assertRaises(RuntimeError):
+                TenantMiddleware(fail)(request)
+            self.assertIs(get_current_tenant(), outer)
+            self.assertTrue(in_tenant_request())
+            return HttpResponse('ok')
+
+        TenantMiddleware(respond)(RequestFactory().get('/'))
+        self.assertIsNone(get_current_tenant())
+        self.assertFalse(in_tenant_request())

@@ -7,7 +7,8 @@ import threading
 import time
 
 from django.conf import settings
-from django.core.cache import cache
+from django.core.cache import cache, caches
+from django.core.cache.backends.redis import RedisCache
 from django.http import JsonResponse
 from django.utils.deprecation import MiddlewareMixin
 
@@ -68,6 +69,25 @@ def get_client_ip(request):
     return _canonical_client_ip(parsed) if parsed else remote
 
 
+def increment_window_counter(key, window):
+    backend = caches['default']
+    if isinstance(backend, RedisCache):
+        # A separate EXISTS and INCR can recreate an expired key without a TTL.
+        key = backend.make_and_validate_key(key)
+        client = backend._cache.get_client(key, write=True)
+        with client.pipeline(transaction=True) as transaction:
+            transaction.set(key, 0, ex=window, nx=True)
+            transaction.incr(key)
+            return transaction.execute()[1]
+
+    cache.add(key, 0, timeout=window)
+    try:
+        return cache.incr(key)
+    except ValueError:
+        cache.set(key, 1, timeout=window)
+        return 1
+
+
 class RateLimitMiddleware(MiddlewareMixin):
     """
     Redis-backed (via Django cache) rate limiter for API endpoints with
@@ -79,6 +99,10 @@ class RateLimitMiddleware(MiddlewareMixin):
         '/api/v1/auth/register/',
         '/api/v1/auth/accept-invite/',
         '/api/v1/auth/login/',
+        '/api/v1/auth/resend-verification/',
+        '/api/v1/auth/verify-email/',
+        '/api/v1/auth/google/login',
+        '/api/v1/auth/google/callback',
     )
     # Fallback in-memory store used only when cache/Redis is unavailable
     _requests = {}
@@ -105,12 +129,7 @@ class RateLimitMiddleware(MiddlewareMixin):
         cache_key = f"rl:{scope}:{client_key}"
 
         try:
-            cache.add(cache_key, 0, timeout=self.WINDOW_SECONDS)
-            try:
-                count = cache.incr(cache_key)
-            except ValueError:
-                cache.set(cache_key, 1, timeout=self.WINDOW_SECONDS)
-                count = 1
+            count = increment_window_counter(cache_key, self.WINDOW_SECONDS)
             limited = count > max_requests
         except Exception as exc:
             logger.warning("Redis/cache rate-limit error (%s); using in-memory fallback.", exc)

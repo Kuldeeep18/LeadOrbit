@@ -143,6 +143,10 @@
             font-weight: 500;
             color: #94a3b8;
             transition: all .15s;
+            background: transparent;
+            border: 0;
+            font-family: inherit;
+            line-height: inherit;
         }
 
         .tab-pills .tab.active {
@@ -328,10 +332,20 @@
             width: 18px;
             height: 2px;
             background: #334155;
+            flex-shrink: 0;
+        }
+
+        .sequence-flow-wrapper.horizontal .branch-column .connector-line {
+            width: 24px;
         }
 
         .sequence-flow-wrapper.horizontal .branch-label {
             margin-bottom: 0;
+            flex-shrink: 0;
+        }
+
+        .branch-column .add-btn {
+            flex-shrink: 0;
         }
 
         /* Vertical Layout (Top to Bottom) */
@@ -360,6 +374,7 @@
 
         .sequence-flow-wrapper.vertical .branch-container {
             display: flex;
+            align-items: flex-start;
             gap: 80px;
             position: relative;
         }
@@ -380,6 +395,10 @@
             flex-direction: column;
             align-items: center;
             min-width: 140px;
+        }
+
+        .sequence-flow-wrapper.vertical .branch-column .connector-line {
+            height: 20px;
         }
 
         /* ── Flow Nodes (n8n Style Cards) ── */
@@ -502,6 +521,30 @@
             color: #f87171;
             font-size: 0.75rem;
             font-weight: 500;
+        }
+
+        .flow-node .node-select {
+            flex: 1 1 auto;
+            min-width: 0;
+            padding: 0;
+            border: 0;
+            background: transparent;
+            color: inherit;
+            font: inherit;
+            text-align: left;
+        }
+
+        .flow-node .node-select .node-label,
+        .flow-node .node-select .node-meta {
+            display: block;
+        }
+
+        .tab-pills .tab:focus-visible,
+        .flow-node .node-select:focus-visible,
+        .add-btn:focus-visible,
+        .merge-tag:focus-visible {
+            outline: 2px solid var(--focus-ring, #60a5fa);
+            outline-offset: 2px;
         }
 
         /* ── Connectors & Add Buttons (n8n style) ──── */
@@ -803,6 +846,8 @@
             font-weight: 500;
             transition: all .1s;
             border: 1px solid rgba(59, 130, 246, 0.3);
+            font-family: inherit;
+            line-height: inherit;
         }
 
         .merge-tag:hover {
@@ -1072,7 +1117,7 @@
     <!-- ─── Top Bar ─────────────────────────── -->
     <div class="top-bar">
         <div class="d-flex align-items-center gap-3">
-            <a href="/campaigns.html" style="color:#64748b; text-decoration:none; font-size:1.2rem;"><i
+            <a href="/campaigns.html" aria-label="Back to campaigns" style="color:#64748b; text-decoration:none; font-size:1.2rem;"><i
                     class="bi bi-x-lg" aria-hidden="true"></i></a>
             <i class="bi bi-diagram-3" style="color:#94a3b8;" aria-hidden="true"></i>
        <input type="text" class="campaign-name" id="campaign-name" value="New Campaign" aria-label="Campaign name">
@@ -1092,16 +1137,16 @@
     </button>
 </div>
 
-<button class="status-toggle off" id="status-toggle" data-bs-toggle="tooltip" data-bs-placement="top" title="Campaign is being prepared and has not started." aria-label="Toggle campaign status"></button>
+<button type="button" class="status-toggle off" id="status-toggle" data-bs-toggle="tooltip" data-bs-placement="top" title="Campaign is being prepared and has not started." aria-label="Toggle campaign status"></button>
             <button type="button" class="btn btn-sm p-0" style="color:#94a3b8;" id="settings-icon" aria-label="Campaign settings"><i class="bi bi-gear" aria-hidden="true"></i></button>
         </div>
         <div class="d-flex align-items-center gap-3">
-            <div class="tab-pills">
-                <div class="tab active" data-tab="sequence"><i class="bi bi-diagram-3 me-1" aria-hidden="true"></i> Sequence</div>
-                <div class="tab" data-tab="leads"><i class="bi bi-people me-1" aria-hidden="true"></i> Lead list</div>
-                <div class="tab" data-tab="launch"><i class="bi bi-rocket me-1" aria-hidden="true"></i> Launch</div>
+            <div class="tab-pills" role="tablist" aria-label="Campaign builder sections">
+                <button type="button" class="tab active" data-tab="sequence" id="builder-tab-sequence" role="tab" aria-selected="true" aria-controls="canvas"><i class="bi bi-diagram-3 me-1" aria-hidden="true"></i> Sequence</button>
+                <button type="button" class="tab" data-tab="leads" id="builder-tab-leads" role="tab" aria-selected="false" aria-controls="canvas" tabindex="-1"><i class="bi bi-people me-1" aria-hidden="true"></i> Lead list</button>
+                <button type="button" class="tab" data-tab="launch" id="builder-tab-launch" role="tab" aria-selected="false" aria-controls="canvas" tabindex="-1"><i class="bi bi-rocket me-1" aria-hidden="true"></i> Launch</button>
             </div>
-            <button class="btn btn-primary btn-sm px-3 fw-semibold" id="next-step-btn">
+            <button type="button" class="btn btn-primary btn-sm px-3 fw-semibold" id="next-step-btn">
                 Next step <i class="bi bi-chevron-right ms-1" aria-hidden="true"></i>
             </button>
         </div>
@@ -1117,7 +1162,7 @@
     <div id="campaign-save-status" role="status" aria-live="polite" aria-atomic="true" class="visually-hidden"></div>
     <div class="main-layout">
         <!-- Canvas -->
-        <div class="canvas-area" id="canvas">
+        <div class="canvas-area" id="canvas" role="tabpanel" aria-labelledby="builder-tab-sequence">
             <!-- Rendered dynamically -->
         </div>
 
@@ -1393,6 +1438,35 @@
   </div>
 </div>
 
+<div class="modal fade" id="saveTemplateModal" tabindex="-1" aria-labelledby="saveTemplateModalLabel" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="saveTemplateModalLabel">Save Email Template</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <form id="save-template-form" novalidate>
+        <div class="modal-body">
+          <div class="mb-2">
+            <label class="form-label" for="template-name-input">Template name</label>
+            <input type="text"
+                   class="form-control"
+                   id="template-name-input"
+                   maxlength="120"
+                   aria-describedby="template-name-error"
+                   required>
+            <div class="invalid-feedback" id="template-name-error" role="alert" aria-live="polite"></div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="save-template-confirm-btn">Save Template</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
     <dialog id="step-preview-dialog" aria-labelledby="step-preview-heading">
         <div class="step-preview-header">
             <h2 id="step-preview-heading">Preview / Send Test</h2>
@@ -1598,6 +1672,138 @@ async function copyCampaignId() {
             return { type: 'CALL', description, delay_minutes: 0 };
         }
 
+        function isConditionStep(step) {
+            return Boolean(step && typeof step.type === 'string' && step.type.startsWith('CONDITION_'));
+        }
+
+        function getValidBranchParentIndex(stepList, stepIndex) {
+            const step = stepList[stepIndex];
+            if (!step) return null;
+            if (step.condition_branch !== 'yes' && step.condition_branch !== 'no') return null;
+            const parentIdx = step.condition_parent_index;
+            if (!Number.isInteger(parentIdx) || parentIdx < 0 || parentIdx >= stepList.length) return null;
+            if (parentIdx === stepIndex || !isConditionStep(stepList[parentIdx])) return null;
+
+            const visited = new Set([stepIndex]);
+            let cursor = parentIdx;
+            while (cursor !== null) {
+                if (visited.has(cursor)) return null;
+                visited.add(cursor);
+                const ancestor = stepList[cursor];
+                if (!ancestor || (ancestor.condition_branch !== 'yes' && ancestor.condition_branch !== 'no')) {
+                    break;
+                }
+                const nextParent = ancestor.condition_parent_index;
+                if (!Number.isInteger(nextParent) || nextParent < 0 || nextParent >= stepList.length) {
+                    break;
+                }
+                if (!isConditionStep(stepList[nextParent])) break;
+                cursor = nextParent;
+            }
+            return parentIdx;
+        }
+
+        function getSubtreeEndIndex(stepIndex, visited = new Set()) {
+            if (visited.has(stepIndex) || stepIndex < 0 || stepIndex >= steps.length) {
+                return stepIndex + 1;
+            }
+            visited.add(stepIndex);
+            let endIndex = stepIndex + 1;
+            steps.forEach((_, idx) => {
+                if (getValidBranchParentIndex(steps, idx) === stepIndex) {
+                    const childEnd = getSubtreeEndIndex(idx, visited);
+                    if (childEnd > endIndex) endIndex = childEnd;
+                }
+            });
+            return endIndex;
+        }
+
+        function getBranchInsertIndex(parentIndex, branch) {
+            const yesChildren = [];
+            const noChildren = [];
+            steps.forEach((step, idx) => {
+                if (getValidBranchParentIndex(steps, idx) !== parentIndex) return;
+                if (step.condition_branch === 'yes') yesChildren.push(idx);
+                else if (step.condition_branch === 'no') noChildren.push(idx);
+            });
+
+            if (branch === 'yes') {
+                return yesChildren.length > 0
+                    ? getSubtreeEndIndex(yesChildren[yesChildren.length - 1])
+                    : parentIndex + 1;
+            }
+            if (noChildren.length > 0) {
+                return getSubtreeEndIndex(noChildren[noChildren.length - 1]);
+            }
+            return yesChildren.length > 0
+                ? getSubtreeEndIndex(yesChildren[yesChildren.length - 1])
+                : parentIndex + 1;
+        }
+
+        // Keep branch steps grouped contiguously under their parent condition in
+        // Yes-then-No order and realign condition_parent_index to final indexes.
+        function normalizeStepBranches(trackedStep = null) {
+            const selectedStep = trackedStep ?? (selectedNodeIndex !== null ? steps[selectedNodeIndex] : null);
+            const parentLinkByStep = new Map();
+            const childrenByParent = new Map();
+
+            steps.forEach((step, idx) => {
+                const parentIdx = getValidBranchParentIndex(steps, idx);
+                if (parentIdx === null) {
+                    delete step.condition_branch;
+                    delete step.condition_parent_index;
+                    return;
+                }
+                const parentStep = steps[parentIdx];
+                const branch = step.condition_branch;
+                parentLinkByStep.set(step, { parent: parentStep, branch });
+                if (!childrenByParent.has(parentStep)) {
+                    childrenByParent.set(parentStep, { yes: [], no: [] });
+                }
+                childrenByParent.get(parentStep)[branch].push(step);
+            });
+
+            const ordered = [];
+            const emitted = new Set();
+
+            const emitStep = (step) => {
+                if (emitted.has(step)) return;
+                emitted.add(step);
+                ordered.push(step);
+                if (isConditionStep(step) && childrenByParent.has(step)) {
+                    const groups = childrenByParent.get(step);
+                    groups.yes.forEach(emitStep);
+                    groups.no.forEach(emitStep);
+                }
+            };
+
+            steps.forEach(step => {
+                if (!parentLinkByStep.has(step)) emitStep(step);
+            });
+            steps.forEach(emitStep);
+
+            const indexByStep = new Map();
+            ordered.forEach((step, idx) => indexByStep.set(step, idx));
+
+            ordered.forEach(step => {
+                const link = parentLinkByStep.get(step);
+                if (!link) return;
+                const parentIdx = indexByStep.get(link.parent);
+                if (Number.isInteger(parentIdx)) {
+                    step.condition_parent_index = parentIdx;
+                    step.condition_branch = link.branch;
+                } else {
+                    delete step.condition_branch;
+                    delete step.condition_parent_index;
+                }
+            });
+
+            steps = ordered;
+            selectedNodeIndex = selectedStep && indexByStep.has(selectedStep)
+                ? indexByStep.get(selectedStep)
+                : null;
+        }
+
         // Branch steps point at their condition by array index, so keep those
         // indexes in sync when steps are inserted or removed above the condition.
         function shiftBranchParents(fromIndex, delta) {
@@ -1760,13 +1966,86 @@ async function copyCampaignId() {
             renderEditor();
         }
 
-        async function saveCurrentStepAsTemplate(step) {
+        function formatApiError(err, fallback) {
+            if (!err || typeof err !== 'object') return fallback;
+            if (typeof err.detail === 'string' && err.detail.trim()) return err.detail;
+            if (typeof err.error === 'string' && err.error.trim()) return err.error;
+            for (const [field, messages] of Object.entries(err)) {
+                if (Array.isArray(messages) && messages.length > 0) {
+                    const first = messages[0];
+                    if (typeof first === 'string' && first.trim()) {
+                        return field === 'non_field_errors' ? first : `${field}: ${first}`;
+                    }
+                } else if (typeof messages === 'string' && messages.trim()) {
+                    return field === 'non_field_errors' ? messages : `${field}: ${messages}`;
+                }
+            }
+            return fallback;
+        }
+
+        function promptForTemplateName(defaultName, trigger) {
+            return new Promise((resolve) => {
+                const modalEl = document.getElementById('saveTemplateModal');
+                const form = document.getElementById('save-template-form');
+                const input = document.getElementById('template-name-input');
+                const errorEl = document.getElementById('template-name-error');
+                const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
+                let resolved = false;
+
+                const clearValidation = () => {
+                    input.classList.remove('is-invalid');
+                    input.removeAttribute('aria-invalid');
+                    errorEl.textContent = '';
+                };
+
+                clearValidation();
+                input.value = defaultName;
+
+                const onInput = () => {
+                    if (input.value.trim()) clearValidation();
+                };
+
+                const onSubmit = (event) => {
+                    event.preventDefault();
+                    const trimmed = input.value.trim();
+                    if (!trimmed) {
+                        input.classList.add('is-invalid');
+                        input.setAttribute('aria-invalid', 'true');
+                        errorEl.textContent = 'Please enter a template name.';
+                        input.focus();
+                        return;
+                    }
+                    resolved = true;
+                    modal.hide();
+                    resolve(trimmed);
+                };
+
+                const onHidden = () => {
+                    form.removeEventListener('submit', onSubmit);
+                    input.removeEventListener('input', onInput);
+                    if (!resolved) resolve(null);
+                };
+
+                form.addEventListener('submit', onSubmit);
+                input.addEventListener('input', onInput);
+                modalEl.addEventListener('hidden.bs.modal', onHidden, { once: true });
+
+                showAccessibleModal(modalEl, {
+                    trigger,
+                    initialFocus: '#template-name-input',
+                    fallback: () => document.getElementById('save-template-btn'),
+                });
+            });
+        }
+
+        async function saveCurrentStepAsTemplate(step, trigger = document.activeElement) {
             if (!step || step.type !== 'EMAIL') {
                 showToast('Please select an email step to save as a template.', true);
                 return;
             }
 
-            const name = window.prompt('Template name', step.subject ? step.subject.slice(0, 40) : 'New template');
+            const defaultName = step.subject ? step.subject.slice(0, 40) : 'New template';
+            const name = await promptForTemplateName(defaultName, trigger);
             if (!name) return;
 
             const payload = {
@@ -1785,7 +2064,7 @@ async function copyCampaignId() {
                 });
                 if (!res.ok) {
                     const err = await res.json().catch(() => ({}));
-                    throw new Error(err.detail || 'Unable to save template.');
+                    throw new Error(formatApiError(err, 'Unable to save template.'));
                 }
                 const template = await res.json();
                 emailTemplates.push(template);
@@ -1896,9 +2175,9 @@ async function copyCampaignId() {
                 steps = generatedSteps;
                 selectedNodeIndex = steps.length > 0 ? 0 : null;
             } else {
-                const insertAt = steps.length;
+                const firstInserted = generatedSteps[0] || null;
                 steps = [...steps, ...generatedSteps];
-                selectedNodeIndex = insertAt;
+                normalizeStepBranches(firstInserted);
             }
 
             renderCanvas();
@@ -1907,9 +2186,13 @@ async function copyCampaignId() {
 
         function switchTab(tabName) {
             activeTab = tabName;
-            document.querySelectorAll('.tab-pills .tab').forEach(t => t.classList.remove('active'));
-            const tabNode = document.querySelector(`.tab-pills .tab[data-tab="${tabName}"]`);
-            if (tabNode) tabNode.classList.add('active');
+            document.querySelectorAll('.tab-pills .tab').forEach(tab => {
+                const isActive = tab.dataset.tab === tabName;
+                tab.classList.toggle('active', isActive);
+                tab.setAttribute('aria-selected', String(isActive));
+                tab.tabIndex = isActive ? 0 : -1;
+            });
+            document.getElementById('canvas').setAttribute('aria-labelledby', `builder-tab-${tabName}`);
 
             if (tabName === 'sequence') {
                 document.getElementById('editor-panel').classList.remove('hidden');
@@ -2084,6 +2367,7 @@ ${rows || `
 
         async function persistCampaign() {
             if (campaignLoadBlocked) throw new Error('Existing campaign could not be loaded. Reload before saving.');
+            normalizeStepBranches();
             const name = document.getElementById('campaign-name').value;
             // const settings = { steps: steps.map((s, i) => ({ ...s, id: s.id ?? null, step_order: i + 1 })) };
             const settings = {
@@ -2127,7 +2411,7 @@ ${rows || `
 
             if (!res.ok) {
                 const err = await res.json().catch(() => ({}));
-                throw new Error(err.detail || 'Failed to save campaign.');
+                throw new Error(formatApiError(err, 'Failed to save campaign.'));
             }
 
             const data = await res.json();
@@ -2247,10 +2531,10 @@ return data;
                         <span class="template-chip"><i class="bi bi-clock-history"></i> ${template.eta}</span>
                     </div>
                     <div class="d-flex gap-2">
-                        <button class="btn btn-sm btn-primary flex-grow-1" data-template-apply="${template.key}">
+                        <button type="button" class="btn btn-sm btn-primary flex-grow-1" data-template-apply="${template.key}">
                             Use
                         </button>
-                        <button class="btn btn-sm btn-outline-secondary" data-template-append="${template.key}">
+                        <button type="button" class="btn btn-sm btn-outline-secondary" data-template-append="${template.key}">
                             Append
                         </button>
                     </div>
@@ -2280,103 +2564,133 @@ return data;
                 </div>
             </div>`;
 
-            steps.forEach((step, i) => {
-                // Connector + add button
-                html += `<div class="connector">
-                    <div class="connector-line"></div>
-                    <button class="add-btn" data-insert="${i}" title="Add step here">
-                        <i class="bi bi-plus"></i>
-                    </button>
-                    <div class="connector-line"></div>
-                </div>`;
+            const renderRegularStepCard = (step, index) => {
+                const info = Object.hasOwn(ICONS, step.type) ? ICONS[step.type] : ICONS.EMAIL;
+                let delayText = '';
+                if (step.type === 'WAIT') {
+                    delayText = `Wait ${step.delay_value || 1} ${step.delay_unit || 'day(s)'}`;
+                }
+                let meta = step.type === 'EMAIL'
+                    ? String(step.subject || '').substring(0, 40)
+                    : (step.type === 'WAIT' ? delayText : info.meta);
 
-                if (step.type.startsWith('CONDITION_')) {
-                    // Condition node with branching
+                if (step.type === 'LINKEDIN') {
+                    const action = String(step.action || 'CONNECT');
+                    const detail = summarizeText(step.description || '', 36);
+                    meta = detail ? `${action}: ${detail}` : `LinkedIn ${action.toLowerCase()} action`;
+                }
+
+                if (step.type === 'MANUAL') {
+                    meta = step.description ? summarizeText(step.description, 42) : 'Manual follow-up task';
+                }
+
+                if (step.type === 'SMS') {
+                    meta = step.body ? summarizeText(step.body, 42) : 'Text message to lead';
+                }
+
+                if (step.type === 'CALL') {
+                    meta = step.description ? summarizeText(step.description, 42) : 'Phone call to lead';
+                }
+
+                const branchMeta = step.condition_branch === 'yes'
+                    ? '<span class="badge rounded-pill text-bg-success me-1">Yes path</span>'
+                    : (step.condition_branch === 'no'
+                        ? '<span class="badge rounded-pill text-bg-danger me-1">No path</span>'
+                        : '');
+
+                return `<div class="flow-node ${selectedNodeIndex === index ? 'selected' : ''}" data-index="${index}">
+                    <div class="node-port input-port"></div>
+                    <div class="node-port output-port"></div>
+                    <div class="d-flex align-items-center gap-3">
+                        <div class="node-icon ${info.cls}"><i class="bi ${info.icon}"></i></div>
+                        <button type="button" class="node-select" aria-pressed="${selectedNodeIndex === index}">
+                            <span class="visually-hidden">Edit step ${index + 1}:</span>
+                            <span class="node-label">${info.label}</span>
+                            <span class="node-meta">${branchMeta}${step.type === 'EMAIL' && !meta ? '<span class="node-error">Content required</span>' : escapeHtml(meta)}</span>
+                        </button>
+                        <button type="button" class="btn btn-sm text-secondary p-0 ms-1" data-delete="${index}" title="Delete step" aria-label="Delete step ${index + 1}"><i class="bi bi-x-lg" aria-hidden="true"></i></button>
+                    </div>
+                </div>`;
+            };
+
+            const renderStepNode = (step, index, renderedSet) => {
+                if (renderedSet.has(index)) return '';
+                renderedSet.add(index);
+
+                if (isConditionStep(step)) {
                     const info = Object.hasOwn(ICONS, step.type) ? ICONS[step.type] : ICONS.EMAIL;
                     const condLabel = step.type === 'CONDITION_OPEN' ? 'Opened email' :
                         step.type === 'CONDITION_REPLY' ? 'Replied to email' : 'Clicked link';
                     const timeLabel = step.condition_time || '1 day';
 
-                    html += `<div class="flow-node ${selectedNodeIndex === i ? 'selected' : ''}" data-index="${i}">
+                    const yesChildren = [];
+                    const noChildren = [];
+                    steps.forEach((candidate, candidateIdx) => {
+                        if (getValidBranchParentIndex(steps, candidateIdx) !== index) return;
+                        if (candidate.condition_branch === 'yes') yesChildren.push(candidateIdx);
+                        else if (candidate.condition_branch === 'no') noChildren.push(candidateIdx);
+                    });
+
+                    const renderBranchColumn = (branch, childIndices) => {
+                        const label = branch === 'yes' ? 'Yes' : 'No';
+                        let colHtml = `<div class="branch-column" data-parent-index="${index}" data-branch-column="${branch}">
+                            <div class="branch-label ${branch}">${label}</div>`;
+                        childIndices.forEach(childIdx => {
+                            colHtml += `<div class="connector"><div class="connector-line"></div></div>`;
+                            colHtml += renderStepNode(steps[childIdx], childIdx, renderedSet);
+                        });
+                        if (childIndices.length > 0) {
+                            colHtml += `<div class="connector"><div class="connector-line"></div></div>`;
+                        }
+                        colHtml += `<button type="button" class="add-btn" data-branch-parent="${index}" data-branch="${branch}" title="Add step to ${label} branch" aria-label="Add step to ${label} branch of step ${index + 1}"><i class="bi bi-plus" aria-hidden="true"></i></button>
+                        </div>`;
+                        return colHtml;
+                    };
+
+                    return `<div class="flow-node ${selectedNodeIndex === index ? 'selected' : ''}" data-index="${index}">
                         <div class="node-port input-port"></div>
                         <div class="node-port output-port"></div>
                         <div class="d-flex align-items-center gap-3">
                             <div class="node-icon ${info.cls}"><i class="bi ${info.icon}"></i></div>
                             <div class="flex-grow-1">
-                                <div class="node-label">${condLabel} within ${escapeHtml(timeLabel)}</div>
+                                <button type="button" class="node-select" aria-pressed="${selectedNodeIndex === index}">
+                                    <span class="visually-hidden">Edit step ${index + 1}:</span>
+                                    <span class="node-label">${condLabel} within ${escapeHtml(timeLabel)}</span>
+                                </button>
                                 ${conditionTrackingWarningHtml(step.type)}
                             </div>
-                            <button class="btn btn-sm text-secondary p-0 ms-1" data-delete="${i}" title="Delete step"><i class="bi bi-x-lg"></i></button>
+                            <button type="button" class="btn btn-sm text-secondary p-0 ms-1" data-delete="${index}" title="Delete step" aria-label="Delete step ${index + 1}"><i class="bi bi-x-lg" aria-hidden="true"></i></button>
                         </div>
-                    </div>`;
-
-                    // Yes/No branches
-                    html += `<div class="connector"><div class="connector-line"></div></div>`;
-                    html += `<div class="branch-container">
-                        <div class="branch-column">
-                            <div class="branch-label yes">Yes</div>
-                            <button class="add-btn" data-branch-parent="${i}" data-branch="yes"><i class="bi bi-plus"></i></button>
-                        </div>
-                        <div class="branch-column">
-                            <div class="branch-label no">No</div>
-                            <button class="add-btn" data-branch-parent="${i}" data-branch="no"><i class="bi bi-plus"></i></button>
-                        </div>
-                    </div>`;
-                } else {
-                    // Regular node
-                    const info = Object.hasOwn(ICONS, step.type) ? ICONS[step.type] : ICONS.EMAIL;
-                    let delayText = '';
-                    if (step.type === 'WAIT') {
-                        delayText = `Wait ${step.delay_value || 1} ${step.delay_unit || 'day(s)'}`;
-                    }
-                    let meta = step.type === 'EMAIL'
-                        ? String(step.subject || '').substring(0, 40)
-                        : (step.type === 'WAIT' ? delayText : info.meta);
-
-                    if (step.type === 'LINKEDIN') {
-                        const action = String(step.action || 'CONNECT');
-                        const detail = summarizeText(step.description || '', 36);
-                        meta = detail ? `${action}: ${detail}` : `LinkedIn ${action.toLowerCase()} action`;
-                    }
-
-                    if (step.type === 'MANUAL') {
-                        meta = step.description ? summarizeText(step.description, 42) : 'Manual follow-up task';
-                    }
-
-                    if (step.type === 'SMS') {
-                        meta = step.body ? summarizeText(step.body, 42) : 'Text message to lead';
-                    }
-
-                    if (step.type === 'CALL') {
-                        meta = step.description ? summarizeText(step.description, 42) : 'Phone call to lead';
-                    }
-
-                    const branchMeta = step.condition_branch === 'yes'
-                        ? '<span class="badge rounded-pill text-bg-success me-1">Yes path</span>'
-                        : (step.condition_branch === 'no'
-                            ? '<span class="badge rounded-pill text-bg-danger me-1">No path</span>'
-                            : '');
-
-                    html += `<div class="flow-node ${selectedNodeIndex === i ? 'selected' : ''}" data-index="${i}">
-                        <div class="node-port input-port"></div>
-                        <div class="node-port output-port"></div>
-                        <div class="d-flex align-items-center gap-3">
-                            <div class="node-icon ${info.cls}"><i class="bi ${info.icon}"></i></div>
-                            <div class="flex-grow-1">
-                                <div class="node-label">${info.label}</div>
-                                <div class="node-meta">${branchMeta}${step.type === 'EMAIL' && !meta ? '<span class="node-error">Content required</span>' : escapeHtml(meta)}</div>
-                            </div>
-                            <button class="btn btn-sm text-secondary p-0 ms-1" data-delete="${i}" title="Delete step"><i class="bi bi-x-lg"></i></button>
-                        </div>
+                    </div>
+                    <div class="connector"><div class="connector-line"></div></div>
+                    <div class="branch-container" data-condition-index="${index}">
+                        ${renderBranchColumn('yes', yesChildren)}
+                        ${renderBranchColumn('no', noChildren)}
                     </div>`;
                 }
+
+                return renderRegularStepCard(step, index);
+            };
+
+            const renderedSet = new Set();
+            steps.forEach((step, i) => {
+                if (getValidBranchParentIndex(steps, i) !== null) return;
+                // Connector + add button
+                html += `<div class="connector">
+                    <div class="connector-line"></div>
+                    <button type="button" class="add-btn" data-insert="${i}" title="Add step here" aria-label="Add step before step ${i + 1}">
+                        <i class="bi bi-plus" aria-hidden="true"></i>
+                    </button>
+                    <div class="connector-line"></div>
+                </div>`;
+                html += renderStepNode(step, i, renderedSet);
             });
 
             // Final add button
             html += `<div class="connector">
                 <div class="connector-line"></div>
-                <button class="add-btn" data-insert="${steps.length}" title="Add step">
-                    <i class="bi bi-plus"></i>
+                <button type="button" class="add-btn" data-insert="${steps.length}" title="Add step" aria-label="Add step at the end">
+                    <i class="bi bi-plus" aria-hidden="true"></i>
                 </button>
                 <div class="connector-line"></div>
             </div>`;
@@ -2437,9 +2751,14 @@ return data;
             canvas.querySelectorAll('.flow-node[data-index]').forEach(node => {
                 node.addEventListener('click', (e) => {
                     if (e.target.closest('[data-delete]')) return;
+                    const fromSelectButton = e.target.closest('.node-select');
                     selectedNodeIndex = parseInt(node.dataset.index);
                     renderCanvas();
                     renderEditor();
+                    // Rendering replaces the button that was pressed, so put focus back on the new one.
+                    if (fromSelectButton) {
+                        canvas.querySelector(`.flow-node[data-index="${selectedNodeIndex}"] .node-select`)?.focus();
+                    }
                 });
             });
 
@@ -2463,7 +2782,7 @@ return data;
                 btn.addEventListener('click', () => {
                     const parentIndex = parseInt(btn.dataset.branchParent);
                     const branch = btn.dataset.branch;
-                    addInsertIndex = parentIndex + 1;
+                    addInsertIndex = getBranchInsertIndex(parentIndex, branch);
                     addBranchTarget = { parentIndex, branch };
                     document.querySelectorAll('.picker-tabs .ptab').forEach(t => {
                         t.classList.remove('active');
@@ -2482,17 +2801,30 @@ return data;
                     e.stopPropagation();
                     const idx = parseInt(btn.dataset.delete);
                     if (await confirmAction('Delete this step?', 'Delete')) {
+                        const deletedStep = steps[idx];
+                        const deletedParentIdx = getValidBranchParentIndex(steps, idx);
+                        const deletedBranch = deletedParentIdx !== null ? deletedStep.condition_branch : null;
+                        const selectedStepRef = (selectedNodeIndex !== null && selectedNodeIndex !== idx)
+                            ? steps[selectedNodeIndex]
+                            : null;
+
                         steps.splice(idx, 1);
-                        // Branch steps of a deleted condition become regular steps.
+                        // Promote branch children of a deleted condition into its outer
+                        // branch if nested, or onto the main trunk otherwise.
                         steps.forEach(s => {
                             if (s.condition_parent_index === idx) {
-                                delete s.condition_branch;
-                                delete s.condition_parent_index;
+                                if (deletedParentIdx !== null) {
+                                    s.condition_branch = deletedBranch;
+                                    s.condition_parent_index = deletedParentIdx;
+                                } else {
+                                    delete s.condition_branch;
+                                    delete s.condition_parent_index;
+                                }
                             }
                         });
                         shiftBranchParents(idx + 1, -1);
-                        if (selectedNodeIndex === idx) selectedNodeIndex = null;
-                        else if (selectedNodeIndex > idx) selectedNodeIndex--;
+                        selectedNodeIndex = null;
+                        normalizeStepBranches(selectedStepRef);
                         renderCanvas();
                         renderEditor();
                     }
@@ -2545,7 +2877,7 @@ return data;
                 `).join('');
                 senderHtml = `
                     <div class="mb-3">
-                        <div class="ep-label">Sender for email steps</div>
+                        <label class="ep-label d-block" for="sender-account-select">Sender for email steps</label>
                         <select id="sender-account-select" class="ep-input">${options}</select>
                     </div>`;
             } else {
@@ -2573,14 +2905,14 @@ return data;
                     <div class="d-flex justify-content-between align-items-center">
                         <div class="ep-label">Content</div>
                         <div class="d-flex gap-2">
-                            <button class="btn btn-sm btn-outline-secondary" id="open-template-library-btn"><i class="bi bi-card-text me-1"></i> Templates</button>
-                            <button class="btn btn-sm btn-outline-secondary" id="save-template-btn"><i class="bi bi-save me-1"></i> Save as Template</button>
+                            <button type="button" class="btn btn-sm btn-outline-secondary" id="open-template-library-btn"><i class="bi bi-card-text me-1"></i> Templates</button>
+                            <button type="button" class="btn btn-sm btn-outline-secondary" id="save-template-btn"><i class="bi bi-save me-1"></i> Save as Template</button>
                         </div>
                     </div>
                 </div>
 
                 <div class="mb-3">
-                    <div class="ep-label">Insert Tag</div>
+                    <label class="ep-label d-block" for="merge-tag-select">Insert Tag</label>
                         <select class="ep-input" id="merge-tag-select">
                             <option value="">Select a merge tag</option>
                             <option value="{{firstName}}">{{firstName}}</option>
@@ -2591,23 +2923,23 @@ return data;
                         </select>
                 </div>
                 <div class="mb-3">
-                    <div class="ep-label">Subject <span class="text-muted fw-normal">&middot; Add Cc</span></div>
+                    <div class="ep-label"><label for="ep-subject">Subject</label> <span class="text-muted fw-normal">&middot; Add Cc</span></div>
                     <input type="text" class="ep-input" id="ep-subject" placeholder="Subject" value="${escapeHtml(step.subject || '')}">
                     <div class="subject-counter" id="ep-subject-counter" aria-live="polite"></div>
                 </div>
                 <div class="mb-3">
-                    <div class="ep-label">Body</div>
+                    <label class="ep-label d-block" for="ep-body">Body</label>
                     <textarea class="ep-textarea" id="ep-body" placeholder="Write your email content...">${escapeHtml(step.body || '')}</textarea>
                 </div>
                 ${canPreviewSteps ? '<button type="button" class="btn btn-outline-primary w-100 mb-3" id="open-step-preview">Preview / Send Test</button>' : ''}
                 <div class="mb-3">
-                    <div class="ep-label">Merge Tags</div>
-                    <div class="d-flex flex-wrap gap-2">
-                        <span class="merge-tag" data-tag="{{firstName}}">{{firstName}}</span>
-                        <span class="merge-tag" data-tag="{{lastName}}">{{lastName}}</span>
-                        <span class="merge-tag" data-tag="{{email}}">{{email}}</span>
-                        <span class="merge-tag" data-tag="{{company}}">{{company}}</span>
-                        <span class="merge-tag" data-tag="{{icebreaker}}"><i class="bi bi-stars me-1"></i>{{icebreaker}}</span>
+                    <div class="ep-label" id="merge-tags-label">Merge Tags</div>
+                    <div class="d-flex flex-wrap gap-2" role="group" aria-labelledby="merge-tags-label">
+                        <button type="button" class="merge-tag" data-tag="{{firstName}}">{{firstName}}</button>
+                        <button type="button" class="merge-tag" data-tag="{{lastName}}">{{lastName}}</button>
+                        <button type="button" class="merge-tag" data-tag="{{email}}">{{email}}</button>
+                        <button type="button" class="merge-tag" data-tag="{{company}}">{{company}}</button>
+                        <button type="button" class="merge-tag" data-tag="{{icebreaker}}"><i class="bi bi-stars me-1" aria-hidden="true"></i>{{icebreaker}}</button>
                     </div>
                 </div>
             `;
@@ -2692,7 +3024,7 @@ return data;
             });
 
             document.getElementById('open-template-library-btn').addEventListener('click', openTemplateLibrary);
-            document.getElementById('save-template-btn').addEventListener('click', () => saveCurrentStepAsTemplate(step));
+            document.getElementById('save-template-btn').addEventListener('click', (event) => saveCurrentStepAsTemplate(step, event.currentTarget));
             document.getElementById('open-step-preview')?.addEventListener('click', () => previewSelectedEmail(step));
 
             // AI Generate button
@@ -2708,10 +3040,10 @@ return data;
                     </div>
                 </div>
                 <div class="mb-3">
-                    <div class="ep-label">Wait duration</div>
+                    <label class="ep-label d-block" for="ep-delay-val">Wait duration</label>
                     <div class="d-flex gap-2">
                         <input type="number" class="ep-input" id="ep-delay-val" value="${escapeHtml(step.delay_value || 1)}" min="1" style="width:100px;">
-                        <select class="ep-input" id="ep-delay-unit" style="width:150px;">
+                        <select class="ep-input" id="ep-delay-unit" aria-label="Wait duration unit" style="width:150px;">
                             <option value="minutes" ${step.delay_unit === 'minutes' ? 'selected' : ''}>Minutes</option>
                             <option value="hours" ${step.delay_unit === 'hours' ? 'selected' : ''}>Hours</option>
                             <option value="days" ${(step.delay_unit === 'days' || !step.delay_unit) ? 'selected' : ''}>Days</option>
@@ -2737,7 +3069,7 @@ return data;
                 </div>
                 ${trackingWarning}
                 <div class="mb-3">
-                    <div class="ep-label">Check within</div>
+                    <label class="ep-label d-block" for="ep-cond-time">Check within</label>
                     <select class="ep-input" id="ep-cond-time">
                         <option value="1 day" ${step.condition_time === '1 day' ? 'selected' : ''}>1 Day</option>
                         <option value="2 days" ${step.condition_time === '2 days' ? 'selected' : ''}>2 Days</option>
@@ -2760,7 +3092,7 @@ return data;
                     </div>
                 </div>
                 <div class="mb-3">
-                    <div class="ep-label">Action type</div>
+                    <label class="ep-label d-block" for="ep-linkedin-action">Action type</label>
                     <select class="ep-input" id="ep-linkedin-action">
                         <option value="CONNECT" ${(step.action === 'CONNECT' || !step.action) ? 'selected' : ''}>Send connection request</option>
                         <option value="MESSAGE" ${step.action === 'MESSAGE' ? 'selected' : ''}>Send LinkedIn message</option>
@@ -2768,7 +3100,7 @@ return data;
                     </select>
                 </div>
                 <div class="mb-3">
-                    <div class="ep-label">Action notes</div>
+                    <label class="ep-label d-block" for="ep-linkedin-desc">Action notes</label>
                     <textarea class="ep-textarea" id="ep-linkedin-desc" placeholder="e.g. Mention your previous email and ask if they are the right contact..." style="min-height:120px;">${escapeHtml(step.description || '')}</textarea>
                 </div>
                 <div class="alert alert-light border small mb-0">
@@ -2795,7 +3127,7 @@ return data;
                     </div>
                 </div>
                 <div class="mb-3">
-                    <div class="ep-label">Task description</div>
+                    <label class="ep-label d-block" for="ep-manual-desc">Task description</label>
                     <textarea class="ep-textarea" id="ep-manual-desc" placeholder="e.g. Research the lead's company on LinkedIn..." style="min-height:100px;">${escapeHtml(step.description || '')}</textarea>
                 </div>
             `;
@@ -2818,7 +3150,7 @@ return data;
                     </div>
                 </div>
                 <div class="mb-3">
-                    <div class="ep-label">Message body</div>
+                    <label class="ep-label d-block" for="ep-sms-body">Message body</label>
                     <textarea class="ep-textarea" id="ep-sms-body" placeholder="Hi {{firstName}}, just wanted to follow up on..." style="min-height:120px;">${escapeHtml(step.body || '')}</textarea>
                     <div class="d-flex justify-content-between mt-1">
                         <small class="text-muted" id="sms-char-count">${charCount} chars &middot; ${segments} segment${segments !== 1 ? 's' : ''}</small>
@@ -2826,11 +3158,11 @@ return data;
                     </div>
                 </div>
                 <div class="mb-3">
-                    <div class="ep-label">Merge Tags</div>
-                    <div class="d-flex flex-wrap gap-2">
-                        <span class="merge-tag" data-tag="{{firstName}}">{{firstName}}</span>
-                        <span class="merge-tag" data-tag="{{lastName}}">{{lastName}}</span>
-                        <span class="merge-tag" data-tag="{{company}}">{{company}}</span>
+                    <div class="ep-label" id="merge-tags-label">Merge Tags</div>
+                    <div class="d-flex flex-wrap gap-2" role="group" aria-labelledby="merge-tags-label">
+                        <button type="button" class="merge-tag" data-tag="{{firstName}}">{{firstName}}</button>
+                        <button type="button" class="merge-tag" data-tag="{{lastName}}">{{lastName}}</button>
+                        <button type="button" class="merge-tag" data-tag="{{company}}">{{company}}</button>
                     </div>
                 </div>
                 <div class="alert alert-light border small mb-0">
@@ -2871,7 +3203,7 @@ return data;
                     </div>
                 </div>
                 <div class="mb-3">
-                    <div class="ep-label">Call script / notes</div>
+                    <label class="ep-label d-block" for="ep-call-desc">Call script / notes</label>
                     <textarea class="ep-textarea" id="ep-call-desc" placeholder="e.g. Introduce yourself, mention the email you sent, and ask about their needs..." style="min-height:140px;">${escapeHtml(step.description || '')}</textarea>
                 </div>
                 <div class="alert alert-light border small mb-0">
@@ -2905,13 +3237,16 @@ return data;
 
                 shiftBranchParents(addInsertIndex, 1);
                 steps.splice(addInsertIndex, 0, newStep);
-                selectedNodeIndex = addInsertIndex;
+                normalizeStepBranches(newStep);
                 addBranchTarget = null;
                 stepPicker.close();
                 renderCanvas();
                 renderEditor();
                 const input = document.querySelector('#editor-content input, #editor-content select, #editor-content textarea');
-                restoreFocus(input, () => document.querySelector(`[data-insert="${selectedNodeIndex + 1}"]`));
+                restoreFocus(input, () => (
+                    document.querySelector(`[data-insert="${selectedNodeIndex + 1}"]`)
+                    || document.querySelector(`.flow-node[data-index="${selectedNodeIndex}"] .node-select`)
+                ));
             });
         });
 
@@ -2994,6 +3329,24 @@ return data;
                     showToast(e.message || 'Unable to switch tab right now.', true);
                 }
             });
+        });
+
+        // Arrow keys only move focus. Opening a tab can save the campaign, so it waits for Enter or Space.
+        document.querySelector('.tab-pills').addEventListener('keydown', event => {
+            // Leave browser shortcuts such as Alt+Left alone.
+            if (event.altKey || event.ctrlKey || event.metaKey) return;
+            const tabs = Array.from(event.currentTarget.querySelectorAll('.tab'));
+            const current = tabs.indexOf(event.target.closest('.tab'));
+            if (current === -1) return;
+            const targets = {
+                ArrowRight: (current + 1) % tabs.length,
+                ArrowLeft: (current - 1 + tabs.length) % tabs.length,
+                Home: 0,
+                End: tabs.length - 1,
+            };
+            if (!Object.hasOwn(targets, event.key)) return;
+            event.preventDefault();
+            tabs[targets[event.key]].focus();
         });
 
         // Status toggle and contextual tooltip
@@ -3184,6 +3537,7 @@ document.getElementById('campaign-name').value = data.name;
                         // Restore steps from settings
                         if (Array.isArray(data.settings?.steps)) {
                             steps = data.settings.steps.map((step, index) => ({ ...step, id: savedSequenceSteps.find(saved => saved.step_order === index + 1)?.id ?? null }));
+                            normalizeStepBranches();
                         } else if (Array.isArray(data.steps)) {
                             steps = data.steps.map(saved => ({
                                 id: saved.id,

@@ -326,6 +326,7 @@
                 <!-- ─────────────────────────────────────────────────────────── -->
 
                 <p id="leads-results-status" class="small text-muted mb-2" role="status" aria-live="polite" aria-atomic="true">Loading leads…</p>
+                <p id="copy-status" class="small text-danger px-3 mb-2" role="status" aria-live="polite"></p>
                 <div class="table-shell mb-4">
                     <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 px-3 py-3 border-bottom">
                         <div>
@@ -639,11 +640,23 @@
             return date.toLocaleString();
         }
 
+        function showCopyError() {
+            document.getElementById('copy-status').textContent = 'Could not copy. Please copy the text manually.';
+        }
+
         function copyToClipboard(text, button) {
+            if (!navigator.clipboard?.writeText) {
+                showCopyError();
+                return;
+            }
             navigator.clipboard.writeText(text).then(() => {
+                document.getElementById('copy-status').textContent = '';
                 const icon = button.querySelector('i');
                 icon.classList.replace('bi-clipboard', 'bi-check');
                 setTimeout(() => icon.classList.replace('bi-check', 'bi-clipboard'), 2000);
+            }).catch(() => {
+                button.querySelector('i').classList.replace('bi-check', 'bi-clipboard');
+                showCopyError();
             });
         }
 
@@ -736,7 +749,7 @@
                         <button
                             class="btn btn-sm btn-outline-secondary copy-email-btn"
                             data-email="${escapeHtml(lead.email)}"
-                            aria-label="Copy email address"
+                            aria-label="Copy email address for ${escapeHtml(lead.email)}"
                             type="button">
                             <i class="bi bi-clipboard" aria-hidden="true"></i>
                         </button>
@@ -811,6 +824,17 @@
                 : '0.0';
             document.getElementById('avg-score').textContent = avgScore;
         }
+        function formatValidationMessages(value) {
+            if (Array.isArray(value)) {
+                return value.map(formatValidationMessages).filter(Boolean).join(' ');
+            }
+
+            if (value && typeof value === 'object') {
+                return Object.values(value).map(formatValidationMessages).filter(Boolean).join(' ');
+            }
+
+            return String(value ?? '').trim();
+        }
 
         const leadFormFields = [
             { name: 'email', id: 'lead-email', label: 'Email' },
@@ -822,13 +846,49 @@
             { name: 'tag_ids', id: 'lead-tags', label: 'Tags' },
         ];
 
+        let leadFormSummaryEntries = [];
+        function renderLeadFormErrorSummary() {
+            const summary = document.getElementById('lead-form-error');
+            const messages = leadFormSummaryEntries.map(entry => entry.message);
+
+            if (!messages.length) {
+                summary.textContent = '';
+                summary.classList.add('d-none');
+                return;
+            }
+
+            summary.textContent = messages.join(' ');
+            summary.classList.remove('d-none');
+        }
+
+        function clearLeadFieldError(field) {
+            const input = document.getElementById(field.id);
+            const error = document.getElementById(`${field.id}-error`);
+
+            input.classList.remove('is-invalid');
+            input.setAttribute('aria-invalid', 'false');
+            error.textContent = '';
+            error.classList.remove('d-block');
+
+            // Remove only this field's message; preserve other errors.
+            leadFormSummaryEntries = leadFormSummaryEntries.filter(
+                entry => entry.fieldId !== field.id
+            );
+
+            renderLeadFormErrorSummary();
+        }
+
         function clearLeadFormErrors() {
+            leadFormSummaryEntries = [];
+
             const summary = document.getElementById('lead-form-error');
             summary.classList.add('d-none');
             summary.textContent = '';
+
             leadFormFields.forEach(field => {
                 const input = document.getElementById(field.id);
                 const error = document.getElementById(`${field.id}-error`);
+
                 input.classList.remove('is-invalid');
                 input.setAttribute('aria-invalid', 'false');
                 error.textContent = '';
@@ -836,44 +896,49 @@
             });
         }
 
-        function formatValidationMessages(value) {
-            if (Array.isArray(value)) {
-                return value.map(formatValidationMessages).filter(Boolean).join(' ');
-            }
-            if (value && typeof value === 'object') {
-                return Object.values(value).map(formatValidationMessages).filter(Boolean).join(' ');
-            }
-            return String(value ?? '').trim();
-        }
-
         function showLeadFormErrors(payload) {
             clearLeadFormErrors();
-            const summaryMessages = [];
-            const fieldsByName = new Map(leadFormFields.map(field => [field.name, field]));
+
+            const fieldsByName = new Map(
+                leadFormFields.map(field => [field.name, field])
+            );
 
             Object.entries(payload || {}).forEach(([name, value]) => {
                 const message = formatValidationMessages(value);
                 if (!message) return;
 
                 const field = fieldsByName.get(name);
+
                 if (field) {
                     const input = document.getElementById(field.id);
                     const error = document.getElementById(`${field.id}-error`);
+
                     input.classList.add('is-invalid');
                     input.setAttribute('aria-invalid', 'true');
                     error.textContent = message;
                     error.classList.add('d-block');
-                    summaryMessages.push(`${field.label}: ${message}`);
+
+                    leadFormSummaryEntries.push({
+                        fieldId: field.id,
+                        message: `${field.label}: ${message}`
+                    });
                 } else {
-                    summaryMessages.push(message);
+                    // Preserve form-level and unrelated API errors.
+                    leadFormSummaryEntries.push({
+                        fieldId: null,
+                        message
+                    });
                 }
             });
 
-            const summary = document.getElementById('lead-form-error');
-            summary.textContent = summaryMessages.length
-                ? summaryMessages.join(' ')
-                : 'The lead could not be saved. Please review the details and try again.';
-            summary.classList.remove('d-none');
+            if (!leadFormSummaryEntries.length) {
+                leadFormSummaryEntries.push({
+                    fieldId: null,
+                    message: 'The lead could not be saved. Please review the details and try again.'
+                });
+            }
+
+            renderLeadFormErrorSummary();
         }
 
         async function readApiError(response) {
@@ -1278,6 +1343,50 @@
             return res.json();
         }
 
+        function sanitizeDownloadFilename(raw) {
+            if (!raw || typeof raw !== 'string') return '';
+            const cleaned = raw.replace(/[\x00-\x1f\x7f]/g, '').trim();
+            const basename = cleaned.split(/[\\/]/).pop() || '';
+            const safe = basename
+                .replace(/[<>:"/\\|?*]/g, '_')
+                .replace(/^[.\s]+|[.\s]+$/g, '');
+            if (!safe || safe === '.' || safe === '..') return '';
+            return safe;
+        }
+
+        function extractCsvFilename(contentDisposition, fallback = 'leads.csv') {
+            if (!contentDisposition || typeof contentDisposition !== 'string') {
+                return fallback;
+            }
+
+            const extendedMatch = contentDisposition.match(/filename\*\s*=\s*([^;\r\n]+)/i);
+            if (extendedMatch) {
+                let value = extendedMatch[1].trim().replace(/^["']|["']$/g, '');
+                const parts = value.split("'");
+                if (parts.length >= 3) {
+                    value = parts.slice(2).join("'");
+                }
+                try {
+                    value = decodeURIComponent(value);
+                } catch {
+                    value = '';
+                }
+                const sanitized = sanitizeDownloadFilename(value);
+                if (sanitized) return sanitized;
+            }
+
+            const standardMatch = contentDisposition.match(
+                /filename\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\r\n]+))/i
+            );
+            if (standardMatch) {
+                const raw = standardMatch[1] ?? standardMatch[2] ?? standardMatch[3] ?? '';
+                const sanitized = sanitizeDownloadFilename(raw);
+                if (sanitized) return sanitized;
+            }
+
+            return fallback;
+        }
+
         async function exportLeadsCsv() {
             const button = document.getElementById('export-csv-btn');
             const status = document.getElementById('leads-results-status');
@@ -1302,11 +1411,12 @@
                     throw new Error(errorPayload?.detail || 'Failed to export leads.');
                 }
 
+                const filename = extractCsvFilename(response.headers.get('Content-Disposition'));
                 const blob = await response.blob();
                 const downloadUrl = URL.createObjectURL(blob);
                 const link = document.createElement('a');
                 link.href = downloadUrl;
-                link.download = 'leads.csv';
+                link.download = filename;
                 document.body.appendChild(link);
                 link.click();
                 link.remove();
@@ -1315,7 +1425,7 @@
                 if (status) {
                     status.classList.remove('text-danger');
                     status.classList.add('text-muted');
-                    status.textContent = 'Leads exported to leads.csv.';
+                    status.textContent = `Leads exported to ${filename}.`;
                 }
             } catch (error) {
                 if (status) {
@@ -1420,6 +1530,7 @@
         async function pollImportJob(jobId) {
             const generation = ++importPollGeneration;
             const status = document.getElementById('import-job-status');
+            status.classList.remove('text-danger');
             status.textContent = 'CSV import queued. Waiting for processing…';
             if (!jobId) {
                 status.textContent = 'CSV import accepted. Refresh import history to check progress.';
@@ -1436,6 +1547,17 @@
                     const total = Number(job.total_rows) || 0;
                     const imported = Number(job.imported_count) || 0;
                     const failed = Number(job.failed_count) || 0;
+                    if (total === 0 && failed > 0) {
+                        const firstError = Array.isArray(job.error_log)
+                            ? job.error_log.find(entry => typeof entry?.error === 'string' && entry.error.trim())?.error.trim()
+                            : '';
+                        status.classList.add('text-danger');
+                        status.textContent = firstError
+                            ? `CSV import failed: ${firstError} (${imported} imported, ${failed} failed.)`
+                            : `CSV import failed: ${imported} imported, ${failed} failed.`;
+                        await loadImportHistory().catch(console.error);
+                        return;
+                    }
                     if (total > 0 && imported + failed >= total) {
                         const message = `CSV import complete: ${imported} imported, ${failed} failed (of ${total} rows).`;
                         status.textContent = message;
@@ -1503,7 +1625,25 @@
 
             document.getElementById('add-lead-btn').addEventListener('click', event => openLeadModal(null, event.currentTarget));
             document.getElementById('export-csv-btn').addEventListener('click', exportLeadsCsv);
-            document.getElementById('lead-form').addEventListener('submit', submitLeadForm);
+                        const leadForm = document.getElementById('lead-form');
+
+            leadForm.addEventListener('input', event => {
+                const field = leadFormFields.find(item => item.id === event.target.id);
+
+                if (field) {
+                    clearLeadFieldError(field);
+                }
+            });
+
+            leadForm.addEventListener('change', event => {
+                const field = leadFormFields.find(item => item.id === event.target.id);
+
+                if (field) {
+                    clearLeadFieldError(field);
+                }
+            });
+
+            leadForm.addEventListener('submit', submitLeadForm);
             document.getElementById('confirm-delete-lead-btn').addEventListener('click', confirmDeleteLead);
             document.getElementById('retry-lead-mutation-refresh-btn').addEventListener('click', retryLeadMutationRefresh);
             document.getElementById('retry-lead-tags-btn').addEventListener('click', loadTags);
@@ -1650,6 +1790,15 @@
         const scrapeHistoryTab = document.getElementById('scrape-history-tab');
         const scrapeHistoryList = document.getElementById('scrape-history-list');
         let scrapePollTimer = null;
+        let scrapePollGeneration = 0;
+
+        function stopScrapePolling() {
+            scrapePollGeneration += 1;
+            if (scrapePollTimer) {
+                clearInterval(scrapePollTimer);
+                scrapePollTimer = null;
+            }
+        }
 
         async function scrapeResponseError(response, fallback) {
             const data = await response.json().catch(() => ({}));
@@ -1660,7 +1809,8 @@
         }
 
         async function startScrape(query, limit, sources) {
-            if (scrapePollTimer) clearInterval(scrapePollTimer);
+            stopScrapePolling();
+            const generation = scrapePollGeneration;
             scrapeRetryBtn.classList.add('d-none');
             scrapeProgressBox.classList.remove('d-none');
             scrapeProgressBar.style.width = '15%';
@@ -1674,12 +1824,16 @@
                     method: 'POST',
                     body: JSON.stringify({ query, limit, sources }),
                 });
+                if (generation !== scrapePollGeneration) return;
                 const data = await scrapeResponseError(response, 'Failed to start scrape job.');
+                if (generation !== scrapePollGeneration) return;
                 if (!data.id) throw new Error('Scrape response did not include a job ID.');
-                await pollScrapeStatus(data.id);
-                if (!scrapeStartBtn.disabled) return;
-                scrapePollTimer = setInterval(() => pollScrapeStatus(data.id), 3000);
+                await pollScrapeStatus(data.id, generation);
+                if (generation !== scrapePollGeneration || !scrapeStartBtn.disabled) return;
+                if (scrapePollTimer) clearInterval(scrapePollTimer);
+                scrapePollTimer = setInterval(() => pollScrapeStatus(data.id, generation), 3000);
             } catch (error) {
+                if (generation !== scrapePollGeneration) return;
                 scrapeProgressBar.classList.remove('progress-bar-animated');
                 scrapeStatusText.className = 'small text-danger';
                 scrapeStatusText.textContent = error.message || 'Failed to start scrape job.';
@@ -1688,10 +1842,17 @@
             }
         }
 
-        async function pollScrapeStatus(jobId) {
+        async function pollScrapeStatus(jobId, generation = scrapePollGeneration) {
+            const isActive = () => {
+                const modalEl = document.getElementById('aiScrapeModal');
+                return generation === scrapePollGeneration && Boolean(modalEl?.classList.contains('show'));
+            };
+            if (!isActive()) return;
             try {
                 const response = await fetchWithAuth(`/leads/scrape/${encodeURIComponent(jobId)}/status/`);
+                if (!isActive()) return;
                 const job = await scrapeResponseError(response, 'Could not check scrape status.');
+                if (!isActive()) return;
                 scrapeStatusText.textContent = job.progress_message || `${job.status || 'Unknown'}... ${job.leads_found ?? 0} leads found`;
 
                 if (job.status === 'RUNNING') {
@@ -1700,8 +1861,7 @@
                 }
 
                 if (job.status === 'COMPLETED') {
-                    if (scrapePollTimer) clearInterval(scrapePollTimer);
-                    scrapePollTimer = null;
+                    stopScrapePolling();
                     scrapeProgressBar.style.width = '100%';
                     scrapeProgressBar.classList.remove('progress-bar-animated');
                     scrapeStatusText.className = 'small text-success';
@@ -1709,8 +1869,7 @@
                     scrapeStartBtn.disabled = false;
                     await loadLeads();
                 } else if (job.status === 'FAILED') {
-                    if (scrapePollTimer) clearInterval(scrapePollTimer);
-                    scrapePollTimer = null;
+                    stopScrapePolling();
                     scrapeProgressBar.classList.remove('progress-bar-animated');
                     scrapeStatusText.className = 'small text-danger';
                     scrapeStatusText.textContent = `Failed: ${job.error_message || 'Unknown error'}`;
@@ -1718,8 +1877,8 @@
                     scrapeStartBtn.disabled = false;
                 }
             } catch (error) {
-                if (scrapePollTimer) clearInterval(scrapePollTimer);
-                scrapePollTimer = null;
+                if (!isActive()) return;
+                stopScrapePolling();
                 scrapeProgressBar.classList.remove('progress-bar-animated');
                 scrapeStatusText.className = 'small text-danger';
                 scrapeStatusText.textContent = `Polling error: ${error.message || 'Unable to check scrape status.'}`;
@@ -1778,6 +1937,7 @@
                             document.querySelectorAll('.scrape-source-cb').forEach(checkbox => {
                                 checkbox.checked = job.sources.includes(checkbox.value);
                             });
+                            clearScrapeSourceErrorIfSelected();
                         }
                         document.getElementById('scrape-new-tab').click();
                     });
@@ -1800,8 +1960,39 @@
             const query = document.getElementById('scrape-query').value.trim();
             const limit = parseInt(document.getElementById('scrape-limit').value, 10) || 50;
             const sources = Array.from(document.querySelectorAll('.scrape-source-cb:checked'), checkbox => checkbox.value);
+            const sourceError = document.getElementById('scrape-source-error');
+            if (sources.length === 0) {
+                if (sourceError) sourceError.classList.remove('d-none');
+                return;
+            }
+            if (sourceError) sourceError.classList.add('d-none');
             startScrape(query, limit, sources);
         });
+        function clearScrapeSourceErrorIfSelected() {
+            const sourceError = document.getElementById('scrape-source-error');
+            if (sourceError && document.querySelectorAll('.scrape-source-cb:checked').length > 0) {
+                sourceError.classList.add('d-none');
+            }
+        }
+
+        document.addEventListener('change', (event) => {
+            if (event.target.classList?.contains('scrape-source-cb')) {
+                clearScrapeSourceErrorIfSelected();
+            }
+        });
+        function handleScrapeModalClose(event) {
+            if (event.target.id === 'aiScrapeModal') {
+                stopScrapePolling();
+                scrapeStartBtn.disabled = false;
+                if (scrapeStatusText.textContent === 'Submitting scrape job...') {
+                    scrapeProgressBar.classList.remove('progress-bar-animated');
+                    scrapeStatusText.className = 'small text-muted';
+                    scrapeStatusText.textContent = 'Previous submission may still be running. Check Scrape History.';
+                }
+            }
+        }
+        document.addEventListener('hide.bs.modal', handleScrapeModalClose);
+        document.addEventListener('hidden.bs.modal', handleScrapeModalClose);
         scrapeRetryBtn.addEventListener('click', () => scrapeForm.dispatchEvent(new Event('submit')));
         scrapeHistoryTab.addEventListener('shown.bs.tab', loadScrapeHistory);
 
@@ -1848,6 +2039,7 @@
                                         <input class="form-check-input scrape-source-cb" type="checkbox" id="src-web" value="web_search" checked>
                                         <label class="form-check-label" for="src-web">Web Search</label>
                                     </div>
+                                    <div id="scrape-source-error" class="small text-danger mt-1 d-none" role="alert" aria-live="assertive">Please select at least one source.</div>
                                 </div>
                                 <button type="submit" class="btn btn-primary" id="start-scrape-btn">Start Scraping</button>
                             </form>

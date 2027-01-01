@@ -80,3 +80,119 @@ test('invite acceptance uses a fragment token and requires matching passwords', 
     await expect(page.locator('#invite-status')).toHaveText('Invitation accepted. You can now sign in.');
     await expect(page.locator('#accept-invite-form')).toBeHidden();
 });
+
+test('a stalled invitation request lets the invitee retry after timeout', async ({ page }) => {
+    await signedOut(page);
+    await page.clock.install();
+    await page.route('**/api/v1/auth/accept-invite/', () => {
+        // Leave the request pending until the client aborts it.
+    });
+    await page.goto('/accept-invite.html#token=signed-test-token');
+    await page.locator('#invite-password').fill('ExamplePassword!721');
+    await page.locator('#invite-password-confirm').fill('ExamplePassword!721');
+    const button = page.locator('#accept-button');
+    await button.click();
+    await expect(button).toBeDisabled();
+
+    await page.clock.fastForward(20000);
+    await expect(page.locator('#invite-status')).toContainText('Request timed out');
+    await expect(button).toBeEnabled();
+});
+
+const adminOnlyControls = [
+    '#org-name', '#gemini-api-key', '#clear-gemini-key-btn', '#enable-ai-personalization',
+    '#webhook-url', '#webhook-secret', '#clear-webhook-secret-btn',
+    '#custom-tracking-domain', '#verify-tracking-domain-btn', '#clear-tracking-domain-btn',
+];
+
+/** Mock the profile API with the server's rule: only admins may send organization settings. */
+async function mockProfile(page, mockApi, user, { failSettingsLoad = false } = {}) {
+    const patches = [];
+    let current = { organization, ...user };
+    let loads = 0;
+    await signedIn(page);
+    await mockApi('**/api/v1/connected-accounts/', []);
+    await mockApi('**/api/v1/auth/team-members/', []);
+    await page.route('**/api/v1/auth/me/', async route => {
+        const request = route.request();
+        if (request.method() !== 'PATCH') {
+            // The shell (main.js) loads the profile first, the settings page second.
+            loads += 1;
+            if (failSettingsLoad && loads === 2) return route.fulfill({ status: 500, json: {} });
+            return route.fulfill({ json: current });
+        }
+        const { new_password, current_password, ...orgSettings } = request.postDataJSON();
+        patches.push(request.postDataJSON());
+        if (user.role !== 'ADMIN' && Object.keys(orgSettings).length) {
+            return route.fulfill({ status: 403, json: { detail: 'Only organization admins can update organization settings.' } });
+        }
+        if (orgSettings.organization_name) {
+            current = { ...current, organization: { ...organization, name: orgSettings.organization_name } };
+        }
+        return route.fulfill({ json: current });
+    });
+    await page.goto('/settings.html');
+    // Both the shell and the settings page fill the form; wait for both before typing.
+    await expect(page.locator('.user-display-name').first()).toHaveText(user.email);
+    await expect(page.locator('#custom-mailbox-section:visible, #custom-mailbox-restricted-notice:visible')).toHaveCount(1);
+    await expect(page.locator('#org-name')).toHaveValue(organization.name);
+    return patches;
+}
+
+async function changePassword(page) {
+    await page.locator('#current-password').fill('OldPassword!721');
+    await page.locator('#new-password').fill('NewPassword!721');
+    await page.locator('#save-profile-btn').click();
+    await expect(page.locator('#profile-save-status')).toHaveText('Settings saved.');
+}
+
+const passwordOnly = { new_password: 'NewPassword!721', current_password: 'OldPassword!721' };
+
+for (const role of ['MEMBER', 'MANAGER']) {
+    test(`${role} can change their password but not organization settings`, async ({ page, mockApi }) => {
+        const patches = await mockProfile(page, mockApi, { ...member, role });
+        await changePassword(page);
+        expect(patches).toEqual([passwordOnly]);
+        for (const selector of adminOnlyControls) await expect(page.locator(selector)).toBeDisabled();
+        await expect(page.locator('#org-settings-restricted-notice')).toBeVisible();
+        await expect(page.locator('#copy-org-id-btn')).toBeEnabled();
+    });
+}
+
+test('a failed profile load keeps organization settings locked and out of a password change', async ({ page, mockApi }) => {
+    const user = { ...member, organization: { ...organization, enable_ai_personalization: false } };
+    const patches = await mockProfile(page, mockApi, user, { failSettingsLoad: true });
+    // The shell shows AI as off, while the settings page still assumes its default of on.
+    await expect(page.locator('#enable-ai-personalization')).not.toBeChecked();
+    await changePassword(page);
+    expect(patches).toEqual([passwordOnly]);
+    for (const selector of adminOnlyControls) await expect(page.locator(selector)).toBeDisabled();
+});
+
+test('text typed before the settings lock stays out of a password change', async ({ page, mockApi }) => {
+    const patches = await mockProfile(page, mockApi, member);
+    // Same state as typing into these fields while the profile is still loading.
+    await page.evaluate(() => {
+        const typed = {
+            'org-name': 'Typed name', 'gemini-api-key': 'typed-key', 'webhook-url': 'https://example.com/hook',
+            'webhook-secret': 'typed-secret', 'custom-tracking-domain': 'track.example.com',
+        };
+        for (const [id, value] of Object.entries(typed)) document.getElementById(id).value = value;
+    });
+    await changePassword(page);
+    expect(patches).toEqual([passwordOnly]);
+});
+
+test('ADMIN sends a changed organization name once', async ({ page, mockApi }) => {
+    const patches = await mockProfile(page, mockApi, admin);
+    for (const selector of adminOnlyControls) await expect(page.locator(selector)).toBeEnabled();
+    await expect(page.locator('#org-settings-restricted-notice')).toBeHidden();
+    await page.locator('#org-name').fill('Renamed organization');
+    await page.locator('#save-profile-btn').click();
+    await expect(page.locator('#profile-save-status')).toHaveText('Settings saved.');
+    expect(patches).toEqual([{ organization_name: 'Renamed organization' }]);
+    // The new name is now the remembered one, so a later save leaves it out.
+    await changePassword(page);
+    await expect.poll(() => patches.length).toBe(2);
+    expect(patches[1]).toEqual(passwordOnly);
+});

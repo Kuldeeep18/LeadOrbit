@@ -16,6 +16,7 @@ x-backend: &backend
     DATABASE_URL: postgres://${POSTGRES_USER:-leadorbit}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-leadorbit}
     CELERY_BROKER_URL: redis://redis:6379/0
     CELERY_RESULT_BACKEND: redis://redis:6379/1
+    CACHE_URL: redis://redis:6379/2
     CELERY_TASK_ALWAYS_EAGER: "false"
     OLLAMA_BASE_URL: http://ollama:11434
     # A 3B model on CPU writes an email in ~20-30 s; allow queueing behind other sends.

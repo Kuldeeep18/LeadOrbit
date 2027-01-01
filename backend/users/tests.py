@@ -11,7 +11,37 @@ from users.models import User
 from users.serializers import RegisterSerializer
 
 
+def assert_safe_mail_warning(case, logs, email, error):
+    for record, message in zip(logs.records, logs.output):
+        case.assertIsNone(record.exc_info)
+        case.assertIsNone(record.exc_text)
+        for value in (email, str(error)):
+            case.assertNotIn(value, message)
+            case.assertNotIn(value, repr(record.args))
+    case.assertTrue(any(
+        record.levelname == 'WARNING' and type(error).__name__ in record.getMessage()
+        for record in logs.records
+    ))
+
+
 class RegisterViewTests(APITestCase):
+    @patch('users.views.send_mail')
+    def test_registration_mail_failure_sanitizes_logs(self, send_mail):
+        email = 'register-private@example.test'
+        error = RuntimeError('private-registration-smtp')
+        send_mail.side_effect = error
+        with self.assertLogs('users.views', level='WARNING') as logs:
+            response = self.client.post('/api/v1/auth/register/', {
+                'email': email,
+                'password': 'StrongPass123!',
+                'organization_name': 'Registration Org',
+            }, format='json')
+        send_mail.assert_called_once()
+        self.assertEqual(response.status_code, 201)
+        self.assertIs(response.data['verification_email_sent'], False)
+        self.assertNotIn(str(error), response.content.decode())
+        assert_safe_mail_warning(self, logs, email, error)
+
     def test_register_trims_and_lowercases_email_and_trims_organization_name(self):
         response = self.client.post(
             '/api/v1/auth/register/',
@@ -96,6 +126,70 @@ class AuthMeViewTests(APITestCase):
         )
         self.client.force_authenticate(self.user)
 
+    def test_patch_me_rejects_non_object_payloads(self):
+        user = User.objects.filter(pk=self.user.pk).values()
+        org = Organization.objects.filter(pk=self.organization.pk).values()
+        before = user.get(), org.get()
+        for body in (b'[]', b'[1]', b'""', b'"invalid"', b'0', b'7', b'1.5', b'true', b'false', b'null'):
+            with self.subTest(body=body):
+                response = self.client.patch('/api/v1/auth/me/', body, content_type='application/json')
+                self.assertEqual((user.get(), org.get()), before)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json(), {'detail': 'Request body must be a JSON object.'})
+
+    def test_patch_me_rejects_non_string_passwords_without_saving(self):
+        before_hash = self.user.password
+        for field, value in (
+            ('new_password', 12345678),
+            ('new_password', True),
+            ('new_password', ['EvenStronger123!']),
+            ('current_password', 12345678),
+            ('current_password', {'password': 'StrongPass123!'}),
+            ('new_password', None),
+            ('current_password', None),
+        ):
+            with self.subTest(field=field, value=value):
+                payload = {
+                    'organization_name': 'Should Not Stick',
+                    'current_password': 'StrongPass123!',
+                    'new_password': 'EvenStronger123!',
+                    field: value,
+                }
+                response = self.client.patch('/api/v1/auth/me/', payload, format='json')
+                self.user.refresh_from_db()
+                self.organization.refresh_from_db()
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertEqual(self.user.password, before_hash)
+                self.assertNotEqual(self.organization.name, 'Should Not Stick')
+
+    def test_me_get_and_supported_patch_formats(self):
+        url = '/api/v1/auth/me/'
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['email'], self.user.email)
+        self.assertEqual(response.data['organization']['name'], self.organization.name)
+        for name, options in (
+            ('Json', {'data': {'organization_name': 'Json'}, 'format': 'json'}),
+            ('Form', {'data': 'organization_name=Form', 'content_type': 'application/x-www-form-urlencoded'}),
+            ('Multipart', {'data': {'organization_name': 'Multipart'}, 'format': 'multipart'}),
+        ):
+            with self.subTest(name=name):
+                response = self.client.patch(url, **options)
+                self.assertEqual(response.status_code, 200)
+                self.organization.refresh_from_db()
+                self.assertEqual(self.organization.name, name)
+        empty = self.client.patch(url, {}, format='json')
+        self.assertEqual(empty.status_code, 400)
+        self.assertEqual(empty.json(), {'detail': 'No changes submitted.'})
+
+    def test_invalid_patch_preserves_permission_checks(self):
+        self.user.is_email_verified = False
+        for caller, expected in ((None, 401), (self.user, 403)):
+            with self.subTest(expected=expected):
+                self.client.force_authenticate(caller)
+                response = self.client.patch('/api/v1/auth/me/', b'[1]', content_type='application/json')
+                self.assertEqual(response.status_code, expected)
+
     def test_patch_me_updates_password_and_organization(self):
         response = self.client.patch(
             '/api/v1/auth/me/',
@@ -161,6 +255,47 @@ class AuthMeViewTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
         self.assertTrue(Organization.objects.filter(id=self.organization.id).exists())
         self.assertTrue(User.objects.filter(id=self.user.id).exists())
+
+    def test_unverified_admin_cannot_delete_organization(self):
+        self.user.is_email_verified = False
+        self.user.save(update_fields=['is_email_verified'])
+
+        response = self.client.delete('/api/v1/auth/delete-organization/')
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertIn('verify your email', str(response.data['detail']).lower())
+        self.assertTrue(Organization.objects.filter(id=self.organization.id).exists())
+        self.assertTrue(User.objects.filter(id=self.user.id).exists())
+
+    def test_patch_me_accepts_boolean_ai_personalization(self):
+        for value in (False, True):
+            response = self.client.patch(
+                '/api/v1/auth/me/',
+                {'enable_ai_personalization': value},
+                format='json',
+            )
+
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+            self.organization.refresh_from_db()
+            self.assertEqual(self.organization.enable_ai_personalization, value)
+
+    def test_patch_me_rejects_non_boolean_ai_personalization_without_saving(self):
+        for value in ('false', 'true', 0, 1, [], {}):
+            with self.subTest(value=value):
+                response = self.client.patch(
+                    '/api/v1/auth/me/',
+                    {
+                        'organization_name': 'Should Not Stick',
+                        'enable_ai_personalization': value,
+                    },
+                    format='json',
+                )
+
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('enable_ai_personalization', response.data)
+                self.organization.refresh_from_db()
+                self.assertEqual(self.organization.name, 'Org Before')
+                self.assertTrue(self.organization.enable_ai_personalization)
 
     def test_password_change_requires_current_password_and_changes_nothing_without_it(self):
         for current_password in (None, 'WrongPass123!'):
@@ -264,6 +399,7 @@ class RegistrationAndLoginTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
 
 
+@override_settings(AUTH_RATE_LIMIT_PER_MINUTE=0)
 class EmailVerificationFlowTests(APITestCase):
     def test_full_email_verification_flow(self):
         with override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend'):
@@ -537,6 +673,7 @@ class EmailVerificationFlowTests(APITestCase):
         self.assertFalse(org.custom_tracking_domain_verified)
 
 
+@override_settings(AUTH_RATE_LIMIT_PER_MINUTE=0)
 class ResendVerificationTests(APITestCase):
     ENDPOINT = '/api/v1/auth/resend-verification/'
     GENERIC_RESPONSE = {
@@ -616,7 +753,7 @@ class ResendVerificationTests(APITestCase):
             role=User.ROLE_ADMIN,
             is_email_verified=False,
         )
-        mock_send_mail.side_effect = Exception('Sensitive SMTP server error')
+        mock_send_mail.side_effect = RuntimeError('Sensitive SMTP server error')
 
         with self.assertLogs('users.views', level='WARNING') as captured_logs:
             response = self.client.post(
@@ -629,9 +766,7 @@ class ResendVerificationTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.data, self.GENERIC_RESPONSE)
         self.assertNotIn('Sensitive SMTP server error', response.content.decode('utf-8'))
-        self.assertTrue(
-            any('Sensitive SMTP server error' in message for message in captured_logs.output)
-        )
+        assert_safe_mail_warning(self, captured_logs, 'failing@example.com', mock_send_mail.side_effect)
 
 
 @override_settings(
@@ -969,3 +1104,267 @@ class ConcurrentTeamManagementTests(TransactionTestCase):
             organization=organization, role=User.ROLE_ADMIN,
             is_active=True, is_email_verified=True,
         ).count(), 1)
+
+
+class AccountDeactivationTests(APITestCase):
+    def setUp(self):
+        self.organization = Organization.objects.create(name='Test Org')
+        self.user = User.objects.create_user(
+            email='user@example.com',
+            password='StrongPass123!',
+            organization=self.organization,
+            role=User.ROLE_MEMBER,
+        )
+        self.other_user = User.objects.create_user(
+            email='other@example.com',
+            password='StrongPass123!',
+            organization=self.organization,
+            role=User.ROLE_MEMBER,
+        )
+
+    def test_unauthenticated_request_is_rejected(self):
+        response = self.client.delete(
+            '/api/v1/auth/account/',
+            {'email': 'user@example.com'},
+            format='json',
+        )
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_authenticated_user_can_deactivate_own_account_with_correct_email(self):
+        from datetime import timedelta
+        from django.utils import timezone
+
+        self.client.force_authenticate(self.user)
+        before = timezone.now()
+        response = self.client.delete(
+            '/api/v1/auth/account/',
+            {'email': 'user@example.com'},
+            format='json',
+        )
+        after = timezone.now()
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data, {'message': 'Account scheduled for deletion in 30 days.'})
+
+        self.user.refresh_from_db()
+        self.assertFalse(self.user.is_active)
+        self.assertIsNotNone(self.user.deletion_scheduled_at)
+        expected_scheduled_min = before + timedelta(days=30)
+        expected_scheduled_max = after + timedelta(days=30)
+        self.assertTrue(expected_scheduled_min <= self.user.deletion_scheduled_at <= expected_scheduled_max)
+
+    def test_authenticated_user_can_deactivate_with_case_insensitive_email(self):
+        self.client.force_authenticate(self.user)
+        response = self.client.delete(
+            '/api/v1/auth/account/',
+            {'email': 'USER@EXAMPLE.COM'},
+            format='json',
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.user.refresh_from_db()
+        self.assertFalse(self.user.is_active)
+
+    def test_incorrect_confirmation_email_is_rejected(self):
+        self.client.force_authenticate(self.user)
+        response = self.client.delete(
+            '/api/v1/auth/account/',
+            {'email': 'wrong@example.com'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('email', response.data)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.is_active)
+        self.assertIsNone(self.user.deletion_scheduled_at)
+
+    def test_missing_confirmation_email_is_rejected(self):
+        self.client.force_authenticate(self.user)
+        response = self.client.delete(
+            '/api/v1/auth/account/',
+            {},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('email', response.data)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.is_active)
+        self.assertIsNone(self.user.deletion_scheduled_at)
+
+    def test_cannot_deactivate_another_users_account(self):
+        self.client.force_authenticate(self.user)
+        response = self.client.delete(
+            '/api/v1/auth/account/',
+            {'email': self.other_user.email},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.other_user.refresh_from_db()
+        self.assertTrue(self.other_user.is_active)
+        self.assertIsNone(self.other_user.deletion_scheduled_at)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.is_active)
+
+    def test_user_data_is_not_immediately_hard_deleted(self):
+        self.client.force_authenticate(self.user)
+        user_id = self.user.id
+        org_id = self.organization.id
+
+        response = self.client.delete(
+            '/api/v1/auth/account/',
+            {'email': self.user.email},
+            format='json',
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        self.assertTrue(User.objects.filter(id=user_id).exists())
+        self.assertTrue(Organization.objects.filter(id=org_id).exists())
+
+    def test_repeated_deactivation_requests_do_not_reset_original_schedule(self):
+        from datetime import timedelta
+        from django.utils import timezone
+
+        fixed_schedule = timezone.now() + timedelta(days=20)
+        self.user.is_active = False
+        self.user.deletion_scheduled_at = fixed_schedule
+        self.user.save(update_fields=['is_active', 'deletion_scheduled_at'])
+
+        self.client.force_authenticate(self.user)
+        response = self.client.delete(
+            '/api/v1/auth/account/',
+            {'email': self.user.email},
+            format='json',
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.deletion_scheduled_at, fixed_schedule)
+
+    def test_deactivated_user_cannot_obtain_token(self):
+        self.user.is_active = False
+        self.user.save(update_fields=['is_active'])
+
+        response = self.client.post(
+            '/api/v1/token/',
+            {'email': self.user.email, 'password': 'StrongPass123!'},
+            format='json',
+        )
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_deactivated_user_cannot_access_protected_endpoints_with_existing_token(self):
+        token_response = self.client.post(
+            '/api/v1/token/',
+            {'email': self.user.email, 'password': 'StrongPass123!'},
+            format='json',
+        )
+        access_token = token_response.data['access']
+
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {access_token}')
+        res_before = self.client.get('/api/v1/auth/me/')
+        self.assertEqual(res_before.status_code, status.HTTP_200_OK)
+
+        deact_res = self.client.delete(
+            '/api/v1/auth/account/',
+            {'email': self.user.email},
+            format='json',
+        )
+        self.assertEqual(deact_res.status_code, status.HTTP_200_OK)
+
+        res_after = self.client.get('/api/v1/auth/me/')
+        self.assertEqual(res_after.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def _promote_user_to_admin(self):
+        self.user.role = User.ROLE_ADMIN
+        self.user.is_email_verified = True
+        self.user.save(update_fields=['role', 'is_email_verified'])
+
+    def _deactivate_user(self):
+        self.client.force_authenticate(self.user)
+        return self.client.delete(
+            '/api/v1/auth/account/', {'email': self.user.email}, format='json'
+        )
+
+    def test_last_active_verified_admin_cannot_deactivate_with_active_members(self):
+        self._promote_user_to_admin()
+        User.objects.create_user(
+            email='unverified-admin@example.com', organization=self.organization,
+            role=User.ROLE_ADMIN, is_email_verified=False,
+        )
+        User.objects.create_user(
+            email='inactive-admin@example.com', organization=self.organization,
+            role=User.ROLE_ADMIN, is_email_verified=True, is_active=False,
+        )
+        response = self._deactivate_user()
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('last active admin', response.data['detail'])
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.is_active)
+        self.assertIsNone(self.user.deletion_scheduled_at)
+
+    def test_admin_can_deactivate_when_another_active_verified_admin_remains(self):
+        self._promote_user_to_admin()
+        self.other_user.role = User.ROLE_ADMIN
+        self.other_user.is_email_verified = True
+        self.other_user.save(update_fields=['role', 'is_email_verified'])
+        response = self._deactivate_user()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.user.refresh_from_db()
+        self.assertFalse(self.user.is_active)
+
+    def test_solo_admin_can_deactivate(self):
+        self._promote_user_to_admin()
+        self.other_user.delete()
+        response = self._deactivate_user()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.user.refresh_from_db()
+        self.assertFalse(self.user.is_active)
+
+    def test_last_admin_can_deactivate_when_other_members_are_inactive(self):
+        self._promote_user_to_admin()
+        self.other_user.is_active = False
+        self.other_user.save(update_fields=['is_active'])
+        response = self._deactivate_user()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.user.refresh_from_db()
+        self.assertFalse(self.user.is_active)
+
+
+@override_settings(
+    EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
+    AUTH_RATE_LIMIT_PER_MINUTE=0,
+)
+class EmailVerificationSecurityTests(APITestCase):
+    VERIFY_URL = '/api/v1/auth/verify-email/'
+
+    def setUp(self):
+        self.org = Organization.objects.create(name='Verify Security Org')
+        self.user = User.objects.create_user(
+            email='verify-sec@example.com',
+            password='StrongPass123!',
+            organization=self.org,
+            role=User.ROLE_ADMIN,
+            is_email_verified=False,
+        )
+
+    @override_settings(DEBUG=False, FRONTEND_BASE_URL='')
+    @patch('users.views.send_mail')
+    def test_send_verification_email_rejects_blank_frontend_base_url(self, mock_send_mail):
+        from users.views import send_verification_email
+
+        with self.assertRaises(ValueError):
+            send_verification_email(self.user)
+        mock_send_mail.assert_not_called()
+
+    def test_verify_email_rejects_deactivated_user(self):
+        from users.views import generate_email_verification_token
+
+        token = generate_email_verification_token(self.user)
+        self.user.is_active = False
+        self.user.save(update_fields=['is_active'])
+
+        response = self.client.get(f'{self.VERIFY_URL}{token}/')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.user.refresh_from_db()
+        self.assertFalse(self.user.is_email_verified)

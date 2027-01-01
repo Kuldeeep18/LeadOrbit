@@ -13,6 +13,7 @@ PHONE_REGEX = re.compile(
     r'(?:\(\d{1,4}\)|\d{1,4})'    # area code: fully parenthesized or plain
     r'(?:[\s.\-]?\d{1,4}){1,5}$'  # remaining digit groups (1-5 groups)
 )
+HEX_COLOR_REGEX = re.compile(r'^#[0-9a-fA-F]{6}\Z')
 
 
 def _request_organization(serializer):
@@ -24,6 +25,9 @@ class TagSerializer(serializers.ModelSerializer):
     class Meta:
         model = Tag
         fields = ['id', 'name', 'color']
+        extra_kwargs = {
+            'color': {'trim_whitespace': False},
+        }
 
     def validate_name(self, value):
         value = value.strip()
@@ -34,6 +38,13 @@ class TagSerializer(serializers.ModelSerializer):
                 duplicates = duplicates.exclude(pk=self.instance.pk)
             if duplicates.exists():
                 raise serializers.ValidationError('A tag with this name already exists.')
+        return value
+
+    def validate_color(self, value):
+        if not HEX_COLOR_REGEX.match(value):
+            raise serializers.ValidationError(
+                'Color must be a 6-digit hex color code starting with # (e.g. #6366f1).'
+            )
         return value
 
 
@@ -205,3 +216,7 @@ class LeadScrapeCreateSerializer(serializers.Serializer):
         if not value or len(value.strip()) < 2:
             raise serializers.ValidationError('Search query must be at least 2 characters.')
         return value.strip()
+
+    def validate_sources(self, value):
+        # Each source is scraped once; keep the order the caller asked for.
+        return list(dict.fromkeys(value))

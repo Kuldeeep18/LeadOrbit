@@ -173,7 +173,13 @@ class GoogleOAuthStartView(APIView):
                 {'detail': 'Google sign-in is not configured on this server (GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET).'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        url = _google_consent_url(request, request.user, request.data.get('frontend_origin', ''))
+        data = request.data
+        if not isinstance(data, dict):
+            return Response(
+                {'detail': 'Request body must be a JSON object.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        url = _google_consent_url(request, request.user, data.get('frontend_origin', ''))
         logger.info(f"[OAuth Start] Issued Google consent URL for user {request.user.email}")
         return Response({'url': url})
 
@@ -207,7 +213,7 @@ class GoogleOAuthLoginView(APIView):
                     user = User.objects.all().get(id=user_id)
                     logger.info(f"[OAuth Login] Resolved user {user.email} from query token")
                 except Exception as e:
-                    logger.error(f"[OAuth Login] Failed to decode token from query: {e}")
+                    logger.error("[OAuth Login] Failed to decode token from query (%s)", type(e).__name__)
 
         if not user:
             logger.error("[OAuth Login] No valid user found — cannot initiate OAuth")
@@ -217,6 +223,21 @@ class GoogleOAuthLoginView(APIView):
         url = _google_consent_url(request, user, request.GET.get('frontend_origin', ''))
         logger.info(f"[OAuth Login] Redirecting user {user.email} to Google consent screen")
         return redirect(url)
+
+
+def _token_expiry(expires_in):
+    """Use a one-hour lifetime if the provider omits or misreports expires_in."""
+    now = timezone.now()
+    try:
+        if isinstance(expires_in, str) and expires_in.strip().isdecimal():
+            expires_in = int(expires_in)
+        # Only exact integers qualify because bool is an int subclass.
+        if type(expires_in) is int and expires_in > 0:
+            return now + timedelta(seconds=expires_in)
+    except (ValueError, OverflowError):
+        # Very long digit strings and out-of-range dates cannot be represented.
+        pass
+    return now + timedelta(seconds=3600)
 
 
 class GoogleOAuthCallbackView(APIView):
@@ -328,7 +349,7 @@ class GoogleOAuthCallbackView(APIView):
             )
 
         if token_response.status_code != 200:
-            logger.error(f"[OAuth Callback] Token exchange failed: {token_response.text}")
+            logger.error("[OAuth Callback] Token exchange failed (HTTP %s)", token_response.status_code)
             return _frontend_settings_redirect(
                 request,
                 preferred_frontend_base=frontend_origin,
@@ -392,15 +413,14 @@ class GoogleOAuthCallbackView(APIView):
         logger.info(f"[OAuth Callback] Google email resolved: {google_email}")
 
         # ── 4. Compute token expiry ───────────────────────────────────
-        expires_in = tokens.get('expires_in', 3600)
-        token_expiry = timezone.now() + timedelta(seconds=expires_in)
+        token_expiry = _token_expiry(tokens.get('expires_in'))
 
         # ── 5. Upsert ConnectedEmailAccount ───────────────────────────
         # CRITICAL: We must bypass TenantManager's auto-scoping since
         # the callback is unauthenticated (no tenant in thread-local).
         # Use the unscoped queryset via ._default_manager or explicit all().
         try:
-            unscoped_qs = ConnectedEmailAccount._default_manager.all()
+            unscoped_qs = ConnectedEmailAccount.objects.all_tenants()
 
             # Primary ownership key: current user + organization.
             existing = unscoped_qs.filter(
@@ -487,9 +507,15 @@ class ConnectedAccountsListView(APIView):
     Returns the list of connected email accounts for the current user's org.
 
     POST /api/v1/connected-accounts/
-    Creates or updates a custom SMTP/IMAP mailbox for the current user.
+    Creates or updates a custom SMTP/IMAP mailbox for organization managers/admins.
     """
     permission_classes = [IsAuthenticated, IsEmailVerified]
+
+    def get_permissions(self):
+        permissions = super().get_permissions()
+        if self.request.method == 'POST':
+            permissions.append(IsOrgManager())
+        return permissions
 
     def get(self, request):
         org = request.user.organization
@@ -497,7 +523,7 @@ class ConnectedAccountsListView(APIView):
             logger.warning(f"[ConnectedAccounts] User {request.user.email} has no organization")
             return Response([], status=status.HTTP_200_OK)
 
-        accounts = ConnectedEmailAccount._default_manager.filter(organization=org)
+        accounts = ConnectedEmailAccount.objects.all_tenants().filter(organization=org)
         if not IsOrgManager().has_permission(request, self):
             accounts = accounts.filter(_owned_connected_accounts(request.user))
         accounts = accounts.order_by('-updated_at', '-created_at')
@@ -548,7 +574,7 @@ class ConnectedAccountsListView(APIView):
             # existing mailbox up case-insensitively; an exact lookup would miss
             # it and the insert would hit an IntegrityError.
             email_address = payload['email_address']
-            account, created = ConnectedEmailAccount._default_manager.update_or_create(
+            account, created = ConnectedEmailAccount.objects.all_tenants().update_or_create(
                 organization=org,
                 connected_by=request.user,
                 provider='CUSTOM',
@@ -579,7 +605,7 @@ class ConnectedAccountDetailView(APIView):
             return Response({'detail': 'Connected account not found.'}, status=status.HTTP_404_NOT_FOUND)
 
         with transaction.atomic():
-            accounts = ConnectedEmailAccount._default_manager.filter(
+            accounts = ConnectedEmailAccount.objects.filter(
                 id=account_id,
                 organization_id=request.user.organization_id,
             ).select_for_update()

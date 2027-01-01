@@ -26,11 +26,27 @@ def looks_like_html(text):
     return bool(HTML_TAG_PATTERN.search(text or ''))
 
 
+def _trim_trailing_url_punctuation(url):
+    """Strip trailing sentence punctuation while keeping balanced URL parentheses."""
+    while url:
+        last = url[-1]
+        if last == ')':
+            if url.count(')') > url.count('('):
+                url = url[:-1]
+                continue
+            break
+        if last in TRAILING_URL_PUNCTUATION:
+            url = url[:-1]
+            continue
+        break
+    return url
+
+
 def _escape_and_linkify(line):
     parts = []
     position = 0
     for match in URL_PATTERN.finditer(line):
-        url = match.group(0).rstrip(TRAILING_URL_PUNCTUATION)
+        url = _trim_trailing_url_punctuation(match.group(0))
         start = match.start()
         escaped_url = html.escape(url)
         parts.append(html.escape(line[position:start]))
@@ -118,19 +134,29 @@ def sanitize_header_value(value):
 
 
 def validate_public_mail_host(host, port, *, require_resolution=True):
-    """Reject loopback, private, link-local, and non-global mail hosts to prevent SSRF."""
+    """Validate mail hosts and return the normalized hostname and pinned IP."""
     import ipaddress
     import socket
 
     cleaned = (host or '').strip().lower().rstrip('.')
-    if not cleaned or cleaned in ('localhost', 'ip6-localhost') or cleaned.endswith(('.localhost', '.local', '.internal')):
+    try:
+        cleaned = cleaned.encode('idna').decode('ascii').lower().rstrip('.')
+    except UnicodeError as exc:
+        raise ValueError('Invalid mail host.') from exc
+
+    if (
+        not cleaned
+        or cleaned in ('localhost', 'ip6-localhost', 'arpa')
+        or cleaned.endswith(('.localhost', '.local', '.internal', '.arpa'))
+    ):
         raise ValueError('Unsafe or private mail host is not allowed.')
 
     try:
         ip_obj = ipaddress.ip_address(cleaned.strip('[]'))
-        if not ip_obj.is_global:
+        ip_obj = getattr(ip_obj, 'ipv4_mapped', None) or ip_obj
+        if not ip_obj.is_global or ip_obj.is_multicast or ip_obj.is_reserved:
             raise ValueError('Unsafe or private mail host is not allowed.')
-        return
+        return cleaned.strip('[]'), str(ip_obj)
     except ValueError as exc:
         if 'Unsafe or private' in str(exc):
             raise
@@ -147,11 +173,18 @@ def validate_public_mail_host(host, port, *, require_resolution=True):
             raise ValueError('Could not resolve mail host.')
         return
 
+    validated_ips = []
+
     for _, _, _, _, sockaddr in addr_info:
         ip_str = sockaddr[0].split('%')[0]
         ip_obj = ipaddress.ip_address(ip_str)
-        if not ip_obj.is_global:
+        ip_obj = getattr(ip_obj, 'ipv4_mapped', None) or ip_obj
+        if not ip_obj.is_global or ip_obj.is_multicast or ip_obj.is_reserved:
             raise ValueError('Unsafe or private mail host is not allowed.')
+
+        validated_ips.append(str(ip_obj))
+
+    return cleaned, validated_ips[0]
 
 
 def render_step_preview(step, sample_lead=None):
@@ -171,6 +204,86 @@ def render_step_preview(step, sample_lead=None):
     }
 
 
+UNSAFE_CSS_STYLE_PATTERN = re.compile(
+    r'(url\s*\(|expression\s*\(|@import|behavior\s*:|-moz-binding\s*:)',
+    re.IGNORECASE,
+)
+
+
+def _split_css_declarations(style_value):
+    """Split an inline CSS string on top-level semicolons outside quotes and comments."""
+    declarations = []
+    current = []
+    quote = None
+    in_comment = False
+    i = 0
+    length = len(style_value)
+
+    while i < length:
+        ch = style_value[i]
+        nxt = style_value[i + 1] if i + 1 < length else ''
+
+        if in_comment:
+            current.append(ch)
+            if ch == '*' and nxt == '/':
+                current.append(nxt)
+                in_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+
+        if quote is not None:
+            current.append(ch)
+            if ch == '\\' and nxt:
+                current.append(nxt)
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+
+        if ch == '/' and nxt == '*':
+            current.append(ch)
+            current.append(nxt)
+            in_comment = True
+            i += 2
+            continue
+
+        if ch in ('"', "'"):
+            quote = ch
+            current.append(ch)
+            i += 1
+            continue
+
+        if ch == ';':
+            declarations.append(''.join(current))
+            current = []
+            i += 1
+            continue
+
+        current.append(ch)
+        i += 1
+
+    if current:
+        declarations.append(''.join(current))
+    return declarations
+
+
+def _sanitize_inline_style(style_value):
+    """Drop inline CSS declarations that reference external resources or active code."""
+    if not style_value:
+        return ''
+    safe_declarations = []
+    for declaration in _split_css_declarations(str(style_value)):
+        cleaned = declaration.strip()
+        if not cleaned or UNSAFE_CSS_STYLE_PATTERN.search(cleaned):
+            continue
+        safe_declarations.append(cleaned)
+    return '; '.join(safe_declarations)
+
+
 def safe_preview_html(body_html):
     """Keep layout and text, but remove active markup and external resources."""
     soup = BeautifulSoup(body_html, 'html.parser')
@@ -187,7 +300,17 @@ def safe_preview_html(body_html):
         elif tag.name not in allowed_tags:
             tag.unwrap()
         else:
-            tag.attrs = {key: value for key, value in tag.attrs.items() if key in allowed_attrs}
+            attrs = {}
+            for key, value in tag.attrs.items():
+                if key not in allowed_attrs:
+                    continue
+                if key == 'style':
+                    sanitized = _sanitize_inline_style(value)
+                    if sanitized:
+                        attrs[key] = sanitized
+                else:
+                    attrs[key] = value
+            tag.attrs = attrs
     return str(soup)
 
 

@@ -76,6 +76,9 @@ CORS_ALLOWED_ORIGINS = [
     "http://localhost:3000",
     "http://127.0.0.1:3000",
 ]
+CORS_EXPOSE_HEADERS = [
+    "Content-Disposition",
+]
 
 INSTALLED_APPS = [
     'django.contrib.admin',
@@ -95,6 +98,8 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    # First, so verified custom tracking domains are resolved before any ALLOWED_HOSTS check.
+    'tenants.middleware.CustomDomainMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'whitenoise.middleware.WhiteNoiseMiddleware',  # serves admin static files on PaaS hosts
     'corsheaders.middleware.CorsMiddleware',
@@ -102,7 +107,6 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
-    'tenants.middleware.CustomDomainMiddleware',  # verified custom tracking domains
     'tenants.middleware.TenantMiddleware',  # custom tenant isolation
     'tenants.middleware.TenantIsolationMiddleware',  # DEBUG tenant query guard
     'tenants.security.RateLimitMiddleware',  # API rate limiting
@@ -178,7 +182,7 @@ TENANT_AI_RATE_LIMIT_PER_MINUTE = os.getenv('TENANT_AI_RATE_LIMIT_PER_MINUTE', '
 
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
-        'rest_framework_simplejwt.authentication.JWTAuthentication',
+        'tenants.authentication.TenantJWTAuthentication',
     ),
     'DEFAULT_PERMISSION_CLASSES': (
         'rest_framework.permissions.IsAuthenticated',
@@ -207,6 +211,20 @@ CELERY_TASK_ALWAYS_EAGER = os.getenv(
     'true' if DEBUG else 'false',
 ).lower() in ('true', '1', 'yes')
 CELERY_TASK_EAGER_PROPAGATES = True
+
+# Celery's default localhost URL does not imply Redis is installed.
+_cache_url = os.getenv('CACHE_URL', '').strip()
+if not _cache_url and not CELERY_TASK_ALWAYS_EAGER:
+    _cache_url = os.getenv('CELERY_BROKER_URL', '').strip()
+
+if not TESTING and _cache_url.startswith(('redis://', 'rediss://')):
+    CACHES = {'default': {
+        'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+        'LOCATION': _cache_url,
+        'OPTIONS': {'socket_connect_timeout': 1, 'socket_timeout': 1},
+    }}
+else:
+    CACHES = {'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'}}
 
 CELERY_BEAT_SCHEDULE = {
     'update-mailbox-warmup-limits-daily': {

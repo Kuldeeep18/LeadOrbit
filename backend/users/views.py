@@ -1,16 +1,18 @@
 import logging
+from datetime import timedelta
 
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from django.conf import settings
+from django.db import transaction
 from django.contrib.auth.password_validation import validate_password
 from django.core import signing
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.mail import send_mail
 from django.utils import timezone
-from campaigns.tasks import _is_safe_outgoing_webhook_url
+from tenants.net_security import is_safe_outgoing_webhook_url
 from tenants.custom_domain import CustomDomainValidationError, normalize_tracking_domain, verify_cname_record
 from tenants.models import Organization
 from .models import OrganizationInvite, User
@@ -37,7 +39,9 @@ def generate_email_verification_token(user):
 
 def send_verification_email(user):
     token = generate_email_verification_token(user)
-    frontend_base = getattr(settings, 'FRONTEND_BASE_URL', 'http://127.0.0.1:8080').rstrip('/')
+    frontend_base = (getattr(settings, 'FRONTEND_BASE_URL', '') or '').strip().rstrip('/')
+    if not frontend_base:
+        raise ValueError('FRONTEND_BASE_URL is not configured.')
     verify_url = f"{frontend_base}/email-verification.html?token={token}"
     send_mail(
         subject='Verify your LeadOrbit email address',
@@ -127,10 +131,7 @@ class AuthViewSet(viewsets.GenericViewSet):
             try:
                 send_verification_email(user)
             except Exception as exc:
-                import logging
-                logging.getLogger(__name__).warning(
-                    'Failed to send verification email to %s: %s', user.email, exc
-                )
+                logger.warning('Failed to send verification email (%s)', type(exc).__name__)
                 email_sent = False
             refresh = RefreshToken.for_user(user)
             return Response({
@@ -159,11 +160,7 @@ class AuthViewSet(viewsets.GenericViewSet):
             try:
                 send_verification_email(user)
             except Exception as exc:
-                logger.warning(
-                    'Failed to resend verification email to %s: %s',
-                    user.email,
-                    exc,
-                )
+                logger.warning('Failed to resend verification email (%s)', type(exc).__name__)
         return Response(
             {'detail': 'If an unverified account exists for this email, a verification link has been sent.'},
             status=status.HTTP_200_OK,
@@ -191,6 +188,7 @@ class AuthViewSet(viewsets.GenericViewSet):
         user = User.objects.filter(
             id=payload.get('user_id'),
             email=payload.get('email'),
+            is_active=True,
         ).first()
         if not user:
             return Response(
@@ -210,11 +208,28 @@ class AuthViewSet(viewsets.GenericViewSet):
     @action(detail=False, methods=['get', 'patch'], permission_classes=[IsAuthenticated, IsEmailVerified])
     def me(self, request):
         if request.method == 'PATCH':
-            payload = request.data or {}
+            payload = request.data
+            if not isinstance(payload, dict):
+                return Response(
+                    {'detail': 'Request body must be a JSON object.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             new_password = payload.get('new_password')
+            current_password = payload.get('current_password')
+            if 'new_password' in payload and not isinstance(new_password, str):
+                return Response(
+                    {'new_password': ['This field must be a string.']},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if 'current_password' in payload and not isinstance(current_password, str):
+                return Response(
+                    {'current_password': ['This field must be a string.']},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             organization_name = payload.get('organization_name')
             updates_made = False
             gemini_api_key = payload.get('gemini_api_key')
+            has_ai_personalization = 'enable_ai_personalization' in payload
             enable_ai_personalization = payload.get('enable_ai_personalization')
             webhook_url = payload.get('webhook_url')
             webhook_secret = payload.get('webhook_secret')
@@ -252,12 +267,17 @@ class AuthViewSet(viewsets.GenericViewSet):
                 # An empty string removes the saved key.
                 organization.gemini_api_key = str(gemini_api_key).strip() or None
                 org_fields.append('gemini_api_key')
-            if enable_ai_personalization is not None:
-                organization.enable_ai_personalization = bool(enable_ai_personalization)
+            if has_ai_personalization:
+                if not isinstance(enable_ai_personalization, bool):
+                    return Response(
+                        {'enable_ai_personalization': ['This field must be a boolean.']},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                organization.enable_ai_personalization = enable_ai_personalization
                 org_fields.append('enable_ai_personalization')
             if webhook_url is not None:
                 clean_webhook_url = str(webhook_url).strip()
-                if clean_webhook_url and not _is_safe_outgoing_webhook_url(clean_webhook_url):
+                if clean_webhook_url and not is_safe_outgoing_webhook_url(clean_webhook_url):
                     return Response(
                         {'webhook_url': ['Webhook URL must be a valid public HTTP(S) URL.']},
                         status=status.HTTP_400_BAD_REQUEST,
@@ -308,7 +328,7 @@ class AuthViewSet(viewsets.GenericViewSet):
 
             if new_password:
                 # A stolen access token alone must not be enough to take over the account.
-                if not request.user.check_password(payload.get('current_password') or ''):
+                if not request.user.check_password(current_password or ''):
                     return Response(
                         {'current_password': ['Current password is incorrect.']},
                         status=status.HTTP_400_BAD_REQUEST,
@@ -382,10 +402,70 @@ class AuthViewSet(viewsets.GenericViewSet):
         organization.refresh_from_db()
         return Response(OrganizationSerializer(organization).data, status=status.HTTP_200_OK)
 
-    @action(detail=False, methods=['delete'], permission_classes=[IsAuthenticated, IsOrgAdmin], url_path='delete-organization')
+    @action(
+        detail=False,
+        methods=['delete'],
+        permission_classes=[IsAuthenticated, IsEmailVerified, IsOrgAdmin],
+        url_path='delete-organization',
+    )
     def delete_organization(self, request):
         request.user.organization.delete()
         return Response(
             {'message': 'Organization successfully deleted.'},
             status=status.HTTP_200_OK,
         )
+
+    @action(detail=False, methods=['delete'], permission_classes=[IsAuthenticated], url_path='account')
+    def account(self, request):
+        confirmation_email = (request.data.get('email') if isinstance(request.data, dict) else None) or ''
+        confirmation_email = str(confirmation_email).strip()
+
+        if not confirmation_email:
+            return Response(
+                {'email': ['Confirmation email is required.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if confirmation_email.lower() != request.user.email.strip().lower():
+            return Response(
+                {'email': ['Confirmation email does not match your account email.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        with transaction.atomic():
+            if request.user.organization_id:
+                Organization.objects.select_for_update().filter(
+                    pk=request.user.organization_id
+                ).first()
+            user = User.objects.select_for_update().get(pk=request.user.pk)
+            if (
+                user.is_active
+                and user.is_email_verified
+                and user.role == User.ROLE_ADMIN
+                and user.organization_id
+                and not User.objects.filter(
+                    organization_id=user.organization_id,
+                    role=User.ROLE_ADMIN,
+                    is_active=True,
+                    is_email_verified=True,
+                ).exclude(pk=user.pk).exists()
+                and User.objects.filter(
+                    organization_id=user.organization_id, is_active=True
+                ).exclude(pk=user.pk).exists()
+            ):
+                return Response(
+                    {'detail': 'You are the last active admin of this organization. Transfer admin rights to another member or delete the organization before deactivating your account.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            update_fields = ['is_active']
+            user.is_active = False
+            if not user.deletion_scheduled_at:
+                user.deletion_scheduled_at = timezone.now() + timedelta(days=30)
+                update_fields.append('deletion_scheduled_at')
+            user.save(update_fields=update_fields)
+
+        return Response(
+            {'message': 'Account scheduled for deletion in 30 days.'},
+            status=status.HTTP_200_OK,
+        )
+

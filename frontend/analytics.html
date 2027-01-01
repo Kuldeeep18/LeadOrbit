@@ -195,7 +195,7 @@
                     </div>
                     <div class="col-lg-4">
                         <div class="glass-card p-3 chart-card">
-                            <div class="section-title mb-3">Lead Status Distribution</div>
+                            <div class="section-title mb-3">Campaign Status Distribution</div>
                             <canvas id="statusChart"></canvas>
                         </div>
                     </div>
@@ -359,6 +359,21 @@
                 });
             };
 
+            const channelColors = {
+                EMAIL: '#0d6efd',
+                LINKEDIN: '#0a66c2',
+                SMS: '#16a34a',
+                CALL: '#f97316',
+                WHATSAPP: '#25d366',
+                WAIT: '#94a3b8',
+                MANUAL: '#64748b',
+                CONDITION_OPEN: '#14b8a6',
+                CONDITION_REPLY: '#f59e0b',
+                CONDITION_CLICK: '#ef4444',
+            };
+            const colorForChannel = (channel) =>
+                Object.prototype.hasOwnProperty.call(channelColors, channel) ? channelColors[channel] : '#94a3b8';
+
             const renderChannelChart = (campaignList) => {
                 const channelCounts = {
                     EMAIL: 0,
@@ -399,10 +414,7 @@
                                 channelCounts.CONDITION_REPLY,
                                 channelCounts.CONDITION_CLICK,
                             ],
-                            backgroundColor: [
-                                '#0d6efd', '#0a66c2', '#16a34a', '#f97316', '#25d366', '#94a3b8',
-                                '#64748b', '#14b8a6', '#f59e0b', '#ef4444'
-                            ],
+                            backgroundColor: Object.keys(channelCounts).map(colorForChannel),
                             borderRadius: 6,
                         }],
                     },
@@ -450,7 +462,7 @@
                     <div class="small text-muted">Sender account: <span class="fw-semibold">${escapeHtml(connected)}</span></div>
                     <div class="small text-muted">Created: <span class="fw-semibold">${escapeHtml(created)}</span></div>
                     <div class="mt-2">
-                        <a class="btn btn-sm btn-logout" href="/campaign-builder.html?id=${encodeURIComponent(campaignId)}">
+                        <a class="btn btn-sm btn-logout" href="/campaign-builder.html?id=${campaignId}">
                             Open in Builder
                         </a>
                     </div>
@@ -471,7 +483,7 @@
                         labels: labels.length ? labels : ['No steps'],
                         datasets: [{
                             data: values.length ? values : [1],
-                            backgroundColor: ['#0d6efd', '#0a66c2', '#16a34a', '#25d366', '#94a3b8', '#64748b', '#14b8a6', '#f59e0b', '#ef4444'],
+                            backgroundColor: (labels.length ? labels : ['No steps']).map(colorForChannel),
                         }],
                     },
                     options: {

@@ -6,7 +6,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('campaigns', '0020_pending_reply_queue'),
+        ('campaigns', '0024_campaignlead_last_human_reply_at'),
     ]
 
     operations = [

@@ -1,15 +1,18 @@
 import logging
 import re
-import threading
+from contextvars import ContextVar
 
 from django.apps import apps
 from django.conf import settings
 from django.core.exceptions import DisallowedHost
-from django.db import connection, models
+from django.db import connection
+from django.http import HttpResponseNotFound
+from django.http.request import split_domain_port
 from django.utils.deprecation import MiddlewareMixin
 
 logger = logging.getLogger(__name__)
-_thread_locals = threading.local()
+_tenant = ContextVar('tenant', default=None)
+_in_request = ContextVar('in_tenant_request', default=False)
 _TENANT_TABLES = None
 _TENANT_QUERY_PATTERN = re.compile(r"^\s*(select|update|delete)\b", re.IGNORECASE)
 _WHERE_PATTERN = re.compile(r"\bwhere\b", re.IGNORECASE)
@@ -66,25 +69,45 @@ class TenantQueryIsolationValidator:
 
 
 def get_current_tenant():
-    return getattr(_thread_locals, 'tenant', None)
+    return _tenant.get()
+
+
+def set_current_tenant(tenant):
+    _tenant.set(tenant)
+
+
+def in_tenant_request():
+    return _in_request.get()
 
 
 class CustomDomainMiddleware(MiddlewareMixin):
     """
-    Resolve verified custom tracking domains to their Organization and
-    internally route tracking paths to the click-tracking endpoint.
+    Resolve verified custom tracking domains to their Organization,
+    internally route tracking aliases, and block all non-tracking paths.
+
+    Must be the first middleware: verified domains are not in ALLOWED_HOSTS, so
+    any middleware that calls request.get_host() before this one would reject them.
     """
-    _CLICK_ALIASES = {'/track/click', '/track/click/', '/c', '/c/'}
-    _OPEN_ALIASES = {'/track/open', '/track/open/', '/o', '/o/'}
+    # The slashless endpoints are aliases because the 404 below is returned
+    # before CommonMiddleware could redirect them to the trailing slash.
+    _CLICK_ALIASES = {'/track/click', '/track/click/', '/c', '/c/', '/api/v1/clicks/track'}
+    _OPEN_ALIASES = {'/track/open', '/track/open/', '/o', '/o/', '/api/v1/opens/track'}
+    _ALLOWED_TRACKING_PATHS = {'/api/v1/clicks/track/', '/api/v1/opens/track/'}
 
     def process_request(self, request):
         request.custom_domain_org = None
         try:
             raw_host = request.get_host()
-        except (DisallowedHost, ValueError):
-            return None
+            # Let WhiteNoise serve static files on allowed hosts without a database query.
+            if request.path_info.startswith(settings.STATIC_URL):
+                return None
+        except DisallowedHost:
+            # Not in ALLOWED_HOSTS, but it may be a verified tracking domain. Any
+            # other host is left alone, so CommonMiddleware still answers 400.
+            raw_host = request._get_raw_host()
 
-        hostname = raw_host.split(':', 1)[0].strip().rstrip('.').lower()
+        # Returns an empty domain when the Host header is malformed.
+        hostname = split_domain_port(raw_host)[0].rstrip('.')
         if not hostname:
             return None
 
@@ -102,22 +125,37 @@ class CustomDomainMiddleware(MiddlewareMixin):
             request.path_info = '/api/v1/clicks/track/'
         elif request.path_info in self._OPEN_ALIASES:
             request.path_info = '/api/v1/opens/track/'
+
+        if request.path_info not in self._ALLOWED_TRACKING_PATHS:
+            return HttpResponseNotFound()
+
+        # Accept this host for this request only; ALLOWED_HOSTS stays unchanged.
+        request.get_host = lambda: raw_host
         return None
 
-class TenantMiddleware(MiddlewareMixin):
-    """
-    Middleware that reads the preferred organization from the User's session/token
-    and sets it globally for the request thread so TenantModels can auto-filter.
-    """
-    def process_request(self, request):
-        _thread_locals.tenant = None
-        if hasattr(request, 'user') and request.user.is_authenticated:
-            _thread_locals.tenant = request.user.organization
+class TenantMiddleware:
+    """Keep tenant state isolated and restore it even when a request fails."""
 
-    def process_response(self, request, response):
-        if hasattr(_thread_locals, 'tenant'):
-            del _thread_locals.tenant
-        return response
+    sync_capable = True
+    async_capable = False
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        request_token = _in_request.set(True)
+        tenant_token = _tenant.set(None)
+        try:
+            principal = getattr(request, '_force_auth_user', None)
+            if principal is None:
+                principal = getattr(request, 'user', None)
+            if principal is not None and principal.is_authenticated:
+                set_current_tenant(principal.organization)
+            return self.get_response(request)
+        finally:
+            _tenant.reset(tenant_token)
+            _in_request.reset(request_token)
+
 
 class TenantIsolationMiddleware(MiddlewareMixin):
     """Install the tenant-query validator during DEBUG requests only."""
@@ -143,12 +181,3 @@ class TenantIsolationMiddleware(MiddlewareMixin):
         return None
 
 
-class TenantManagerMixin(models.Manager):
-    """
-    Custom manager that automatically filters all queries by the active tenant.
-    """
-    def get_queryset(self):
-        tenant = get_current_tenant()
-        if tenant:
-            return super().get_queryset().filter(organization=tenant)
-        return super().get_queryset()

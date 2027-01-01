@@ -46,7 +46,7 @@ class UserSerializer(serializers.ModelSerializer):
     organization = OrganizationSerializer(read_only=True)
     class Meta:
         model = User
-        fields = ['id', 'email', 'role', 'organization', 'is_active', 'is_email_verified']
+        fields = ['id', 'email', 'role', 'organization', 'is_active', 'is_email_verified', 'deletion_scheduled_at']
 
 class RegisterSerializer(serializers.Serializer):
     email = serializers.EmailField()

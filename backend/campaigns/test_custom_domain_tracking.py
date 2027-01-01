@@ -69,3 +69,60 @@ class CustomDomainTrackingTests(TestCase):
         )
         self.assertEqual(ok_res.status_code, 302)
         self.assertEqual(ok_res['Location'], dest)
+
+    def test_verified_custom_domain_blocks_non_tracking_endpoints_with_404(self):
+        for path in (
+            '/admin/',
+            '/api/v1/token/',
+            '/api/v1/auth/register/',
+            '/api/v1/webhooks/email/',
+            '/api/v1/campaigns/',
+        ):
+            with self.subTest(path=path):
+                res = self.client.get(path, HTTP_HOST=self.verified_org.custom_tracking_domain)
+                self.assertEqual(res.status_code, 404)
+
+    def test_primary_host_non_tracking_endpoints_remain_accessible(self):
+        res = self.client.get('/api/v1/campaigns/', HTTP_HOST='testserver')
+        self.assertEqual(res.status_code, 401)  # Reaches DRF auth, not blocked with 404
+
+
+@override_settings(ALLOWED_HOSTS=['api.leadorbit.com'])
+class StrictAllowedHostsTrackingTests(CustomDomainTrackingTests):
+    """Runs every test above with a locked-down ALLOWED_HOSTS, plus the cases below."""
+
+    def test_primary_host_non_tracking_endpoints_remain_accessible(self):
+        res = self.client.get('/api/v1/campaigns/', HTTP_HOST='api.leadorbit.com')
+        self.assertEqual(res.status_code, 401)
+
+    def test_click_and_open_aliases_work_on_verified_domain(self):
+        dest = 'https://dest.example.com/offer'
+        token = generate_click_token(self.clead.id, self.step.id, dest)
+        res = self.client.get('/c/', {'t': token, 'dest': dest}, HTTP_HOST='track.verified.example.com')
+        self.assertEqual(res.status_code, 302)
+        self.assertEqual(res['Location'], dest)
+
+        for path in ('/o/', '/api/v1/opens/track/'):
+            with self.subTest(path=path):
+                res = self.client.get(path, HTTP_HOST='track.verified.example.com')
+                self.assertEqual(res.status_code, 200)
+                self.assertEqual(res['Content-Type'], 'image/gif')
+                self.assertEqual(res.wsgi_request.custom_domain_org, self.verified_org)
+
+    @override_settings(SECURE_SSL_REDIRECT=True)
+    def test_https_redirect_works_on_verified_domain(self):
+        res = self.client.get('/api/v1/opens/track/', HTTP_HOST='track.verified.example.com')
+        self.assertEqual(res.status_code, 301)
+        self.assertEqual(res['Location'], 'https://track.verified.example.com/api/v1/opens/track/')
+
+    def test_unverified_and_unknown_hosts_get_400_on_every_path(self):
+        for host in ('track.unverified.example.com', 'evil.example.com'):
+            for path in ('/api/v1/clicks/track/', '/c/', '/api/v1/campaigns/', '/admin/'):
+                with self.subTest(host=host, path=path):
+                    res = self.client.get(path, HTTP_HOST=host)
+                    self.assertEqual(res.status_code, 400)
+
+    def test_domain_stops_working_when_verification_is_lost(self):
+        Organization.objects.filter(pk=self.verified_org.pk).update(custom_tracking_domain_verified=False)
+        res = self.client.get('/api/v1/opens/track/', HTTP_HOST='track.verified.example.com')
+        self.assertEqual(res.status_code, 400)

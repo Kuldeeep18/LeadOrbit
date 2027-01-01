@@ -28,8 +28,8 @@ class ConnectedEmailAccount(TenantModel):
         blank=True,
         related_name='connected_email_accounts',
     )
-    access_token = models.TextField(blank=True, default='')
-    refresh_token = models.TextField(blank=True, null=True)
+    access_token = EncryptedTextField(blank=True, default='')
+    refresh_token = EncryptedTextField(blank=True, null=True)
     token_expiry = models.DateTimeField(null=True, blank=True)
     oauth_health_status = models.CharField(max_length=20, default='UNKNOWN')
     oauth_health_notified_at = models.DateTimeField(null=True, blank=True)
@@ -158,6 +158,8 @@ class CampaignLead(TenantModel):
     current_step = models.ForeignKey(SequenceStep, on_delete=models.SET_NULL, null=True, blank=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='ENROLLED')
     next_execution_time = models.DateTimeField(null=True, blank=True)
+    sending_claimed_at = models.DateTimeField(null=True, blank=True)
+    sending_claim_token = models.CharField(max_length=64, null=True, blank=True)
     last_sent_message_id = models.CharField(max_length=255, null=True, blank=True)
     sent_message_ids = models.JSONField(default=list, blank=True)
     processed_reply_ids = models.JSONField(default=list, blank=True)
@@ -169,6 +171,8 @@ class CampaignLead(TenantModel):
     last_opened_at = models.DateTimeField(null=True, blank=True)
     last_clicked_at = models.DateTimeField(null=True, blank=True)
     last_replied_at = models.DateTimeField(null=True, blank=True)
+    # Set only for non-OOO (human) replies, so reply counts survive OOO resume.
+    last_human_reply_at = models.DateTimeField(null=True, blank=True)
     ooo_resume_at = models.DateTimeField(null=True, blank=True)
     bounce_type = models.CharField(max_length=32, null=True, blank=True)
     bounce_code = models.CharField(max_length=64, null=True, blank=True)
@@ -232,3 +236,21 @@ class MailboxDailySendCount(models.Model):
                 name='unique_daily_send_count_per_mailbox',
             ),
         ]
+
+
+class CampaignDailySendCount(models.Model):
+    """How many emails a single campaign has sent on one day."""
+    campaign = models.ForeignKey(Campaign, on_delete=models.CASCADE)
+    date = models.DateField()
+    count = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['campaign', 'date'],
+                name='unique_daily_send_count_per_campaign',
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.campaign_id} {self.date}: {self.count}"

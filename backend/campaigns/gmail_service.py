@@ -15,6 +15,7 @@ from email.parser import BytesParser
 from email.utils import make_msgid, parseaddr
 
 from django.conf import settings
+from django.db import transaction
 from django.utils import timezone
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -81,15 +82,42 @@ def _get_credentials(account):
     )
     if creds.expired and creds.refresh_token:
         from google.auth.transport.requests import Request
+        original_access_token = account.access_token
+        original_refresh_token = account.refresh_token
+        original_token_expiry = getattr(account, 'token_expiry', None)
         creds.refresh(Request())
-        # Persist the refreshed token back to the database
-        account.access_token = creds.token
+        new_expiry = original_token_expiry
         if creds.expiry:
             expiry = creds.expiry
             if timezone.is_naive(expiry):
                 expiry = timezone.make_aware(expiry, dt_timezone.utc)
-            account.token_expiry = expiry
-        account.save(update_fields=['access_token', 'token_expiry'])
+            new_expiry = expiry
+        # Persist the refreshed token conditionally so a concurrent reconnect is not overwritten.
+        with transaction.atomic():
+            manager = account.__class__._default_manager
+            current = (
+                manager.select_for_update()
+                .only('pk', 'access_token', 'refresh_token', 'token_expiry')
+                .filter(pk=account.pk)
+                .first()
+            )
+            if (
+                current is not None
+                and current.access_token == original_access_token
+                and current.refresh_token == original_refresh_token
+                and current.token_expiry == original_token_expiry
+            ):
+                manager.filter(pk=account.pk).update(
+                    access_token=creds.token,
+                    token_expiry=new_expiry,
+                )
+                account.access_token = creds.token
+                account.token_expiry = new_expiry
+            else:
+                logger.info(
+                    "Skipping stale OAuth token refresh persistence for account %s; credentials changed concurrently.",
+                    account.pk,
+                )
     return creds
 
 
@@ -232,7 +260,8 @@ def send_gmail(account, to_email, subject, body_html, unsubscribe_url=None, thre
     message['from'] = sanitize_header_value(account.email_address)
     message['subject'] = safe_subject
     message['Message-ID'] = make_msgid(
-        domain=account.email_address.rsplit('@', 1)[-1],
+        domain=(account.email_address.rsplit('@', 1)[-1]
+                if '@' in (account.email_address or '') else None),
         idstring=TEST_MESSAGE_ID_MARKER if is_test else None,
     )
     if is_test:
@@ -311,15 +340,17 @@ def check_for_replies(account, sent_message_ids, *, include_identity=False):
 def _is_reply_from_recipient(message, account_email):
     """
     Gmail threads bounce notices and the sender's own follow-ups with the
-    original message; neither of those is a reply from the lead.
+    original message; neither of those is a reply from the lead. Drafts,
+    trashed messages and messages without a usable From header are not
+    replies either.
     """
-    if 'SENT' in (message.get('labelIds') or []):
+    if {'SENT', 'DRAFT', 'TRASH'} & set(message.get('labelIds') or []):
         return False
     headers = (message.get('payload') or {}).get('headers') or []
     sender = next((h.get('value') or '' for h in headers if (h.get('name') or '').lower() == 'from'), '')
-    address = (parseaddr(sender)[1] or sender).strip().lower()
+    address = parseaddr(sender)[1].strip().lower()
     if not address:
-        return True
+        return False
     if account_email and address == account_email.strip().lower():
         return False
     return address.split('@', 1)[0] not in BOUNCE_SENDER_NAMES

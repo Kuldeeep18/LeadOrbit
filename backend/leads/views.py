@@ -1,10 +1,15 @@
 import csv
 import json
+import os
+import re
 import uuid
 
+from django.db import transaction
 from django.db.models import CharField, Q, Value
 from django.db.models.functions import Coalesce, Concat
 from django.http import HttpResponse
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from django.utils.dateparse import parse_date
 from rest_framework import viewsets, parsers, status
 from rest_framework.views import APIView
@@ -13,6 +18,7 @@ from rest_framework.pagination import PageNumberPagination
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from tenants.models import Organization
 from tenants.throttles import TenantAIThrottle, TenantRateThrottle
 from users.permissions import IsEmailVerified, IsOrgManager
 from .csv_mapping import STANDARD_FIELD_ALIASES, has_data_rows, read_headers, suggest_fields, validate_fields
@@ -21,8 +27,30 @@ from .serializers import BlockedDomainSerializer, LeadImportJobSerializer, LeadS
 
 
 MAX_CSV_IMPORT_BYTES = 10 * 1024 * 1024
+MAX_IMPORT_FILENAME_LENGTH = 255
+DEFAULT_IMPORT_FILENAME = 'lead-import.csv'
 LEAD_ORDERING_FIELDS = frozenset({'created_at', 'score', 'email', 'first_name', 'company'})
+VALID_LEAD_STATUS_FILTERS = frozenset({'active', 'unsubscribed'})
 CSV_FORMULA_PREFIXES = ('=', '+', '-', '@', '\t', '\r')
+
+
+def _normalize_import_filename(raw_name):
+    """Strip directory components and bound length to LeadImportJob.filename max_length."""
+    text = str(raw_name or '').replace('\\', '/').strip()
+    base = os.path.basename(text).strip()
+    if not base:
+        return DEFAULT_IMPORT_FILENAME
+    return base[:MAX_IMPORT_FILENAME_LENGTH]
+
+
+def _export_filename(raw_name):
+    """Build a bounded ASCII filename safe for a quoted HTTP header."""
+    stem = re.sub(r'[^A-Za-z0-9 _-]', '', str(raw_name or ''))
+    stem = stem.strip(' _-')[:120].rstrip(' _-')
+    if not stem:
+        timestamp = timezone.now().strftime('%Y%m%d_%H%M%S')
+        return f'leads_export_{timestamp}.csv'
+    return f'{stem}_leads.csv'
 
 
 def sanitize_csv_cell(value):
@@ -126,6 +154,10 @@ class LeadViewSet(viewsets.ModelViewSet):
             qs = qs.filter(global_unsubscribe=False)
         elif status_param == 'unsubscribed':
             qs = qs.filter(global_unsubscribe=True)
+        elif status_param:
+            raise ValidationError(
+                {'status': f"Invalid status filter '{status_param}'. Must be 'active' or 'unsubscribed'."}
+            )
 
         # ── Text search ──────────────────────────────────────────────────────
         search = params.get('search', '').strip()
@@ -146,12 +178,14 @@ class LeadViewSet(viewsets.ModelViewSet):
                 | Q(lead_tags__tag__name__icontains=search)
             )
 
-        ordering = params.get('ordering')
-        if ordering is not None:
+        ordering = (params.get('ordering') or '').strip()
+        if ordering:
             field = ordering[1:] if ordering.startswith('-') else ordering
             if field not in LEAD_ORDERING_FIELDS:
                 raise ValidationError({'ordering': 'Unsupported ordering field.'})
             qs = qs.order_by(ordering, 'pk')
+        else:
+            qs = qs.order_by('-created_at', 'pk')
 
         return qs.distinct()
 
@@ -163,7 +197,8 @@ class LeadViewSet(viewsets.ModelViewSet):
         leads = self.filter_queryset(self.get_queryset())
 
         response = HttpResponse(content_type='text/csv; charset=utf-8')
-        response['Content-Disposition'] = 'attachment; filename="leads.csv"'
+        filename = _export_filename(request.user.organization.name)
+        response['Content-Disposition'] = f'attachment; filename="{filename}"'
 
         writer = csv.writer(response)
         headers = [
@@ -204,7 +239,8 @@ class LeadViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['delete'], url_path='delete-all')
     def delete_all(self, request):
-        deleted_count, _ = self.get_queryset().delete()
+        _, deleted = Lead.objects.filter(organization=request.user.organization).delete()
+        deleted_count = deleted.get(Lead._meta.label, 0)
         return Response(
             {"message": f"Successfully deleted {deleted_count} leads."},
             status=status.HTTP_200_OK,
@@ -255,9 +291,10 @@ class LeadViewSet(viewsets.ModelViewSet):
         except ValueError as exc:
             return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
+        safe_filename = _normalize_import_filename(getattr(file_obj, 'name', ''))
         job = LeadImportJob.objects.create(
             organization=request.user.organization,
-            filename=file_obj.name or 'lead-import.csv',
+            filename=safe_filename,
         )
         # Trigger async celery task
         from .tasks import import_leads_from_csv
@@ -266,7 +303,7 @@ class LeadViewSet(viewsets.ModelViewSet):
         return Response(
             {
                 "message": "File received. Processing in background.",
-                "filename": file_obj.name,
+                "filename": safe_filename,
                 "job_id": str(job.id),
             },
             status=status.HTTP_202_ACCEPTED,
@@ -368,41 +405,51 @@ class LeadScrapeStartView(APIView):
         from .serializers import LeadScrapeCreateSerializer, LeadScrapeJobSerializer
         from .tasks import ScrapeConfigurationError, require_scrape_gemini_key, scrape_leads_task
 
-        org = request.user.organization
-
-        if LeadScrapeJob.objects.filter(
-            organization=org,
-            status__in=['PENDING', 'RUNNING'],
-        ).exists():
-            return Response(
-                {'detail': 'A lead scrape job is already in progress for your organization.'},
-                status=status.HTTP_429_TOO_MANY_REQUESTS,
-            )
-
-        cooldown_cutoff = timezone.now() - timedelta(seconds=self.COOLDOWN_SECONDS)
-        if LeadScrapeJob.objects.filter(
-            organization=org,
-            created_at__gte=cooldown_cutoff,
-        ).exists():
-            return Response(
-                {'detail': 'Please wait 5 minutes between lead scrape jobs.'},
-                status=status.HTTP_429_TOO_MANY_REQUESTS,
-            )
-
+        # Read the request body before taking the lock; a slow client must not hold it.
         serializer = LeadScrapeCreateSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
 
-        try:
-            require_scrape_gemini_key(org)
-        except ScrapeConfigurationError as exc:
-            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        with transaction.atomic():
+            # Serialize scrape starts per organization so concurrent requests cannot
+            # both pass the active-job and cooldown checks before a job exists.
+            org = get_object_or_404(
+                Organization.objects.select_for_update(),
+                pk=request.user.organization_id,
+            )
 
-        job = LeadScrapeJob.objects.create(
-            organization=org,
-            query=serializer.validated_data['query'],
-            limit=serializer.validated_data['limit'],
-            sources=serializer.validated_data.get('sources') or ['yellowpages', 'web_search'],
-        )
+            if LeadScrapeJob.objects.filter(
+                organization=org,
+                status__in=['PENDING', 'RUNNING'],
+            ).exists():
+                return Response(
+                    {'detail': 'A lead scrape job is already in progress for your organization.'},
+                    status=status.HTTP_429_TOO_MANY_REQUESTS,
+                )
+
+            cooldown_cutoff = timezone.now() - timedelta(seconds=self.COOLDOWN_SECONDS)
+            if LeadScrapeJob.objects.filter(
+                organization=org,
+                created_at__gte=cooldown_cutoff,
+            ).exists():
+                return Response(
+                    {'detail': 'Please wait 5 minutes between lead scrape jobs.'},
+                    status=status.HTTP_429_TOO_MANY_REQUESTS,
+                )
+
+            serializer.is_valid(raise_exception=True)
+
+            try:
+                require_scrape_gemini_key(org)
+            except ScrapeConfigurationError as exc:
+                return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+            job = LeadScrapeJob.objects.create(
+                organization=org,
+                query=serializer.validated_data['query'],
+                limit=serializer.validated_data['limit'],
+                sources=serializer.validated_data.get('sources') or ['yellowpages', 'web_search'],
+            )
+
+        # Queue only after the commit, so the worker can always load the job.
         scrape_leads_task.delay(str(job.id))
         return Response(LeadScrapeJobSerializer(job).data, status=status.HTTP_202_ACCEPTED)
 

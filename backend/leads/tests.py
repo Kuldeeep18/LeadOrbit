@@ -72,6 +72,20 @@ class LeadImportTests(APITestCase):
         self.assertEqual(lead.linkedin_url, 'https://linkedin.com/in/alice')
         self.assertEqual(lead.phone, '+123456789')
 
+    def test_import_preserves_escaped_quotes_after_dialect_sample(self):
+        for mapping in (None, ['email', 'company', 'first_name']):
+            with self.subTest(mapping=mapping):
+                email = 'mapped@example.com' if mapping else 'auto@example.com'
+                data = 'email,company,first_name\n'
+                data += ''.join(f'u{i}@example.org,Acme,Sam\n' for i in range(100))
+                data += f'{email},"The ""Hello"", Company",Rae\n'
+
+                import_leads_from_csv(data, str(self.organization.id), column_mapping=mapping)
+
+                lead = Lead.objects.get(organization=self.organization, email=email)
+                self.assertEqual(lead.company, 'The "Hello", Company')
+                self.assertEqual(lead.first_name, 'Rae')
+
     def test_import_stores_non_standard_headers_as_custom_variables(self):
         csv_data = (
             "email,first_name,Industry,Meeting Time,Lead Source\n"
@@ -321,6 +335,344 @@ class LeadImportTests(APITestCase):
             ],
         )
         self.assertEqual([entry['error'] for entry in job.error_log], ['Blocked domain'] * 4)
+
+    def test_import_handles_missing_organization_gracefully(self):
+        result = import_leads_from_csv('email,first_name\na@example.com,A\n', str(uuid.uuid4()))
+        self.assertEqual(result, 'Organization not found')
+        self.assertEqual(
+            import_leads_from_csv('email,first_name\na@example.com,A\n', 'not-a-uuid'),
+            'Organization not found',
+        )
+
+    def test_import_fails_fast_and_bounds_error_log_on_missing_email_header(self):
+        job = self._make_job('missing-email-header.csv')
+        rows = '\n'.join(f'Alice{i},Smith{i},Acme' for i in range(150))
+        csv_data = f'first_name,last_name,company\n{rows}\n'
+
+        import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+        job.refresh_from_db()
+        self.assertEqual(job.total_rows, 0)
+        self.assertEqual(job.imported_count, 0)
+        self.assertEqual(job.failed_count, 1)
+        self.assertEqual(len(job.error_log), 1)
+        self.assertEqual(job.error_log[0]['error'], 'Missing required column: email')
+        self.assertNotIn('data', job.error_log[0])
+
+    def test_import_records_mid_file_nul_byte_without_losing_job_counts(self):
+        for mapping in (None, ['email', 'first_name']):
+            with self.subTest(mapping=mapping):
+                suffix = 'mapped' if mapping else 'auto'
+                job = self._make_job(f'nul-byte-{suffix}.csv')
+                csv_data = (
+                    'email,first_name\n'
+                    f'valid-{suffix}@example.com,Valid\n'
+                    f'bad-{suffix}@example.com,Bad\x00Name\n'
+                    f'later-{suffix}@example.com,Later\n'
+                )
+
+                result = import_leads_from_csv(
+                    csv_data,
+                    str(self.organization.id),
+                    str(job.id),
+                    column_mapping=mapping,
+                )
+
+                job.refresh_from_db()
+                # The NUL row is rejected, but rows after it still import.
+                self.assertIn('2 new, 0 updated, 1 failed', result)
+                self.assertEqual(job.total_rows, 3)
+                self.assertEqual(job.imported_count, 2)
+                self.assertEqual(job.failed_count, 1)
+                self.assertEqual(len(job.error_log), 1)
+                self.assertEqual(job.error_log[0]['row'], 3)
+                self.assertIn('Malformed CSV', job.error_log[0]['error'])
+                self.assertTrue(
+                    Lead.objects.filter(
+                        organization=self.organization,
+                        email=f'valid-{suffix}@example.com',
+                    ).exists()
+                )
+                self.assertTrue(
+                    Lead.objects.filter(
+                        organization=self.organization,
+                        email=f'later-{suffix}@example.com',
+                    ).exists()
+                )
+
+    def test_import_records_oversized_csv_field_without_losing_job_counts(self):
+        original_limit = csv.field_size_limit()
+        csv.field_size_limit(32)
+        try:
+            for mapping in (None, ['email', 'company']):
+                with self.subTest(mapping=mapping):
+                    suffix = 'mapped' if mapping else 'auto'
+                    job = self._make_job(f'oversized-field-{suffix}.csv')
+                    csv_data = (
+                        'email,company\n'
+                        f'valid-{suffix}@example.com,Acme\n'
+                        f"bad-{suffix}@example.com,{'x' * 64}\n"
+                        f'later-{suffix}@example.com,Later\n'
+                    )
+
+                    result = import_leads_from_csv(
+                        csv_data,
+                        str(self.organization.id),
+                        str(job.id),
+                        column_mapping=mapping,
+                    )
+
+                    job.refresh_from_db()
+                    self.assertIn('1 new, 0 updated, 1 failed', result)
+                    self.assertEqual(job.total_rows, 2)
+                    self.assertEqual(job.imported_count, 1)
+                    self.assertEqual(job.failed_count, 1)
+                    self.assertEqual(len(job.error_log), 1)
+                    self.assertEqual(job.error_log[0]['row'], 3)
+                    self.assertIn('Malformed CSV', job.error_log[0]['error'])
+                    self.assertTrue(
+                        Lead.objects.filter(
+                            organization=self.organization,
+                            email=f'valid-{suffix}@example.com',
+                        ).exists()
+                    )
+                    self.assertFalse(
+                        Lead.objects.filter(
+                            organization=self.organization,
+                            email=f'later-{suffix}@example.com',
+                        ).exists()
+                    )
+        finally:
+            csv.field_size_limit(original_limit)
+
+    def test_import_preserves_terminal_csv_error_when_error_log_is_full(self):
+        original_limit = csv.field_size_limit()
+        csv.field_size_limit(32)
+        try:
+            job = self._make_job('full-error-log.csv')
+            invalid_rows = '\n'.join(',Acme' for _ in range(100))
+            csv_data = (
+                'email,company\n'
+                f'{invalid_rows}\n'
+                f"bad@example.com,{'x' * 64}\n"
+            )
+
+            import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+            job.refresh_from_db()
+            self.assertEqual(job.failed_count, 101)
+            self.assertLessEqual(len(job.error_log), 100)
+            self.assertIn('Malformed CSV', job.error_log[-1]['error'])
+        finally:
+            csv.field_size_limit(original_limit)
+
+    def test_import_nul_row_does_not_evict_errors_from_full_error_log(self):
+        job = self._make_job('full-error-log-nul.csv')
+        invalid_rows = '\n'.join(',Acme' for _ in range(100))
+        csv_data = (
+            'email,company\n'
+            f'{invalid_rows}\n'
+            'bad@example.com,Bad\x00Name\n'
+            'later@example.com,Later\n'
+        )
+
+        import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+        job.refresh_from_db()
+        self.assertEqual(job.failed_count, 101)
+        self.assertEqual(job.imported_count, 1)
+        self.assertEqual(len(job.error_log), 100)
+        self.assertTrue(
+            all('Missing email' in entry['error'] for entry in job.error_log)
+        )
+
+    def test_import_enforces_field_max_length_bounds_and_linkedin_url_scheme(self):
+        job = self._make_job('bounds-and-urls.csv')
+        long_first = 'A' * 101
+        long_company = 'C' * 256
+        long_phone = '1' * 55
+        long_linkedin = 'https://www.linkedin.com/in/' + ('x' * 240)
+        csv_data = (
+            'email,first_name,last_name,company,linkedin_url,phone\n'
+            f'longfirst@example.com,{long_first},Doe,Acme,https://linkedin.com/in/ok,+12345\n'
+            f'longcomp@example.com,Jane,Doe,{long_company},https://linkedin.com/in/ok,+12345\n'
+            f'longphone@example.com,Jane,Doe,Acme,https://linkedin.com/in/ok,{long_phone}\n'
+            f'longli@example.com,Jane,Doe,Acme,{long_linkedin},+12345\n'
+            'badurl1@example.com,Jane,Doe,Acme,javascript:alert(1),+12345\n'
+            'badurl2@example.com,Jane,Doe,Acme,ftp://linkedin.com/in/jane,+12345\n'
+            'ok@example.com,Jane,Doe,Acme,https://linkedin.com/in/jane,+1234567890\n'
+        )
+
+        import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+        job.refresh_from_db()
+        self.assertEqual(job.total_rows, 7)
+        self.assertEqual(job.imported_count, 1)
+        self.assertEqual(job.failed_count, 6)
+        self.assertEqual(len(job.error_log), 6)
+        self.assertTrue(all('data' not in entry for entry in job.error_log))
+        self.assertIn('linkedin_url', job.error_log[3]['error'])
+        self.assertTrue(Lead.objects.filter(organization=self.organization, email='ok@example.com').exists())
+
+    def test_import_sanitizes_unexpected_save_errors_without_exposing_raw_db_error(self):
+        job = self._make_job('db-error.csv')
+        csv_data = 'email,first_name\nsafe@example.com,Alice\n'
+
+        with patch('leads.tasks.Lead.objects.all_tenants') as mock_mgr:
+            mock_mgr.return_value.filter.return_value.first.return_value = None
+            mock_mgr.return_value.create.side_effect = RuntimeError('DETAIL: raw postgres constraint secret')
+            import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+        job.refresh_from_db()
+        self.assertEqual(job.failed_count, 1)
+        self.assertEqual(job.error_log[0]['error'], 'Failed to save lead record')
+        self.assertNotIn('raw postgres', json.dumps(job.error_log))
+
+    def test_validate_linkedin_url_edge_cases(self):
+        from leads.tasks import _validate_linkedin_url
+
+        valid_urls = [
+            '',
+            'https://linkedin.com/in/jane',
+            'http://linkedin.com/in/jane',
+            'https://www.linkedin.com/in/jane-doe/',
+            'https://uk.linkedin.com/in/jane-doe?trk=123',
+            'https://www.linkedin.com:443/company/acme',
+            'HTTPS://WWW.LINKEDIN.COM/in/jane',
+            'https://lnkd.in/dQw4w9Wg',
+            'https://profiles.example.com/in/jane-doe',
+            'https://example.org:8443/team/jane',
+            'https://[2001:db8::1]/in/jane',
+            'https://192.0.2.10/in/jane',
+        ]
+        for url in valid_urls:
+            with self.subTest(valid=url):
+                self.assertTrue(_validate_linkedin_url(url))
+
+        invalid_urls = [
+            'https://[invalid-ipv6',
+            'https://2001:db8::1/in/jane',
+            'https://[::1]:/in/jane',
+            'https:///in/jane',
+            'https://:8080/in/jane',
+            'http://',
+            'https://linkedin.com:/in/jane',
+            'https://linkedin.com:0/in/jane',
+            'https://linkedin.com:-1/in/jane',
+            'https://linkedin.com:abc/in/jane',
+            'https://linkedin.com:99999/in/jane',
+            'https://linkedin.com:80:80/in/jane',
+            'https://user:pass@linkedin.com/in/jane',
+            'https://linkedin.com@evil.com/in/jane',
+            'https://@linkedin.com/in/jane',
+            'https://singlelabel/in/jane',
+            'https://linkedin.com./in/jane',
+            'https://.linkedin.com/in/jane',
+            'https://www..linkedin.com/in/jane',
+            'https://-bad.example.com/in/jane',
+            'https://linkedin.com/in/jane doe',
+            'https://linkedin.com/in/jane\ndoe',
+            'https://linkedin.com/in/jane\tdoe',
+            'https://linkedin.com\\@evil.com/in/jane',
+            'javascript:alert(1)',
+            'ftp://linkedin.com/in/jane',
+            '//linkedin.com/in/jane',
+            'linkedin.com/in/jane',
+            f"https://{'a' * 64}.example.com/in/jane",
+            f"https://{'.'.join(['a' * 60] * 4)}.example.com/in/jane",
+            f"https://www.linkedin.com/in/{'a' * 2030}",
+        ]
+        for url in invalid_urls:
+            with self.subTest(invalid=url):
+                self.assertFalse(_validate_linkedin_url(url))
+
+    def test_import_handles_malformed_linkedin_urls_and_continues_valid_rows(self):
+        job = self._make_job('malformed-urls.csv')
+        csv_data = (
+            'email,first_name,last_name,company,linkedin_url,phone\n'
+            'badipv6@example.com,Jane,Doe,Acme,https://[invalid-ipv6,+12345\n'
+            'unbracketedv6@example.com,Jane,Doe,Acme,https://2001:db8::1/in/jane,+12345\n'
+            'nohost@example.com,Jane,Doe,Acme,https:///in/jane,+12345\n'
+            'onlyport@example.com,Jane,Doe,Acme,https://:8080/in/jane,+12345\n'
+            'emptyport@example.com,Jane,Doe,Acme,https://linkedin.com:/in/jane,+12345\n'
+            'zeroport@example.com,Jane,Doe,Acme,https://linkedin.com:0/in/jane,+12345\n'
+            'badport1@example.com,Jane,Doe,Acme,https://linkedin.com:abc/in/jane,+12345\n'
+            'badport2@example.com,Jane,Doe,Acme,https://linkedin.com:99999/in/jane,+12345\n'
+            'userinfo@example.com,Jane,Doe,Acme,https://user:pass@linkedin.com/in/jane,+12345\n'
+            'singlelabel@example.com,Jane,Doe,Acme,https://not-a-domain/in/jane,+12345\n'
+            'badscheme@example.com,Jane,Doe,Acme,javascript:alert(1),+12345\n'
+            'spaceurl@example.com,Jane,Doe,Acme,https://linkedin.com/in/jane doe,+12345\n'
+            'valid1@example.com,Valid,One,Acme,https://www.linkedin.com/in/valid-user,+1234567890\n'
+            'valid2@example.com,Valid,Two,Acme,https://lnkd.in/dQw4w9Wg,+1234567890\n'
+            'valid3@example.com,Valid,Three,Acme,https://profiles.example.com/team/three,+1234567890\n'
+            'valid4@example.com,Valid,Four,Acme,,+1234567890\n'
+        )
+
+        import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+        job.refresh_from_db()
+        self.assertEqual(job.total_rows, 16)
+        self.assertEqual(job.imported_count, 4)
+        self.assertEqual(job.failed_count, 12)
+        self.assertEqual(len(job.error_log), 12)
+        self.assertTrue(all(entry['error'] == 'Invalid LinkedIn URL' for entry in job.error_log))
+        self.assertEqual(
+            set(Lead.objects.filter(organization=self.organization).values_list('email', flat=True)),
+            {'valid1@example.com', 'valid2@example.com', 'valid3@example.com', 'valid4@example.com'},
+        )
+
+    def test_import_caps_error_log_at_100_and_bounds_stored_error_details(self):
+        job = self._make_job('error-cap.csv')
+        oversized_email = ('a' * 400) + '@example.com'
+        rows = [f'{oversized_email},Jane,Doe']
+        rows.extend(f'bad{i}@,Jane,Doe' for i in range(119))
+        csv_data = 'email,first_name,last_name\n' + '\n'.join(rows) + '\n'
+
+        import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+        job.refresh_from_db()
+        self.assertEqual(job.total_rows, 120)
+        self.assertEqual(job.imported_count, 0)
+        self.assertEqual(job.failed_count, 120)
+        self.assertEqual(len(job.error_log), 100)
+        self.assertLessEqual(len(job.error_log[0]['email']), 254)
+        self.assertTrue(job.error_log[0]['email'].endswith('...'))
+        self.assertTrue(all('data' not in entry for entry in job.error_log))
+
+    def test_import_error_log_sanitizes_control_chars_and_bounds_total_payload_bytes(self):
+        from leads.tasks import _append_import_error
+
+        error_log = []
+        _append_import_error(error_log, 2, 'bad\x00user\n@example.com', 'Err\x00\r\n' + ('x' * 400))
+        self.assertEqual(len(error_log), 1)
+        self.assertNotIn('\x00', error_log[0]['email'])
+        self.assertNotIn('\n', error_log[0]['email'])
+        self.assertNotIn('\x00', error_log[0]['error'])
+        self.assertLessEqual(len(error_log[0]['error']), 255)
+        self.assertTrue(error_log[0]['error'].endswith('...'))
+
+        job = self._make_job('byte-cap.csv')
+        rows = '\n'.join(f'invalid-email-{i}@,Jane,Doe' for i in range(25))
+        csv_data = f'email,first_name,last_name\n{rows}\n'
+        with patch('leads.tasks.MAX_IMPORT_ERROR_LOG_BYTES', 512):
+            import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+        job.refresh_from_db()
+        self.assertEqual(job.total_rows, 25)
+        self.assertEqual(job.failed_count, 25)
+        self.assertLess(len(job.error_log), 25)
+        self.assertLessEqual(
+            len(json.dumps(job.error_log, separators=(',', ':')).encode('utf-8')),
+            512,
+        )
+
+    def test_mapped_import_handles_empty_csv_without_crashing(self):
+        job = self._make_job('empty-mapped.csv')
+        import_leads_from_csv('', str(self.organization.id), str(job.id), column_mapping=['email'])
+        job.refresh_from_db()
+        self.assertEqual(job.total_rows, 0)
+        self.assertEqual(job.imported_count, 0)
+        self.assertEqual(job.failed_count, 0)
 
     def test_blocked_idna2008_domain_distinguishes_sharp_s_from_ss(self):
         self._block_domain('xn--strae-oqa.de')
@@ -853,6 +1205,24 @@ class LeadIsolationAPITests(APITestCase):
         self.assertFalse(Lead.objects.filter(id=self.lead_a.id).exists())
         self.assertTrue(Lead.objects.filter(id=self.lead_b.id).exists())
 
+    def test_delete_all_ignores_list_filters_and_reports_lead_count(self):
+        tagged = Lead.objects.filter(organization=self.org_a).first()
+        self.assertIsNotNone(tagged)
+        tag = _make_tag(self.org_a, 'Cascade')
+        LeadTag.objects.create(lead=tagged, tag=tag, organization=self.org_a)
+        org_lead_count = Lead.objects.filter(organization=self.org_a).count()
+
+        self.client.force_authenticate(self.user_a)
+        response = self.client.delete('/api/v1/leads/delete-all/?status=active&search=nobody')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.data['message'],
+            f'Successfully deleted {org_lead_count} leads.',
+        )
+        self.assertFalse(Lead.objects.filter(organization=self.org_a).exists())
+        self.assertTrue(Lead.objects.filter(id=self.lead_b.id).exists())
+
     def test_member_can_list_but_cannot_create_leads(self):
         self.client.force_authenticate(self.member_a)
 
@@ -989,6 +1359,81 @@ class TagColorTests(APITestCase):
         resp = self.client.get('/api/v1/tags/')
         names = {t['name'] for t in resp.data}
         self.assertNotIn('Hidden Tag', names)
+
+    def test_create_tag_accepts_valid_hex_colors(self):
+        self.client.force_authenticate(self.user)
+        for index, color in enumerate(['#ef4444', '#6366F1']):
+            with self.subTest(color=color):
+                resp = self.client.post(
+                    '/api/v1/tags/',
+                    {'name': f'Valid Color {index}', 'color': color},
+                    format='json',
+                )
+                self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+                self.assertEqual(resp.data['color'], color)
+
+    def test_update_tag_accepts_valid_hex_colors(self):
+        tag = _make_tag(self.org, 'Update Valid Color', color='#000000')
+        self.client.force_authenticate(self.user)
+        for color in ['#ef4444', '#6366F1']:
+            with self.subTest(color=color):
+                resp = self.client.patch(
+                    f'/api/v1/tags/{tag.id}/', {'color': color}, format='json'
+                )
+                self.assertEqual(resp.status_code, status.HTTP_200_OK)
+                self.assertEqual(resp.data['color'], color)
+                tag.refresh_from_db()
+                self.assertEqual(tag.color, color)
+
+    def test_create_tag_rejects_invalid_colors(self):
+        self.client.force_authenticate(self.user)
+        invalid_colors = [
+            'ef4444',      # missing #
+            '#fff',        # 3-digit
+            '#12345',      # 5-digit
+            '#zzzzzz',     # non-hex
+            'red',         # CSS-like text
+            'rgb(0,0,0)',  # CSS-like text
+            '',            # empty
+            '#6366f1\n',   # trailing newline
+            ' #6366f1',    # leading space
+            '#6366f1 ',    # trailing space
+        ]
+        for index, color in enumerate(invalid_colors):
+            with self.subTest(color=color):
+                resp = self.client.post(
+                    '/api/v1/tags/',
+                    {'name': f'Invalid Color {index}', 'color': color},
+                    format='json',
+                )
+                self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('color', resp.data)
+        self.assertEqual(Tag.objects.filter(organization=self.org).count(), 0)
+
+    def test_update_tag_rejects_invalid_colors(self):
+        tag = _make_tag(self.org, 'Keep Color', color='#6366f1')
+        self.client.force_authenticate(self.user)
+        invalid_colors = [
+            'ef4444',      # missing #
+            '#fff',        # 3-digit
+            '#12345',      # 5-digit
+            '#zzzzzz',     # non-hex
+            'red',         # CSS-like text
+            'rgb(0,0,0)',  # CSS-like text
+            '',            # empty
+            '#6366f1\n',   # trailing newline
+            ' #6366f1',    # leading space
+            '#6366f1 ',    # trailing space
+        ]
+        for color in invalid_colors:
+            with self.subTest(color=color):
+                resp = self.client.patch(
+                    f'/api/v1/tags/{tag.id}/', {'color': color}, format='json'
+                )
+                self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('color', resp.data)
+                tag.refresh_from_db()
+                self.assertEqual(tag.color, '#6366f1')
 
 
 class LeadTagAssignTests(APITestCase):
@@ -1221,11 +1666,26 @@ class LeadFilterTests(APITestCase):
                                      [str(pk) for pk in expected])
 
     def test_invalid_ordering_returns_400(self):
-        for field in ('password', 'organization__name', '--score', '', 'email,score'):
+        for field in ('password', 'organization__name', '--score', 'email,score'):
             with self.subTest(field=field):
                 response = self._get(ordering=field)
                 self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
                 self.assertIn('ordering', response.data)
+
+    def test_blank_ordering_uses_default_created_at_order(self):
+        expected = list(
+            Lead.objects.filter(organization=self.org)
+            .order_by('-created_at', 'pk')
+            .values_list('pk', flat=True)
+        )
+        for blank in ('', '   '):
+            with self.subTest(ordering=blank):
+                response = self._get(ordering=blank)
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.assertEqual(
+                    [str(item['id']) for item in response.data],
+                    [str(pk) for pk in expected],
+                )
 
     def test_multi_tag_ordering_query_count(self):
         LeadTag.objects.create(lead=self.lead_vip, tag=self.tag_cold, organization=self.org)
@@ -1513,11 +1973,7 @@ class LeadScrapeTests(APITestCase):
         from unittest.mock import MagicMock, patch
         from leads.tasks import _extract_leads_with_gemini
 
-        fake_genai = MagicMock()
-        fake_genai.GenerativeModel.return_value.generate_content.return_value = MagicMock(
-            text='not-valid-json {{{'
-        )
-        with patch.dict('sys.modules', {'google.generativeai': fake_genai, 'google': MagicMock(generativeai=fake_genai)}):
+        with patch('leads.tasks.generate_text', return_value='not-valid-json {{{'):
             result = _extract_leads_with_gemini('<p>Hello world</p>', 'dentists', organization=self.org)
         self.assertEqual(result, [])
 
@@ -1558,14 +2014,11 @@ class LeadScrapeTests(APITestCase):
         ]:
             with self.subTest(workspace=workspace, server=server), self.settings(
                 GEMINI_API_KEY=server, GEMINI_MODEL='test-model',
-            ), patch('google.generativeai.configure') as configure, patch(
-                'google.generativeai.GenerativeModel',
-            ) as model:
+            ), patch('leads.tasks.generate_text', return_value='[{"email":"a@example.org"}]') as generate:
                 self.org.gemini_api_key = workspace
-                model.return_value.generate_content.return_value.text = '[{"email":"a@example.org"}]'
                 result = _extract_leads_with_gemini('<p>Acme</p>', 'Acme', self.org)
-                configure.assert_called_once_with(api_key=expected)
-                model.assert_called_once_with('test-model')
+                self.assertEqual(generate.call_args.args[:2], (expected, 'test-model'))
+                self.assertTrue(generate.call_args.kwargs['json_response'])
                 self.assertEqual(result, [{'email': 'a@example.org'}])
 
     @override_settings(GEMINI_API_KEY='')
@@ -1575,7 +2028,7 @@ class LeadScrapeTests(APITestCase):
 
         for enabled, key, detail in [(True, ' ', 'Gemini API key'), (False, 'tenant-key', 'disabled')]:
             with self.subTest(enabled=enabled), patch('leads.tasks.scrape_leads_task.delay') as delay, patch(
-                'google.generativeai.configure',
+                'leads.tasks.generate_text',
             ) as configure:
                 self.org.enable_ai_personalization = enabled
                 self.org.gemini_api_key = key
@@ -1663,6 +2116,97 @@ class LeadScrapeTests(APITestCase):
             format='json',
         )
         self.assertEqual(res_concurrent.status_code, 429)
+
+    @override_settings(GEMINI_API_KEY='server-key')
+    def test_scrape_start_checks_for_active_jobs_after_locking_the_organization(self):
+        from leads.models import LeadScrapeJob
+        from tenants.models import Organization
+
+        lock = Organization.objects.select_for_update
+
+        def lock_after_competing_request(*args, **kwargs):
+            # Another request commits its job while this one waits for the lock.
+            LeadScrapeJob.objects.create(organization=self.org, query='Competing')
+            return lock(*args, **kwargs)
+
+        with patch('leads.tasks.scrape_leads_task.delay') as delay, \
+             patch.object(Organization.objects, 'select_for_update', side_effect=lock_after_competing_request) as locked:
+            response = self.client.post(
+                '/api/v1/leads/scrape/', {'query': 'Dentists', 'limit': 10}, format='json',
+            )
+
+        locked.assert_called_once_with()
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(LeadScrapeJob.objects.filter(organization=self.org).count(), 1)
+        delay.assert_not_called()
+
+    @override_settings(GEMINI_API_KEY='server-key')
+    def test_scrape_start_enforces_cooldown_per_organization(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from leads.models import LeadScrapeJob
+
+        payload = {'query': 'Dentists', 'limit': 10}
+        LeadScrapeJob.objects.create(organization=self.other_org, query='Other', status='RUNNING')
+        job = LeadScrapeJob.objects.create(organization=self.org, query='Done', status='COMPLETED')
+        with patch('leads.tasks.scrape_leads_task.delay') as delay:
+            response = self.client.post('/api/v1/leads/scrape/', payload, format='json')
+            self.assertEqual(response.status_code, 429)
+            self.assertIn('5 minutes', response.data['detail'])
+            delay.assert_not_called()
+
+            LeadScrapeJob.objects.filter(pk=job.pk).update(created_at=timezone.now() - timedelta(minutes=6))
+            response = self.client.post('/api/v1/leads/scrape/', payload, format='json')
+            self.assertEqual(response.status_code, 202)
+            delay.assert_called_once_with(response.data['id'])
+
+    @override_settings(GEMINI_API_KEY='server-key')
+    def test_scrape_start_removes_duplicate_sources(self):
+        from leads.models import LeadScrapeJob
+
+        with patch('leads.tasks.scrape_leads_task.delay'):
+            response = self.client.post(
+                '/api/v1/leads/scrape/',
+                {'query': 'Dentists', 'sources': ['web_search', 'yellowpages', 'web_search']},
+                format='json',
+            )
+        self.assertEqual(response.status_code, 202)
+        job = LeadScrapeJob.objects.get(organization=self.org)
+        self.assertEqual(job.sources, ['web_search', 'yellowpages'])
+
+    @override_settings(GEMINI_API_KEY='server-key')
+    def test_scrape_leads_task_drops_invalid_linkedin_urls(self):
+        from leads.models import Lead, LeadScrapeJob
+        from leads.tasks import scrape_leads_task
+
+        cases = {
+            'ok@acme.com': ('https://www.linkedin.com/in/jane', 'https://www.linkedin.com/in/jane'),
+            'space@acme.com': ('https://linkedin.com/in/jane doe', None),
+            'userinfo@acme.com': ('https://linkedin.com@evil.example/in/jane', None),
+            'port@acme.com': ('https://linkedin.com:99999/in/jane', None),
+            'nohost@acme.com': ('https://', None),
+        }
+        job = LeadScrapeJob.objects.create(organization=self.org, query='Acme', sources=['yellowpages'])
+        extracted = [{'email': email, 'linkedin_url': raw} for email, (raw, _) in cases.items()]
+        with patch('leads.tasks._is_allowed_by_robots', return_value=True), \
+             patch('leads.tasks._fetch_page_html', return_value='<html>ok</html>'), \
+             patch('leads.tasks._extract_leads_with_gemini', return_value=extracted):
+            self.assertEqual(scrape_leads_task(str(job.id)), len(cases))
+        saved = dict(Lead.objects.filter(organization=self.org).values_list('email', 'linkedin_url'))
+        self.assertEqual(saved, {email: expected for email, (_, expected) in cases.items()})
+
+    @override_settings(GEMINI_API_KEY='server-key')
+    def test_scrape_leads_task_hides_unexpected_error_details(self):
+        from leads.models import LeadScrapeJob
+        from leads.tasks import SCRAPE_FAILED_MESSAGE, scrape_leads_task
+
+        job = LeadScrapeJob.objects.create(organization=self.org, query='Acme', sources=['yellowpages'])
+        with patch('leads.tasks._build_source_urls', side_effect=RuntimeError('db.internal:5432 refused')):
+            with self.assertRaises(RuntimeError):
+                scrape_leads_task(str(job.id))
+        job.refresh_from_db()
+        self.assertEqual(job.status, 'FAILED')
+        self.assertEqual(job.error_message, SCRAPE_FAILED_MESSAGE)
 
     @override_settings(GEMINI_API_KEY='server-key')
     def test_scrape_leads_task_deduplicates_and_inserts(self):
@@ -1807,7 +2351,7 @@ class LeadExportCsvTests(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response['Content-Type'], 'text/csv; charset=utf-8')
-        self.assertEqual(response['Content-Disposition'], 'attachment; filename="leads.csv"')
+        self.assertEqual(response['Content-Disposition'], 'attachment; filename="Export Org_leads.csv"')
 
         rows = self._parse_csv(response)
         self.assertEqual(rows[0], self.expected_headers)
@@ -1830,6 +2374,37 @@ class LeadExportCsvTests(APITestCase):
 
         bob_row = by_email['bob@example.com']
         self.assertEqual(bob_row[7], 'Unsubscribed')
+
+    def test_export_filename_strips_header_and_path_characters(self):
+        self.client.force_authenticate(self.user)
+        for raw, expected in (
+            ('../Sales\\Team', 'SalesTeam_leads.csv'),
+            ('Sales"\r\nX-Injected: yes', 'SalesX-Injected yes_leads.csv'),
+            ('North\x01Region', 'NorthRegion_leads.csv'),
+        ):
+            with self.subTest(raw=raw):
+                self.org.name = raw
+                self.org.save(update_fields=['name'])
+                response = self.client.get(self.export_url)
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.assertEqual(response['Content-Disposition'], f'attachment; filename="{expected}"')
+                self.assertNotIn('X-Injected', response.headers)
+
+    def test_export_filename_falls_back_when_name_is_empty_after_sanitizing(self):
+        self.client.force_authenticate(self.user)
+        self.org.name = '../\\"' + '\r\n'
+        self.org.save(update_fields=['name'])
+        with patch('leads.views.timezone.now', return_value=timezone.now()) as now:
+            expected = now.return_value.strftime('%Y%m%d_%H%M%S')
+            response = self.client.get(self.export_url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response['Content-Disposition'], f'attachment; filename="leads_export_{expected}.csv"')
+
+    def test_export_filename_is_bounded_and_ascii(self):
+        from leads.views import _export_filename
+
+        self.assertEqual(_export_filename('A' * 300), 'A' * 120 + '_leads.csv')
+        self.assertEqual(_export_filename('Café Sales'), 'Caf Sales_leads.csv')
 
     def test_export_respects_filters(self):
         self.client.force_authenticate(self.user)
@@ -1915,3 +2490,81 @@ class LeadExportCsvTests(APITestCase):
     def test_unauthenticated_user_cannot_export_csv(self):
         response = self.client.get(self.export_url)
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+
+class LeadStatusValidationAndImportFilenameTests(APITestCase):
+    def setUp(self):
+        self.org = Organization.objects.create(name='Lead Validation Org')
+        self.user = _make_user(self.org, email='validator@example.com')
+        self.client.force_authenticate(self.user)
+        self.active_lead = _make_lead(self.org, 'active@example.com', global_unsubscribe=False)
+        self.unsub_lead = _make_lead(self.org, 'unsub@example.com', global_unsubscribe=True)
+
+    def test_invalid_status_filter_returns_400_while_valid_and_empty_succeed(self):
+        resp_all = self.client.get('/api/v1/leads/')
+        self.assertEqual(resp_all.status_code, status.HTTP_200_OK)
+
+        resp_active = self.client.get('/api/v1/leads/', {'status': 'active'})
+        self.assertEqual(resp_active.status_code, status.HTTP_200_OK)
+        active_items = resp_active.data['results'] if isinstance(resp_active.data, dict) else resp_active.data
+        emails_active = {item['email'] for item in active_items}
+        self.assertEqual(emails_active, {'active@example.com'})
+
+        resp_unsub = self.client.get('/api/v1/leads/', {'status': 'unsubscribed'})
+        self.assertEqual(resp_unsub.status_code, status.HTTP_200_OK)
+        unsub_items = resp_unsub.data['results'] if isinstance(resp_unsub.data, dict) else resp_unsub.data
+        emails_unsub = {item['email'] for item in unsub_items}
+        self.assertEqual(emails_unsub, {'unsub@example.com'})
+
+        resp_invalid = self.client.get('/api/v1/leads/', {'status': 'bogus'})
+        self.assertEqual(resp_invalid.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('status', resp_invalid.data)
+
+    @patch('leads.tasks.import_leads_from_csv.delay')
+    def test_import_csv_strips_paths_and_truncates_long_filename(self, mock_delay):
+        csv_bytes = b'email,first_name\nnewlead@example.com,New\n'
+
+        upload_path = SimpleUploadedFile('../../secret/dir/contacts.csv', csv_bytes, content_type='text/csv')
+        resp_path = self.client.post('/api/v1/leads/import_csv/', {'file': upload_path}, format='multipart')
+        self.assertEqual(resp_path.status_code, status.HTTP_202_ACCEPTED)
+        self.assertEqual(resp_path.data['filename'], 'contacts.csv')
+        job_path = LeadImportJob.objects.get(id=resp_path.data['job_id'])
+        self.assertEqual(job_path.filename, 'contacts.csv')
+
+        long_name = ('a' * 300) + '.csv'
+        upload_long = SimpleUploadedFile(f'/tmp/{long_name}', csv_bytes, content_type='text/csv')
+        resp_long = self.client.post('/api/v1/leads/import_csv/', {'file': upload_long}, format='multipart')
+        self.assertEqual(resp_long.status_code, status.HTTP_202_ACCEPTED)
+        self.assertEqual(len(resp_long.data['filename']), 255)
+        job_long = LeadImportJob.objects.get(id=resp_long.data['job_id'])
+        self.assertEqual(len(job_long.filename), 255)
+        self.assertTrue(mock_delay.called)
+
+
+class GeminiExtractionIsolationTests(__import__('django.test', fromlist=['SimpleTestCase']).SimpleTestCase):
+    @override_settings(GEMINI_MODEL='test-model')
+    def test_concurrent_extraction(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from leads.tasks import _extract_leads_with_gemini
+        import json
+        barrier = Barrier(2)
+
+        def post(url, **kwargs):
+            barrier.wait(timeout=5)
+            key = kwargs['headers']['x-goog-api-key']
+            self.assertEqual(kwargs['timeout'], (5, 60))
+            response = Mock(status_code=200)
+            response.json.return_value = {'candidates': [{'content': {'parts': [{'text': json.dumps([{'email': key + '@example.test'}])}]}}]}
+            return response
+
+        def extract(key):
+            org = SimpleNamespace(gemini_api_key=key, enable_ai_personalization=True)
+            return _extract_leads_with_gemini('<p>Acme</p>', 'Acme', org)
+
+        with patch('campaigns.gemini.requests.post', side_effect=post):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(extract, ['key-a', 'key-b']))
+        self.assertEqual(results, [[{'email': 'key-a@example.test'}], [{'email': 'key-b@example.test'}]])
