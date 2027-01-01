@@ -13,6 +13,7 @@
         <div id="verify-status" class="alert alert-info mb-3">
             Verifying your email address...
         </div>
+        <button type="button" id="retry" class="btn btn-primary" hidden>Retry verification</button>
         <a id="login-link" href="login.html" class="btn btn-primary d-none">Continue to Login</a>
     </div>
 
@@ -36,19 +37,29 @@
                 return;
             }
 
-            try {
-                const res = await fetchWithTimeout(`${apiBase}/auth/verify-email/${encodeURIComponent(token)}/`);
-                const data = await res.json().catch(() => ({}));
-                if (!res.ok) {
-                    throw new Error(data.detail || 'Verification failed.');
+            const retry = document.getElementById('retry');
+            async function verify() {
+                retry.hidden = true;
+                statusEl.className = 'alert alert-info mb-3';
+                statusEl.textContent = 'Verifying your email address...';
+                let res;
+                try {
+                    res = await fetchWithTimeout(`${apiBase}/auth/verify-email/${encodeURIComponent(token)}/`);
+                    const data = await res.json().catch(() => ({}));
+                    if (!res.ok) {
+                        throw new Error(data.detail || 'Verification failed.');
+                    }
+                    statusEl.className = 'alert alert-success mb-3';
+                    statusEl.textContent = data.detail || 'Email verified successfully!';
+                    loginLink.classList.remove('d-none');
+                } catch (err) {
+                    statusEl.className = 'alert alert-danger mb-3';
+                    retry.hidden = !!res && res.status < 500;
+                    statusEl.textContent = err.message || 'Verification failed.';
                 }
-                statusEl.className = 'alert alert-success mb-3';
-                statusEl.textContent = data.detail || 'Email verified successfully!';
-                loginLink.classList.remove('d-none');
-            } catch (err) {
-                statusEl.className = 'alert alert-danger mb-3';
-                statusEl.textContent = err.message || 'Verification failed.';
             }
+            retry.addEventListener('click', verify);
+            await verify();
         })();
     </script>
 </body>

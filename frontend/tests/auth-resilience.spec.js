@@ -83,7 +83,8 @@ test.describe('Auth resilience, timeouts, and form attributes (#881)', () => {
 
     await page.unroute('**/api/v1/auth/verify-email/**');
     await page.route('**/api/v1/auth/verify-email/**', route => route.abort('failed'));
-    await page.goto('/email-verification.html?token=abc-123');
+    await page.getByRole('button', { name: 'Retry verification' }).click();
+    await expect(page).toHaveURL('/email-verification.html');
     await expect(page.locator('#verify-status')).toContainText('Cannot reach backend API at');
     await expect(page.locator('#login-link')).toBeHidden();
 
@@ -93,7 +94,8 @@ test.describe('Auth resilience, timeouts, and form attributes (#881)', () => {
       contentType: 'application/json',
       body: JSON.stringify({ detail: 'Email verified successfully!' }),
     }));
-    await page.goto('/email-verification.html?token=abc-123');
+    await page.getByRole('button', { name: 'Retry verification' }).click();
+    await expect(page).toHaveURL('/email-verification.html');
     await expect(page.locator('#verify-status')).toHaveText('Email verified successfully!');
     await expect(page.locator('#login-link')).toBeVisible();
   });
