@@ -176,3 +176,33 @@ test('mobile sidebar toggle keeps aria-expanded in sync and closes on Escape', a
     await overlay.click({ position: { x: 450, y: 400 } });
     await expect(hamburger).toHaveAttribute('aria-expanded', 'false');
 });
+
+test('Alt navigation shortcuts match event.code for non-ASCII Option keys and ignore Ctrl/Meta', async ({ page, mockApi }) => {
+    await signedIn(page);
+    await mockDashboard(mockApi);
+    await page.goto('/dashboard.html');
+    await expect(page.locator('#shortcutsHelpModal')).toBeAttached();
+
+    const dispatchKey = (init) => page.evaluate(({ key, code, ctrlKey = false, metaKey = false, altKey = false }) => {
+        const event = new KeyboardEvent('keydown', {
+            key, code, ctrlKey, metaKey, altKey, bubbles: true, cancelable: true,
+        });
+        document.dispatchEvent(event);
+        return event.defaultPrevented;
+    }, init);
+
+    // Ctrl+Alt and Meta+Alt should be ignored.
+    expect(await dispatchKey({ key: '¬', code: 'KeyL', altKey: true, ctrlKey: true })).toBe(false);
+    expect(await dispatchKey({ key: '¬', code: 'KeyL', altKey: true, metaKey: true })).toBe(false);
+    await expect(page).toHaveURL(/\/dashboard\.html$/);
+
+    // Stub target pages so navigation assertions don't depend on extra API mocks.
+    await page.route(/\/(dashboard|leads|campaigns|analytics|settings|campaign-builder)\.html$/, route =>
+        route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>Page</title>' }),
+    );
+
+    // macOS Option+L reports '¬' for physical KeyL.
+    const navigation = page.waitForURL('**/leads.html');
+    expect(await dispatchKey({ key: '¬', code: 'KeyL', altKey: true })).toBe(true);
+    await navigation;
+});
