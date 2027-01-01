@@ -145,6 +145,9 @@
                     <div class="col-lg-6">
                         <div class="glass-card p-4">
                             <div class="section-title"><i class="bi bi-building me-2 text-primary" aria-hidden="true"></i>Organization</div>
+                            <p id="org-settings-restricted-notice" class="small text-muted d-none" hidden>
+                                Only organization admins can change these settings.
+                            </p>
                             <div class="mb-3">
                                 <label class="form-label small text-muted fw-semibold" for="org-name">Organization Name</label>
                                 <input type="text" class="form-control" id="org-name" placeholder="Your Company">
@@ -480,6 +483,7 @@
         // Server value of the AI personalization toggle, captured on load. The
         // save handler only sends the toggle when it differs from this.
         let initialAiPersonalization = true;
+        let initialOrganizationName = '';
         let initialWebhookUrl = '';
         let initialCustomTrackingDomain = '';
 
@@ -498,6 +502,19 @@
             section.classList.toggle('d-none', !canManageCustomMailbox);
             notice.hidden = canManageCustomMailbox;
             notice.classList.toggle('d-none', canManageCustomMailbox);
+        }
+
+        function updateOrganizationSettingsAccess(user) {
+            const isAdmin = typeof user?.role === 'string' && user.role.toUpperCase() === 'ADMIN';
+            [
+                'org-name', 'gemini-api-key', 'clear-gemini-key-btn', 'enable-ai-personalization',
+                'webhook-url', 'webhook-secret', 'clear-webhook-secret-btn',
+                'custom-tracking-domain', 'verify-tracking-domain-btn', 'clear-tracking-domain-btn',
+            ].forEach(id => { document.getElementById(id).disabled = !isAdmin; });
+
+            const notice = document.getElementById('org-settings-restricted-notice');
+            notice.hidden = isAdmin;
+            notice.classList.toggle('d-none', isAdmin);
         }
 
         function updateGeminiKeyStatus(hasSavedKey) {
@@ -649,8 +666,10 @@
                     document.getElementById('profile-role').value = user.role || 'MEMBER';
                     initTeamMembers(user, showConfirmModal);
                     updateCustomMailboxAccess(user);
+                    updateOrganizationSettingsAccess(user);
                     if (user.organization) {
-                        document.getElementById('org-name').value = user.organization.name;
+                        initialOrganizationName = (user.organization.name || '').trim();
+                        document.getElementById('org-name').value = initialOrganizationName;
                         document.getElementById('org-id').value = user.organization.id;
                         updateGeminiKeyStatus(user.organization.has_gemini_api_key === true);
                         initialAiPersonalization = user.organization.enable_ai_personalization !== false;
@@ -664,10 +683,12 @@
                     }
                 } else {
                     updateCustomMailboxAccess(null);
+                    updateOrganizationSettingsAccess(null);
                 }
             } catch (e) {
                 console.error(e);
                 updateCustomMailboxAccess(null);
+                updateOrganizationSettingsAccess(null);
             }
 
             const copyOrgBtn = document.getElementById('copy-org-id-btn');
@@ -772,7 +793,8 @@
             const saveBtn = document.getElementById('save-profile-btn');
             if (saveBtn) {
                 saveBtn.addEventListener('click', async () => {
-                    const organization_name = document.getElementById('org-name').value.trim();
+                    const orgNameInput = document.getElementById('org-name');
+                    const organization_name = orgNameInput.value.trim();
                     const new_password = document.getElementById('new-password').value;
                     const current_password = document.getElementById('current-password').value;
                     // The API requires the current password whenever a new one is set.
@@ -782,29 +804,34 @@
                         return;
                     }
                     const gemini_api_key = document.getElementById('gemini-api-key').value.trim();
-                    const enable_ai_personalization = document.getElementById('enable-ai-personalization').checked;
+                    const aiPersonalizationToggle = document.getElementById('enable-ai-personalization');
+                    const enable_ai_personalization = aiPersonalizationToggle.checked;
                     const webhook_url = document.getElementById('webhook-url').value.trim();
                     const webhook_secret = document.getElementById('webhook-secret').value.trim();
                     const custom_tracking_domain = document.getElementById('custom-tracking-domain').value.trim();
                     const payload = {};
-                    if (organization_name) payload.organization_name = organization_name;
+                    // The API rejects the whole request, password included, when a
+                    // non-admin sends an organization field.
+                    if (!orgNameInput.disabled && organization_name && organization_name !== initialOrganizationName) {
+                        payload.organization_name = organization_name;
+                    }
                     if (new_password) {
                         payload.new_password = new_password;
                         payload.current_password = current_password;
                     }
                     // Only send a key when the user typed a new one. An empty field means
                     // "keep the saved key", so the field is left out entirely.
-                    if (gemini_api_key) payload.gemini_api_key = gemini_api_key;
+                    if (!document.getElementById('gemini-api-key').disabled && gemini_api_key) payload.gemini_api_key = gemini_api_key;
                     // Only send the toggle when it actually changed, so turning it on or
                     // off alone is no longer dropped by the "Nothing to update" check.
-                    if (enable_ai_personalization !== initialAiPersonalization) {
+                    if (!aiPersonalizationToggle.disabled && enable_ai_personalization !== initialAiPersonalization) {
                         payload.enable_ai_personalization = enable_ai_personalization;
                     }
-                    if (webhook_url !== initialWebhookUrl) {
+                    if (!document.getElementById('webhook-url').disabled && webhook_url !== initialWebhookUrl) {
                         payload.webhook_url = webhook_url;
                     }
-                    if (webhook_secret) payload.webhook_secret = webhook_secret;
-                    if (custom_tracking_domain !== initialCustomTrackingDomain) {
+                    if (!document.getElementById('webhook-secret').disabled && webhook_secret) payload.webhook_secret = webhook_secret;
+                    if (!document.getElementById('custom-tracking-domain').disabled && custom_tracking_domain !== initialCustomTrackingDomain) {
                         payload.custom_tracking_domain = custom_tracking_domain;
                     }
                     if (Object.keys(payload).length === 0) {
@@ -828,7 +855,8 @@
                         } else {
                             const updated = await res.json();
                             if (updated.organization) {
-                                document.getElementById('org-name').value = updated.organization.name || organization_name;
+                                initialOrganizationName = (updated.organization.name || organization_name).trim();
+                                orgNameInput.value = initialOrganizationName;
                                 updateGeminiKeyStatus(updated.organization.has_gemini_api_key === true);
                                 initialAiPersonalization = updated.organization.enable_ai_personalization !== false;
                                 initialWebhookUrl = updated.organization.webhook_url || '';
