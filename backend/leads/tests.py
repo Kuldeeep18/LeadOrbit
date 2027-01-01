@@ -2331,6 +2331,7 @@ class LeadScrapeTests(APITestCase):
             {'first_name': 'bad', 'last_name': 'email', 'email': 'not-an-email', 'company': 'X'},
             {'email': 'user@mail.straße.de'},
             {'first_name': 'Bob', 'email': 'bob@shop.xn--bcher-kva.example'},
+            {'first_name': 'Invalid', 'email': 'u@xn--a.blocked.com'},
             {'first_name': 'Jane', 'email': 'jane@café.example'},
             {'first_name': 'sub', 'last_name': 'blocked', 'email': 'user@mail.blocked.com', 'company': 'Blocked'},
             {
