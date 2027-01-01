@@ -620,7 +620,7 @@ test.describe('5. Campaign builder', () => {
     await expect(statusToggle).toHaveClass(/off/);
     await expect(statusToggle).toHaveAttribute('data-status', 'PAUSED');
     await expect(statusToggle).toHaveAttribute(
-      'title',
+      'data-bs-title',
       'Campaign is paused and is not sending emails.',
     );
 
