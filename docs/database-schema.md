@@ -16,6 +16,8 @@ The abstract base for everything that belongs to one organization:
 
 `Organization` itself and the two per-mailbox/per-campaign send counters are the exceptions; they are marked below.
 
+`TenantManager` scopes queries to the active organization. Two models opt out: `User` uses `UserManager` (a `BaseUserManager`) and `OrganizationInvite` uses a plain `models.Manager`, so neither is filtered for you and any query on them must filter by `organization` explicitly.
+
 ## Tenancy
 
 ### `Organization` (not tenant-scoped)
@@ -26,10 +28,10 @@ The abstract base for everything that belongs to one organization:
 - `created_at`: TIMESTAMP
 - `gemini_api_key`: encrypted text, optional
 - `enable_ai_personalization`: BOOLEAN, default true
-- `global_daily_send_limit`: positive integer, nullable
+- `global_daily_send_limit`: positive integer, default 1000, required
 - `webhook_url`: URL, default empty
 - `webhook_secret`: encrypted text, default empty
-- `custom_tracking_domain`: VARCHAR, default empty
+- `custom_tracking_domain`: VARCHAR(253), nullable, UNIQUE; `save()` strips it, drops a trailing dot, lowercases it and stores an empty value as NULL, which is also what resets the verification flag
 - `custom_tracking_domain_verified`: BOOLEAN, default false
 - `custom_tracking_domain_verified_at`: TIMESTAMP, nullable
 
@@ -126,6 +128,7 @@ The domain is normalised and validated in `clean()` and `save()`.
 - IMAP: `imap_host`, `imap_port`, `imap_username`, `imap_password` (encrypted), `imap_use_ssl` (default true)
 - warm-up: `warmup_enabled` (default false), `warmup_start_date`, `warmup_day` (default 0)
 - `daily_send_limit`: positive integer, nullable
+- *Constraint: UNIQUE on `lower(email_address)` + `organization` + `connected_by` + `provider`, applied only to rows with `provider = 'CUSTOM'`*, so the same user cannot attach the same custom SMTP/IMAP mailbox twice
 
 ### `Campaign`
 
@@ -165,6 +168,10 @@ The `CONDITION_*` steps branch on lead behaviour rather than sending anything: `
 - messages: `last_sent_message_id`, `sent_message_ids` (JSONB), `processed_reply_ids` (JSONB), `reply_processing_claim` (JSONB), `pending_reply_queue` (JSONB)
 - thread: `gmail_thread_id`, `gmail_references` (JSONB), `gmail_thread_subject`
 - activity: `last_opened_at`, `last_clicked_at`, `last_replied_at`, `last_human_reply_at`
+- out-of-office: `ooo_resume_at`: TIMESTAMP, nullable
+- bounce: `bounce_type` VARCHAR(32), `bounce_code` VARCHAR(64), `bounce_reason` TEXT, all nullable
+- `reply_classification`: VARCHAR(20), nullable (`INTERESTED`, `NOT_INTERESTED`, `UNSUBSCRIBE`, `MEETING_BOOKED`, `OTHER`)
+- *Constraint: UNIQUE (`campaign`, `lead`)*, plus an index on (`status`, `next_execution_time`) for the sending worker
 
 `last_human_reply_at` is set only for human replies, so reply counts survive an out-of-office resume.
 
