@@ -1530,6 +1530,7 @@
         async function pollImportJob(jobId) {
             const generation = ++importPollGeneration;
             const status = document.getElementById('import-job-status');
+            status.classList.remove('text-danger');
             status.textContent = 'CSV import queued. Waiting for processing…';
             if (!jobId) {
                 status.textContent = 'CSV import accepted. Refresh import history to check progress.';
@@ -1546,6 +1547,17 @@
                     const total = Number(job.total_rows) || 0;
                     const imported = Number(job.imported_count) || 0;
                     const failed = Number(job.failed_count) || 0;
+                    if (total === 0 && failed > 0) {
+                        const firstError = Array.isArray(job.error_log)
+                            ? job.error_log.find(entry => typeof entry?.error === 'string' && entry.error.trim())?.error.trim()
+                            : '';
+                        status.classList.add('text-danger');
+                        status.textContent = firstError
+                            ? `CSV import failed: ${firstError} (${imported} imported, ${failed} failed.)`
+                            : `CSV import failed: ${imported} imported, ${failed} failed.`;
+                        await loadImportHistory().catch(console.error);
+                        return;
+                    }
                     if (total > 0 && imported + failed >= total) {
                         const message = `CSV import complete: ${imported} imported, ${failed} failed (of ${total} rows).`;
                         status.textContent = message;
