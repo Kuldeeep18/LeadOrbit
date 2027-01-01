@@ -345,7 +345,7 @@ function injectProjectFooter() {
         sidebarFooter.insertAdjacentHTML('afterbegin', footerMarkup);
     }
 
-    if (/campaign-builder\.html/i.test(window.location.pathname)) {
+    if (/\/campaign-builder(\.html)?\/?$/i.test(window.location.pathname)) {
         const editorPanel = document.getElementById('editor-panel');
         if (editorPanel && !editorPanel.querySelector('#project-attribution-footer')) {
             editorPanel.insertAdjacentHTML('beforeend', footerMarkup);
@@ -372,17 +372,17 @@ function setActiveNavLink() {
 
     let activeHref = '/dashboard.html';
 
-    if (/campaign-builder\.html/i.test(pathname)) {
+    if (/\/campaign-builder(\.html)?\/?$/i.test(pathname)) {
         activeHref = '/campaigns.html';
-    } else if (/dashboard\.html/i.test(pathname)) {
+    } else if (/\/dashboard(\.html)?\/?$/i.test(pathname)) {
         activeHref = '/dashboard.html';
-    } else if (/leads\.html/i.test(pathname)) {
+    } else if (/\/leads(\.html)?\/?$/i.test(pathname)) {
         activeHref = '/leads.html';
-    } else if (/campaigns\.html/i.test(pathname)) {
+    } else if (/\/campaigns(\.html)?\/?$/i.test(pathname)) {
         activeHref = '/campaigns.html';
-    } else if (/analytics\.html/i.test(pathname)) {
+    } else if (/\/analytics(\.html)?\/?$/i.test(pathname)) {
         activeHref = '/analytics.html';
-    } else if (/settings\.html/i.test(pathname)) {
+    } else if (/\/settings(\.html)?\/?$/i.test(pathname)) {
         activeHref = '/settings.html';
     }
 
@@ -430,7 +430,7 @@ async function initAppShell() {
     }
     });
 
-    if (window.location.pathname.includes('login.html') || window.location.pathname.includes('register.html')) {
+    if (/\/(login|register)(\.html)?\/?$/i.test(window.location.pathname)) {
         return;
     }
 
@@ -649,7 +649,7 @@ function injectShortcutsModal() {
 }
 
 function initKeyboardShortcuts() {
-    if (window.location.pathname.includes('login.html') || window.location.pathname.includes('register.html')) {
+    if (/\/(login|register)(\.html)?\/?$/i.test(window.location.pathname)) {
         return;
     }
 
@@ -699,15 +699,16 @@ function initKeyboardShortcuts() {
         }
 
         // Alt shortcuts for navigation
-        if (event.altKey) {
+        // Match on the physical key so macOS Option+ and AltGr layouts still work.
+        if (event.altKey && !event.ctrlKey && !event.metaKey) {
             let targetPage = '';
-            switch (event.key.toLowerCase()) {
-                case 'd': targetPage = 'dashboard.html'; break;
-                case 'l': targetPage = 'leads.html'; break;
-                case 'c': targetPage = 'campaigns.html'; break;
-                case 'a': targetPage = 'analytics.html'; break;
-                case 's': targetPage = 'settings.html'; break;
-                case 'n': targetPage = 'campaign-builder.html'; break;
+            switch (event.code) {
+                case 'KeyD': targetPage = 'dashboard.html'; break;
+                case 'KeyL': targetPage = 'leads.html'; break;
+                case 'KeyC': targetPage = 'campaigns.html'; break;
+                case 'KeyA': targetPage = 'analytics.html'; break;
+                case 'KeyS': targetPage = 'settings.html'; break;
+                case 'KeyN': targetPage = 'campaign-builder.html'; break;
                 default: return;
             }
             event.preventDefault();
