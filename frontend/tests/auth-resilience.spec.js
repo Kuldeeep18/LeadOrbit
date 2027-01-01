@@ -13,15 +13,18 @@ test.describe('Auth resilience, timeouts, and form attributes (#881)', () => {
     }, base);
     await page.route(base + '/token/refresh/', route => route.fulfill({ json: { access: 'new-access' } }));
     await page.route(base + '/token/refresh/', () => {}, { times: 1 });
+    await page.route(base + '/protected/', route => route.fulfill({ status: 401 }));
     const pending = page.waitForRequest(base + '/token/refresh/');
     const result = page.evaluate(async () => {
       const api = await import('/api.js?refresh-test');
       window.retryRefresh = api.refreshAccessToken;
-      return api.refreshAccessToken().catch(error => error.message);
+      return api.fetchWithAuth('/protected/').catch(error => error.message);
     });
     await pending;
     await page.clock.fastForward(20001);
     expect(await result).toBe(`Request timed out. Check if the backend is running at ${base}.`);
+    await expect(page).toHaveURL('/email-verification.html');
+    expect(await page.evaluate(() => localStorage.getItem('refresh_token'))).toBe('test-refresh');
     expect(await page.evaluate(() => window.retryRefresh())).toBe('new-access');
   });
 

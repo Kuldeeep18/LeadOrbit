@@ -103,7 +103,9 @@ export const fetchWithTimeout = async (url, options = {}) => {
             if (externalSignal?.aborted) {
                 throw error;
             }
-            throw new Error(`Request timed out. Check if the backend is running at ${API_BASE}.`);
+            const timeout = new Error(`Request timed out. Check if the backend is running at ${API_BASE}.`);
+            timeout.name = 'TimeoutError';
+            throw timeout;
         }
         if (error instanceof TypeError) {
             throw new Error(`Cannot reach backend API at ${API_BASE}. Check that the backend server is running.`);
@@ -130,7 +132,8 @@ export const fetchWithAuth = async (endpoint, options = {}) => {
         try {
             const refreshedToken = await refreshAccessToken();
             response = await sendApiRequest(endpoint, options, refreshedToken);
-        } catch {
+        } catch (error) {
+            if (error.name === 'TimeoutError') throw error;
             redirectToLogin();
             throw new Error("Unauthorized");
         }
