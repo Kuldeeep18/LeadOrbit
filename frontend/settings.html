@@ -615,23 +615,35 @@
                     return;
                 }
 
-                container.innerHTML = accounts.map(account => `
+                container.innerHTML = accounts.map(account => {
+                    const needsReconnect = account.oauth_health_status === 'DISCONNECTED'
+                        || account.oauth_health_status === 'DISCONNECTED_PENDING';
+                    const statusBadge = needsReconnect
+                        ? '<span class="badge bg-warning text-dark"><i class="bi bi-exclamation-triangle me-1" aria-hidden="true"></i>Reconnect needed</span>'
+                        : '<span class="badge bg-success-subtle text-success"><i class="bi bi-check-circle me-1" aria-hidden="true"></i>Active</span>';
+                    const providerSuffix = account.provider === 'CUSTOM'
+                        ? ' &middot; SMTP + IMAP'
+                        : needsReconnect
+                            ? ' &middot; Reconnect required'
+                            : ' &middot; Connected';
+                    return `
                     <div class="d-flex align-items-center justify-content-between p-2 mb-2 account-row rounded-2 gap-3">
                         <div class="d-flex align-items-center gap-2">
                             <i class="bi ${accountIcon(account.provider)} fs-5" aria-hidden="true"></i>
                             <div>
                                 <div class="fw-semibold small">${escapeHtml(account.email)}</div>
-                                <div class="text-muted" style="font-size:0.75rem;">${escapeHtml(account.provider_display || account.provider)}${account.provider === 'CUSTOM' ? ' &middot; SMTP + IMAP' : ' &middot; Connected'}</div>
+                                <div class="text-muted" style="font-size:0.75rem;">${escapeHtml(account.provider_display || account.provider)}${providerSuffix}</div>
                             </div>
                         </div>
                         <div class="d-flex align-items-center gap-2">
-                            <span class="badge bg-success-subtle text-success"><i class="bi bi-check-circle me-1" aria-hidden="true"></i>Active</span>
+                            ${statusBadge}
                             <button type="button" class="btn btn-sm btn-outline-danger delete-account-btn" data-account-id="${escapeHtml(account.id)}">
                                 Remove
                             </button>
                         </div>
                     </div>
-                `).join('');
+                `;
+                }).join('');
 
                 container.querySelectorAll('.delete-account-btn').forEach((button) => {
                     button.addEventListener('click', () => deleteConnectedAccount(button.dataset.accountId));
