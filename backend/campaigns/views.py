@@ -1162,6 +1162,18 @@ def _parse_strict_bool(value, default):
             return False
     raise ValueError('Invalid boolean flag value.')
 
+def _parse_port(value, default):
+    """Parse a TCP port without coercing 0, '', or booleans into defaults."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise ValueError('Ports must be between 1 and 65535.')
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            raise ValueError('Ports must be between 1 and 65535.')
+    return int(value)
+
 
 class ConnectedAccountTestConnectionView(APIView):
     """POST /api/v1/connected-accounts/test-connection/ — Verify SMTP/IMAP credentials."""
@@ -1206,11 +1218,11 @@ class ConnectedAccountTestConnectionView(APIView):
             )
 
         try:
-            smtp_port = int(data.get('smtp_port') or 587)
-            imap_port = int(data.get('imap_port') or 993)
+            smtp_port = _parse_port(data.get('smtp_port') , 587)
+            imap_port = _parse_port(data.get('imap_port') , 993)
         except (TypeError, ValueError):
             return Response(
-                {'ok': False, 'detail': 'Ports must be valid integers.'},
+                {'ok': False, 'detail': 'Ports must be between 1 and 65535.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         if not (1 <= smtp_port <= 65535) or not (1 <= imap_port <= 65535):

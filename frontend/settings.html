@@ -280,7 +280,7 @@
                                     </div>
                                     <div class="col-md-3">
                                         <label class="form-label small text-muted fw-semibold" for="custom-smtp-port">SMTP Port</label>
-                                        <input type="number" class="form-control" id="custom-smtp-port" value="587" min="1">
+                                        <input type="number" class="form-control" id="custom-smtp-port" value="587" min="1" max="65535">  <!-- added max = 65535 -->
                                     </div>
                                     <div class="col-md-3">
                                         <label class="form-label small text-muted fw-semibold" for="custom-smtp-username">SMTP Username</label>
@@ -292,13 +292,13 @@
                                     </div>
                                     <div class="col-md-3">
                                         <div class="form-check form-switch mt-4 pt-2">
-                                            <input class="form-check-input" type="checkbox" id="custom-smtp-use-tls" checked>
+                                            <input class="form-check-input" type="checkbox" id="custom-smtp-use-tls" checked>   <!-- checked -->
                                             <label class="form-check-label small text-muted fw-semibold" for="custom-smtp-use-tls">Use STARTTLS</label>
                                         </div>
                                     </div>
                                     <div class="col-md-3">
                                         <div class="form-check form-switch mt-4 pt-2">
-                                            <input class="form-check-input" type="checkbox" id="custom-smtp-use-ssl">
+                                            <input class="form-check-input" type="checkbox" id="custom-smtp-use-ssl">  <!--  checked -->
                                             <label class="form-check-label small text-muted fw-semibold" for="custom-smtp-use-ssl">Use SSL</label>
                                         </div>
                                     </div>
@@ -308,7 +308,7 @@
                                     </div>
                                     <div class="col-md-3">
                                         <label class="form-label small text-muted fw-semibold" for="custom-imap-port">IMAP Port</label>
-                                        <input type="number" class="form-control" id="custom-imap-port" value="993" min="1">
+                                        <input type="number" class="form-control" id="custom-imap-port" value="993" min="1" max="65535"> <!-- added max = 65535 -->
                                     </div>
                                     <div class="col-md-3">
                                         <label class="form-label small text-muted fw-semibold" for="custom-imap-username">IMAP Username</label>
@@ -1169,21 +1169,69 @@
                     }
                 });
             }
+            const customSmtpUseTls = document.getElementById('custom-smtp-use-tls');
+            const customSmtpUseSsl = document.getElementById('custom-smtp-use-ssl');
+            if (customSmtpUseTls && customSmtpUseSsl) {
+                customSmtpUseTls.addEventListener('change', () => {
+                    if (customSmtpUseTls.checked) customSmtpUseSsl.checked = false;
+                });
+                customSmtpUseSsl.addEventListener('change', () => {
+                    if (customSmtpUseSsl.checked) customSmtpUseTls.checked = false;
+                });
+            }
 
+            function parseMailboxPort(inputId, label) {
+                 const raw = document.getElementById(inputId).value.trim();
+                 const port = Number(raw);
+                 if (!raw || !Number.isInteger(port) || port < 1 || port > 65535) {
+                    return { error: `${label} must be a whole number between 1 and 65535.` };
+                 }
+                 return { port };
+            }
+
+            function validateCustomMailboxSecurity() {
+                const useTls = document.getElementById('custom-smtp-use-tls').checked;
+                const useSsl = document.getElementById('custom-smtp-use-ssl').checked;
+                if (useTls && useSsl) {
+                    return 'Choose either SMTP SSL or STARTTLS, not both.';
+                }
+                if (!useTls && !useSsl) {
+                    return 'SMTP must use TLS or SSL.';
+                }
+                return null;
+            }
             const testCustomMailboxBtn = document.getElementById('test-custom-mailbox-btn');
             const testCustomMailboxStatus = document.getElementById('custom-mailbox-test-status');
             if (testCustomMailboxBtn) {
                 testCustomMailboxBtn.addEventListener('click', async () => {
+                    const smtpPortResult = parseMailboxPort('custom-smtp-port', 'SMTP Port');
+                    if (smtpPortResult.error) {
+                        testCustomMailboxStatus.className = 'small mt-2 text-danger';
+                        testCustomMailboxStatus.textContent = smtpPortResult.error;
+                        return;
+                    }
+                    const imapPortResult = parseMailboxPort('custom-imap-port', 'IMAP Port');
+                    if (imapPortResult.error) {
+                        testCustomMailboxStatus.className = 'small mt-2 text-danger';
+                        testCustomMailboxStatus.textContent = imapPortResult.error;
+                        return;
+                    }
+                    const securityError = validateCustomMailboxSecurity();
+                    if (securityError) {
+                        testCustomMailboxStatus.className = 'small mt-2 text-danger';
+                        testCustomMailboxStatus.textContent = securityError;
+                        return;
+                    }
                     const payload = {
                         email_address: document.getElementById('custom-email-address').value.trim(),
                         smtp_host: document.getElementById('custom-smtp-host').value.trim(),
-                        smtp_port: Number(document.getElementById('custom-smtp-port').value),
+                        smtp_port: smtpPortResult.port,
                         smtp_username: document.getElementById('custom-smtp-username').value.trim(),
                         smtp_password: document.getElementById('custom-smtp-password').value,
                         smtp_use_tls: document.getElementById('custom-smtp-use-tls').checked,
                         smtp_use_ssl: document.getElementById('custom-smtp-use-ssl').checked,
                         imap_host: document.getElementById('custom-imap-host').value.trim(),
-                        imap_port: Number(document.getElementById('custom-imap-port').value),
+                        imap_port: imapPortResult.port,
                         imap_username: document.getElementById('custom-imap-username').value.trim(),
                         imap_password: document.getElementById('custom-imap-password').value,
                         imap_use_ssl: document.getElementById('custom-imap-use-ssl').checked,
@@ -1214,22 +1262,42 @@
             const saveCustomMailboxBtn = document.getElementById('save-custom-mailbox-btn');
             if (saveCustomMailboxBtn) {
                 saveCustomMailboxBtn.addEventListener('click', async () => {
+                    
+                    const status = document.getElementById('mailbox-save-status');
+                    const smtpPortResult = parseMailboxPort('custom-smtp-port', 'SMTP Port');
+                    if (smtpPortResult.error) {
+                        status.textContent = smtpPortResult.error;
+                        showToast(status.textContent, true);
+                        return;
+                    }
+                    const imapPortResult = parseMailboxPort('custom-imap-port', 'IMAP Port');
+                    if (imapPortResult.error) {
+                        status.textContent = imapPortResult.error;
+                        showToast(status.textContent, true);
+                        return;
+                    }
+                    const securityError = validateCustomMailboxSecurity();
+                    if (securityError) {
+                        status.textContent = securityError;
+                        showToast(status.textContent, true);
+                        return;
+                    }
                     const payload = {
                         email_address: document.getElementById('custom-email-address').value.trim(),
                         smtp_host: document.getElementById('custom-smtp-host').value.trim(),
-                        smtp_port: Number(document.getElementById('custom-smtp-port').value),
+                        smtp_port: smtpPortResult.port,
                         smtp_username: document.getElementById('custom-smtp-username').value.trim(),
                         smtp_password: document.getElementById('custom-smtp-password').value,
                         smtp_use_tls: document.getElementById('custom-smtp-use-tls').checked,
                         smtp_use_ssl: document.getElementById('custom-smtp-use-ssl').checked,
                         imap_host: document.getElementById('custom-imap-host').value.trim(),
-                        imap_port: Number(document.getElementById('custom-imap-port').value),
+                        imap_port: imapPortResult.port,
                         imap_username: document.getElementById('custom-imap-username').value.trim(),
                         imap_password: document.getElementById('custom-imap-password').value,
                         imap_use_ssl: document.getElementById('custom-imap-use-ssl').checked,
                     };
 
-                    const status = document.getElementById('mailbox-save-status');
+                    
                     status.textContent = 'Saving mailbox…';
                     saveCustomMailboxBtn.disabled = true;
                     saveCustomMailboxBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-1" aria-hidden="true"></span>Saving...';
