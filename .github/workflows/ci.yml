@@ -30,6 +30,15 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Check for missing or conflicting migrations
+        working-directory: backend
+        env:
+          DEBUG: "True"
+          SECRET_KEY: "ci-test-secret-key"
+          CELERY_TASK_ALWAYS_EAGER: "true"
+          AI_PROVIDER: "none"
+        run: python manage.py makemigrations --check --dry-run
+
       - name: Run Django system check and backend tests
         working-directory: backend
         env:
