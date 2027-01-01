@@ -1329,3 +1329,42 @@ class AccountDeactivationTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.user.refresh_from_db()
         self.assertFalse(self.user.is_active)
+
+
+@override_settings(
+    EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
+    AUTH_RATE_LIMIT_PER_MINUTE=0,
+)
+class EmailVerificationSecurityTests(APITestCase):
+    VERIFY_URL = '/api/v1/auth/verify-email/'
+
+    def setUp(self):
+        self.org = Organization.objects.create(name='Verify Security Org')
+        self.user = User.objects.create_user(
+            email='verify-sec@example.com',
+            password='StrongPass123!',
+            organization=self.org,
+            role=User.ROLE_ADMIN,
+            is_email_verified=False,
+        )
+
+    @override_settings(DEBUG=False, FRONTEND_BASE_URL='')
+    @patch('users.views.send_mail')
+    def test_send_verification_email_rejects_blank_frontend_base_url(self, mock_send_mail):
+        from users.views import send_verification_email
+
+        with self.assertRaises(ValueError):
+            send_verification_email(self.user)
+        mock_send_mail.assert_not_called()
+
+    def test_verify_email_rejects_deactivated_user(self):
+        from users.views import generate_email_verification_token
+
+        token = generate_email_verification_token(self.user)
+        self.user.is_active = False
+        self.user.save(update_fields=['is_active'])
+
+        response = self.client.get(f'{self.VERIFY_URL}{token}/')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.user.refresh_from_db()
+        self.assertFalse(self.user.is_email_verified)
