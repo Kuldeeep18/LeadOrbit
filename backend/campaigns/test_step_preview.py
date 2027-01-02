@@ -143,6 +143,17 @@ class StepPreviewAPITests(APITestCase):
         self.assertIn('color:red', safe_html)
         self.assertIn('background-color:blue', safe_html)
 
+    def test_sanitize_inline_style_handles_many_unclosed_comments_in_linear_time(self):
+        import time
+        from campaigns.email_rendering import _sanitize_inline_style
+
+        payload = 'background: ' + ('/*x' * 16000)
+        start = time.perf_counter()
+        result = _sanitize_inline_style(payload)
+        elapsed = time.perf_counter() - start
+        self.assertEqual(result, '')
+        self.assertLess(elapsed, 0.5)
+
     @patch('campaigns.step_preview.send_gmail', return_value='test-message-id')
     def test_test_send_gmail_uses_verified_caller_and_never_updates_stats(self, gmail):
         before = self.state()

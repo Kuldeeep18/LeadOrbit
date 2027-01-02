@@ -208,9 +208,26 @@ UNSAFE_CSS_STYLE_PATTERN = re.compile(
     r'(url\s*\(|(?:-webkit-)?image-set\s*\(|expression\s*\(|@import|behavior\s*:|-moz-binding\s*:)',
     re.IGNORECASE,
 )
-_CSS_COMMENT_PATTERN = re.compile(r'/\*.*?\*/', re.DOTALL)
 _CSS_HEX_ESCAPE_PATTERN = re.compile(r'\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?')
 _CSS_CHAR_ESCAPE_PATTERN = re.compile(r'\\([^\r\n\f])')
+
+
+def _strip_css_comments(declaration):
+    """Remove /* ... */ comments in linear time; return None if an opener is unclosed."""
+    parts = []
+    pos = 0
+    length = len(declaration)
+    while pos < length:
+        start = declaration.find('/*', pos)
+        if start == -1:
+            parts.append(declaration[pos:])
+            break
+        parts.append(declaration[pos:start])
+        end = declaration.find('*/', start + 2)
+        if end == -1:
+            return None
+        pos = end + 2
+    return ''.join(parts)
 
 
 def _decode_css_hex_escape(match):
@@ -222,8 +239,8 @@ def _decode_css_hex_escape(match):
 
 def _normalize_css_for_inspection(declaration):
     """Strip CSS comments and decode backslash escapes before pattern checks."""
-    without_comments = _CSS_COMMENT_PATTERN.sub('', declaration)
-    if '/*' in without_comments:
+    without_comments = _strip_css_comments(declaration)
+    if without_comments is None:
         return None
     decoded = _CSS_HEX_ESCAPE_PATTERN.sub(_decode_css_hex_escape, without_comments)
     return _CSS_CHAR_ESCAPE_PATTERN.sub(r'\1', decoded)
