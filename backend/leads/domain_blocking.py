@@ -39,7 +39,10 @@ def email_domain_error(email, blocked_domains):
     """Check a syntactically valid email against a preloaded blocklist."""
     if not blocked_domains:
         return None
-    domain = _canonical_domain(email.rsplit('@', 1)[1])
+    raw_email = (email or '').strip() if isinstance(email, str) else ''
+    if '@' not in raw_email:
+        return 'Invalid email format'
+    domain = _canonical_domain(raw_email.rsplit('@', 1)[1])
     if not domain:
         return 'Invalid email format'
     labels = domain.split('.')

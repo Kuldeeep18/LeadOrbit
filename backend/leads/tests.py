@@ -2316,6 +2316,9 @@ class LeadScrapeTests(APITestCase):
         self.assertEqual(email_domain_error('u@mail.ab--cd.org', domains), 'Blocked domain')
         self.assertEqual(email_domain_error('u@ab--cd.blocked.com', domains), 'Blocked domain')
         self.assertEqual(email_domain_error('u@xn--a.ab--cd.org', domains), 'Invalid email format')
+        self.assertEqual(email_domain_error('not-an-email', domains), 'Invalid email format')
+        self.assertEqual(email_domain_error('', domains), 'Invalid email format')
+        self.assertEqual(email_domain_error(None, domains), 'Invalid email format')
 
     def test_scrape_leads_task_validates_fields_and_skips_blocked_domains(self):
         from unittest.mock import patch
