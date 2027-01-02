@@ -113,6 +113,11 @@ function showSessionTimeoutModal() {
 
                 console.log('Session refreshed successfully');
             } catch (error) {
+                if (error.name === 'TimeoutError') {
+                    modalEl.querySelector('.modal-body').textContent =
+                        'Session refresh timed out. Select Stay logged in to try again.';
+                    return;
+                }
                 console.error(error);
 
                 clearTokens();

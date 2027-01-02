@@ -3,6 +3,31 @@ const { test, expect, signedOut } = require('./fixtures');
 test.describe('Auth resilience, timeouts, and form attributes (#881)', () => {
   test.beforeEach(async ({ page }) => signedOut(page));
 
+  test('a timed-out refresh reports the API base and allows another attempt', async ({ page }) => {
+    await page.goto('/email-verification.html');
+    await page.clock.install();
+    const base = 'https://example.test/api/v1';
+    await page.evaluate(url => {
+      localStorage.setItem('api_base_url', url);
+      localStorage.setItem('refresh_token', 'test-refresh');
+    }, base);
+    await page.route(base + '/token/refresh/', route => route.fulfill({ json: { access: 'new-access' } }));
+    await page.route(base + '/token/refresh/', () => {}, { times: 1 });
+    await page.route(base + '/protected/', route => route.fulfill({ status: 401 }));
+    const pending = page.waitForRequest(base + '/token/refresh/');
+    const result = page.evaluate(async () => {
+      const api = await import('/api.js?refresh-test');
+      window.retryRefresh = api.refreshAccessToken;
+      return api.fetchWithAuth('/protected/').catch(error => error.message);
+    });
+    await pending;
+    await page.clock.fastForward(20001);
+    expect(await result).toBe(`Request timed out. Check if the backend is running at ${base}.`);
+    await expect(page).toHaveURL('/email-verification.html');
+    expect(await page.evaluate(() => localStorage.getItem('refresh_token'))).toBe('test-refresh');
+    expect(await page.evaluate(() => window.retryRefresh())).toBe('new-access');
+  });
+
   test('login and register password inputs use expected attributes and readable labels', async ({ page }) => {
     await page.goto('/login.html');
     await expect(page.locator('#floatingPassword')).toHaveAttribute('autocomplete', 'current-password');
@@ -55,7 +80,7 @@ test.describe('Auth resilience, timeouts, and form attributes (#881)', () => {
         return err.message;
       }
     });
-    expect(timeoutMessage).toBe('Request timed out. Check if the backend is running on port 8000.');
+    expect(timeoutMessage).toContain('Request timed out.');
   });
 
   test('email verification removes the token while preserving other URL state', async ({ page }) => {
