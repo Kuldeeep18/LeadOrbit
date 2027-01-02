@@ -325,3 +325,23 @@ class TestEmailTransportTests(SimpleTestCase):
         self.assertTrue(is_test_bounce(bounce))
         self.assertTrue(is_test_bounce(MIMEText('Original-Message-ID: <123.leadorbit-test@preview.test>')))
         self.assertFalse(is_test_bounce(MIMEText('Delivery failed for regular campaign')))
+
+    @patch('campaigns.mailbox_service._connect_smtp')
+    def test_reply_and_unsubscribe_headers_strip_crlf_and_blank_references(self, connect):
+        account = MagicMock(email_address='sender@example.test')
+        send_smtp_email(
+            account,
+            'lead@example.test',
+            'Follow up',
+            '<p>Hi</p>',
+            unsubscribe_url='https://example.test/unsub\r\nBcc: injected@example.test',
+            references=['', '   ', '<msg-1@example.test\r\nX-Injected: yes>'],
+        )
+        _, _, raw = connect.return_value.sendmail.call_args.args
+        message = message_from_string(raw)
+        self.assertIsNone(message['Bcc'])
+        self.assertIsNone(message['X-Injected'])
+        self.assertNotIn('\r', message['List-Unsubscribe'])
+        self.assertNotIn('\n', message['List-Unsubscribe'])
+        self.assertNotIn('\r', message['In-Reply-To'])
+        self.assertNotIn('\n', message['References'])
