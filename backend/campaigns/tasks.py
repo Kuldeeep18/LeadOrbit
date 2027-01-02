@@ -393,6 +393,7 @@ def _advance_to_next_step(clead, completed_step, now=None):
     clead.sending_claimed_at = None
     clead.sending_claim_token = None
     clead.status = 'FINISHED'
+    clead.finished_at = timezone.now()
     clead.save(
         update_fields=[
             'current_step',
@@ -400,6 +401,7 @@ def _advance_to_next_step(clead, completed_step, now=None):
             'sending_claimed_at',
             'sending_claim_token',
             'status',
+            'finished_at',
         ]
     )
     _maybe_mark_campaign_completed(clead.campaign)
@@ -434,6 +436,7 @@ def _advance_after_reply_without_yes_branch(clead, completed_step, now=None):
     clead.sending_claimed_at = None
     clead.sending_claim_token = None
     clead.status = 'FINISHED'
+    clead.finished_at = timezone.now()
     clead.save(
         update_fields=[
             'current_step',
@@ -441,6 +444,7 @@ def _advance_after_reply_without_yes_branch(clead, completed_step, now=None):
             'sending_claimed_at',
             'sending_claim_token',
             'status',
+            'finished_at',
         ]
     )
     _maybe_mark_campaign_completed(clead.campaign)
@@ -526,7 +530,8 @@ def _execute_condition_event_step(clead, step, event_detected, now=None):
     clead.current_step = None
     clead.next_execution_time = None
     clead.status = 'FINISHED'
-    clead.save(update_fields=['current_step', 'next_execution_time', 'status'])
+    clead.finished_at = timezone.now()
+    clead.save(update_fields=['current_step', 'next_execution_time', 'status', 'finished_at'])
     _maybe_mark_campaign_completed(clead.campaign)
     return
 
@@ -657,7 +662,8 @@ def _execute_condition_reply_step(clead, step, now=None):
     clead.current_step = None
     clead.next_execution_time = None
     clead.status = 'FINISHED'
-    clead.save(update_fields=['current_step', 'next_execution_time', 'status'])
+    clead.finished_at = timezone.now()
+    clead.save(update_fields=['current_step', 'next_execution_time', 'status', 'finished_at'])
     _maybe_mark_campaign_completed(clead.campaign)
     return
 
@@ -1229,6 +1235,7 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
                 f"Skipping email send for unsubscribed lead {clead.lead.email}."
             )
             clead.status = 'FINISHED'
+            clead.finished_at = timezone.now()
             clead.current_step = None
             clead.next_execution_time = None
             clead.sending_claimed_at = None
@@ -1236,6 +1243,7 @@ def send_email_step(self, campaign_lead_id, step_id, is_manual=False, priority=N
             clead.save(
                 update_fields=[
                     'status',
+                    'finished_at',
                     'current_step',
                     'next_execution_time',
                     'sending_claimed_at',
@@ -1460,6 +1468,7 @@ def process_active_leads_once(now=None, time_budget_seconds=None, campaign_id=No
                 f"Skipping campaign lead {clead.lead.email} because lead has globally unsubscribed."
             )
             clead.status = 'FINISHED'
+            clead.finished_at = timezone.now()
             clead.current_step = None
             clead.next_execution_time = None
             clead.sending_claimed_at = None
@@ -1467,6 +1476,7 @@ def process_active_leads_once(now=None, time_budget_seconds=None, campaign_id=No
             clead.save(
                 update_fields=[
                     'status',
+                    'finished_at',
                     'current_step',
                     'next_execution_time',
                     'sending_claimed_at',
@@ -1582,10 +1592,19 @@ def resume_ooo_paused_lead(campaign_lead_id, expected_resume_at):
         return {'status': 'skipped', 'reason': 'stale_resume_task'}
 
     now = timezone.now()
-    clead.status = 'ACTIVE'
-    clead.next_execution_time = now
-    clead.ooo_resume_at = None
-    clead.save(update_fields=['status', 'next_execution_time', 'ooo_resume_at'])
+    updated = CampaignLead.objects.all_tenants().filter(
+        pk=campaign_lead_id,
+        status='PAUSED',
+        ooo_resume_at=clead.ooo_resume_at,
+    ).update(
+        status='ACTIVE',
+        next_execution_time=now,
+        ooo_resume_at=None,
+    )
+    if not updated:
+        return {'status': 'skipped', 'reason': 'state_changed'}
+    from .signals import _update_campaign_counters
+    _update_campaign_counters(clead.campaign)
     logger.info("Resumed OOO-paused campaign lead %s", clead.pk)
     return {'status': 'resumed', 'campaign_lead_id': str(clead.pk)}
 
@@ -1652,10 +1671,17 @@ def _process_gmail_reply(lead_id, reply_id=None, reply_text=None, detected_at=No
                     or item['id'] in current.processed_reply_ids):
                 return False
             # Other stopped states must never be resumed by a delayed reply.
-            if current.status in ['ACTIVE', 'ENROLLED', 'FINISHED', 'REPLIED']:
+            if (
+                current.status in ['ACTIVE', 'ENROLLED', 'FINISHED', 'REPLIED']
+                or (current.status == 'PAUSED' and current.ooo_resume_at is not None)
+            ):
+                was_ooo_paused = current.status == 'PAUSED' and current.ooo_resume_at is not None
                 _handle_detected_campaign_reply(
                     current, now=parse_datetime(item['at']), reply_text=item['text'], classification=classification,
                 )
+                if was_ooo_paused and current.status != 'PAUSED' and current.ooo_resume_at is not None:
+                    current.ooo_resume_at = None
+                    current.save(update_fields=['ooo_resume_at'])
             else:
                 category = classification.get('category')
                 if category in VALID_REPLY_CLASSIFICATIONS:
@@ -1683,9 +1709,16 @@ def poll_gmail_for_replies():
     if not getattr(django_settings, 'ENABLE_AUTO_REPLY_DETECTION', False):
         return "Reply polling disabled"
 
+    finished_lookback_days = getattr(django_settings, 'FINISHED_REPLY_LOOKBACK_DAYS', 14)
+    finished_cutoff = timezone.now() - timedelta(days=finished_lookback_days)
+
     active_leads = CampaignLead.objects.all_tenants().filter(
         Q(last_sent_message_id__isnull=False) | ~Q(sent_message_ids=[]),
-        status__in=['ACTIVE', 'ENROLLED', 'FINISHED'],
+        (
+            Q(status__in=['ACTIVE', 'ENROLLED'])
+            | Q(status='PAUSED', ooo_resume_at__isnull=False)
+            | Q(status='FINISHED', finished_at__gte=finished_cutoff)
+        ),
         campaign__connected_account__provider='GOOGLE',
     ).select_related('campaign__connected_account', 'lead')
 
@@ -1701,9 +1734,18 @@ def poll_gmail_for_replies():
         account = data['account']
         leads = data['leads']
         msg_ids = [mid for cl in leads for mid in cl.message_ids()]
+        message_thread_ids = {}
+        for cl in leads:
+            if cl.gmail_thread_id and cl.last_sent_message_id:
+                message_thread_ids.setdefault(cl.last_sent_message_id, cl.gmail_thread_id)
 
         try:
-            replies = check_for_replies(account, msg_ids, include_identity=True)
+            replies = check_for_replies(
+                account,
+                msg_ids,
+                include_identity=True,
+                message_thread_ids=message_thread_ids,
+            )
         except Exception as e:
             logger.error(f"Failed to poll replies for {account.email_address}: {e}")
             continue

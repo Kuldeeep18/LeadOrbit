@@ -290,34 +290,52 @@ def send_gmail(account, to_email, subject, body_html, unsubscribe_url=None, thre
     return sent.get('id')
 
 
-def check_for_replies(account, sent_message_ids, *, include_identity=False):
+def check_for_replies(account, sent_message_ids, *, include_identity=False, message_thread_ids=None):
     """
     Poll the Gmail inbox for replies to any of the given message IDs.
 
     Returns a dict: { sent_message_id: reply_snippet, ... }
     Only includes IDs that actually received a reply.
     With include_identity, values are dictionaries containing the inbound ID and snippet.
+    When message_thread_ids maps a sent message ID to a Gmail thread ID, the thread is
+    fetched directly without calling messages().get().
     """
     service = _build_service(account)
     replies = {}
+    thread_map = message_thread_ids or {}
 
     threads = {}
-    for msg_id in dict.fromkeys(sent_message_ids):
+    discovered_message_threads = {}
+    unique_msg_ids = list(dict.fromkeys(sent_message_ids))
+    # Process mapped IDs first so earlier messages already present in those threads
+    # can reuse the fetched thread without extra messages().get() calls.
+    ordered_msg_ids = [
+        *[mid for mid in unique_msg_ids if mid in thread_map],
+        *[mid for mid in unique_msg_ids if mid not in thread_map],
+    ]
+    for msg_id in ordered_msg_ids:
         try:
-            # Get the original message to find its threadId
-            original = service.users().messages().get(
-                userId='me', id=msg_id, format='metadata',
-                metadataHeaders=['Message-ID']
-            ).execute()
-            thread_id = original.get('threadId')
+            thread_id = thread_map.get(msg_id) or discovered_message_threads.get(msg_id)
             if not thread_id:
-                continue
+                # Fall back to looking up the message when no thread ID was persisted.
+                original = service.users().messages().get(
+                    userId='me', id=msg_id, format='metadata',
+                    metadataHeaders=['Message-ID']
+                ).execute()
+                thread_id = original.get('threadId')
+                if not thread_id:
+                    continue
 
-            # Get the thread
+            # Get the thread once per unique thread ID.
             if thread_id not in threads:
-                threads[thread_id] = service.users().threads().get(
+                thread = service.users().threads().get(
                     userId='me', id=thread_id, format='metadata', metadataHeaders=['From']
                 ).execute()
+                threads[thread_id] = thread
+                for tm in thread.get('messages', []):
+                    tm_id = tm.get('id')
+                    if tm_id:
+                        discovered_message_threads.setdefault(tm_id, thread_id)
             thread = threads[thread_id]
 
             # The newest message from someone else in the thread is the reply.
