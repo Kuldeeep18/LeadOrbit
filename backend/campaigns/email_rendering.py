@@ -205,9 +205,28 @@ def render_step_preview(step, sample_lead=None):
 
 
 UNSAFE_CSS_STYLE_PATTERN = re.compile(
-    r'(url\s*\(|expression\s*\(|@import|behavior\s*:|-moz-binding\s*:)',
+    r'(url\s*\(|(?:-webkit-)?image-set\s*\(|expression\s*\(|@import|behavior\s*:|-moz-binding\s*:)',
     re.IGNORECASE,
 )
+_CSS_COMMENT_PATTERN = re.compile(r'/\*.*?\*/', re.DOTALL)
+_CSS_HEX_ESCAPE_PATTERN = re.compile(r'\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?')
+_CSS_CHAR_ESCAPE_PATTERN = re.compile(r'\\([^\r\n\f])')
+
+
+def _decode_css_hex_escape(match):
+    codepoint = int(match.group(1), 16)
+    if codepoint == 0 or codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+        return '\ufffd'
+    return chr(codepoint)
+
+
+def _normalize_css_for_inspection(declaration):
+    """Strip CSS comments and decode backslash escapes before pattern checks."""
+    without_comments = _CSS_COMMENT_PATTERN.sub('', declaration)
+    if '/*' in without_comments:
+        return None
+    decoded = _CSS_HEX_ESCAPE_PATTERN.sub(_decode_css_hex_escape, without_comments)
+    return _CSS_CHAR_ESCAPE_PATTERN.sub(r'\1', decoded)
 
 
 def _split_css_declarations(style_value):
@@ -278,7 +297,14 @@ def _sanitize_inline_style(style_value):
     safe_declarations = []
     for declaration in _split_css_declarations(str(style_value)):
         cleaned = declaration.strip()
-        if not cleaned or UNSAFE_CSS_STYLE_PATTERN.search(cleaned):
+        if not cleaned:
+            continue
+        normalized = _normalize_css_for_inspection(cleaned)
+        if (
+            normalized is None
+            or UNSAFE_CSS_STYLE_PATTERN.search(cleaned)
+            or UNSAFE_CSS_STYLE_PATTERN.search(normalized)
+        ):
             continue
         safe_declarations.append(cleaned)
     return '; '.join(safe_declarations)

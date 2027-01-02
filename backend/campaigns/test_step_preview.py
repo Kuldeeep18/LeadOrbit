@@ -117,7 +117,16 @@ class StepPreviewAPITests(APITestCase):
 
     def test_preview_default_values_and_html_safety(self):
         self.step.template_subject = 'Hello {{firstName}}\r\nBcc: wrong@example.test'
-        self.step.template_body = '<p>Hello {{company}}</p><script>alert(1)</script><img src="https://tracker.test/pixel" onerror="alert(1)"><a href="https://example.test">Link</a><div style="color:red; background-image: url(\'https://tracker.test/bg?a=1;b=2\'); /* keep;comment */ background-color:blue; width: expression(alert(1))">Styled</div>'
+        self.step.template_body = (
+            '<p>Hello {{company}}</p><script>alert(1)</script>'
+            '<img src="https://tracker.test/pixel" onerror="alert(1)">'
+            '<a href="https://example.test">Link</a>'
+            '<div style="color:red; background-image: url(\'https://tracker.test/bg?a=1;b=2\'); '
+            'background: url/**/(https://tracker.test/comment.gif); '
+            'list-style: \\75rl(https://tracker.test/hex.gif); '
+            'content: image-set(\'https://tracker.test/set.png\' 1x); '
+            '/* keep;comment */ background-color:blue; width: expression(alert(1))">Styled</div>'
+        )
         self.step.save(update_fields=['template_subject', 'template_body'])
         response = self.call()
         self.assertEqual(response.status_code, 200)
@@ -126,7 +135,10 @@ class StepPreviewAPITests(APITestCase):
         self.assertNotIn('\r', response.data['subject'])
         self.assertIn('Example Company', response.data['text'])
         safe_html = response.data['preview_html']
-        for unsafe in ('<script', 'onerror', 'src=', 'href=', 'tracker.test', 'url(', 'expression(', 'b=2'):
+        for unsafe in (
+            '<script', 'onerror', 'src=', 'href=', 'tracker.test',
+            'url(', 'url/**/(', '\\75rl(', 'image-set(', 'expression(', 'b=2',
+        ):
             self.assertNotIn(unsafe, safe_html)
         self.assertIn('color:red', safe_html)
         self.assertIn('background-color:blue', safe_html)
