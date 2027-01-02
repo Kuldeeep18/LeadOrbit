@@ -3,6 +3,7 @@ import re
 from rest_framework import serializers
 from django.core.exceptions import ValidationError as DjangoValidationError
 
+from .domain_blocking import email_domain_error, load_blocked_domains
 from .models import BlockedDomain, Lead, LeadImportJob, LeadScrapeJob, Tag, LeadTag, validate_domain
 
 # Matches common phone formats: +1234567890, (123) 456-7890, 123-456-7890,
@@ -103,6 +104,12 @@ class LeadSerializer(serializers.ModelSerializer):
                 duplicates = duplicates.exclude(pk=self.instance.pk)
             if duplicates.exists():
                 raise serializers.ValidationError('A lead with this email already exists.')
+            # The edit form resends the stored email even when only other fields change.
+            if self.instance is not None and value == self.instance.email:
+                return value
+            domain_error = email_domain_error(value, load_blocked_domains(organization))
+            if domain_error:
+                raise serializers.ValidationError(domain_error)
         return value
 
     def get_tags(self, obj):

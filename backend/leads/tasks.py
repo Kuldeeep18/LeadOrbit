@@ -11,7 +11,8 @@ from campaigns.gemini import generate_text
 from django.core.exceptions import ValidationError
 from django.core.validators import URLValidator, validate_email
 from .csv_mapping import STANDARD_FIELD_ALIASES, normalize_header, read_csv
-from .models import BlockedDomain, Lead, LeadImportJob, normalize_domain
+from .domain_blocking import email_domain_error, load_blocked_domains
+from .models import Lead, LeadImportJob
 from tenants.models import Organization
 import logging
 
@@ -167,18 +168,6 @@ def _extract_custom_variables(row):
     return custom_variables
 
 
-def _canonical_domain(value):
-    """Normalize a domain and convert internationalized labels to IDNA ASCII."""
-    domain = (value or '').strip()
-    if domain.startswith('[') and domain.endswith(']'):
-        return domain.lower()
-    domain = normalize_domain(domain)
-    try:
-        return idna.encode(domain, uts46=True, transitional=False).decode('ascii')
-    except idna.IDNAError:
-        return ''
-
-
 def _mapped_rows(file_contents, fields):
     reader = read_csv(file_contents)
     headers = next(reader, None)
@@ -276,11 +265,7 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None, column_ma
         has_email_header = True
         rows = ()
 
-    blocked_domains = {
-        _canonical_domain(domain)
-        for domain in BlockedDomain.objects.all_tenants().filter(organization=org)
-        .values_list('domain', flat=True)
-    } - {''}
+    blocked_domains = load_blocked_domains(org)
 
     if not has_email_header:
         failed_count = 1
@@ -344,20 +329,11 @@ def import_leads_from_csv(file_contents, organization_id, job_id=None, column_ma
             _append_import_error(error_log, row_number, email, 'Invalid email format')
             continue
 
-        if blocked_domains:
-            email_domain = _canonical_domain(email.rsplit('@', 1)[1])
-            if not email_domain:
-                failed_count += 1
-                _append_import_error(error_log, row_number, email, 'Invalid email format')
-                continue
-            domain_parts = email_domain.split('.')
-            if any(
-                '.'.join(domain_parts[i:]) in blocked_domains
-                for i in range(len(domain_parts) - 1)
-            ):
-                failed_count += 1
-                _append_import_error(error_log, row_number, email, 'Blocked domain')
-                continue
+        domain_error = email_domain_error(email, blocked_domains)
+        if domain_error:
+            failed_count += 1
+            _append_import_error(error_log, row_number, email, domain_error)
+            continue
 
         # Reject duplicate email addresses within this CSV file.
         email_key = email.strip().lower()
@@ -610,7 +586,7 @@ def scrape_leads_task(self, job_id):
     from django.core.exceptions import ValidationError
     from django.core.validators import validate_email
     from django.utils import timezone
-    from .models import BlockedDomain, Lead, LeadScrapeJob, capitalize_name, normalize_domain
+    from .models import Lead, LeadScrapeJob, capitalize_name
 
     task_logger = logging.getLogger(__name__)
     job = LeadScrapeJob.objects.all_tenants().select_related('organization').get(id=job_id)
@@ -628,11 +604,7 @@ def scrape_leads_task(self, job_id):
             .values_list('email', flat=True)
         )
         existing_emails = {e.lower() for e in existing_emails if e}
-        blocked_domains = {
-            normalize_domain(domain)
-            for domain in BlockedDomain.objects.all_tenants().filter(organization=job.organization)
-            .values_list('domain', flat=True)
-        }
+        blocked_domains = load_blocked_domains(job.organization)
 
         new_leads = []
         seen_in_job = set()
@@ -677,11 +649,8 @@ def scrape_leads_task(self, job_id):
                 if email in existing_emails or email in seen_in_job:
                     continue
 
-                if blocked_domains:
-                    domain_parts = normalize_domain(email.rsplit('@', 1)[1]).split('.')
-                    candidates = ['.'.join(domain_parts[i:]) for i in range(len(domain_parts) - 1)] if len(domain_parts) >= 2 else []
-                    if any(c in blocked_domains for c in candidates):
-                        continue
+                if email_domain_error(email, blocked_domains):
+                    continue
 
                 raw_linkedin = str(item.get('linkedin_url') or '').strip()
                 linkedin_url = (
