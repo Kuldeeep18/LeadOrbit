@@ -236,7 +236,11 @@ def build_unsubscribe_url(lead):
 
 def add_reply_headers(message, references):
     """MIME uses angle-bracketed RFC IDs, never Gmail API resource IDs."""
-    ids = [f"<{value.strip('<>')}>" for value in references or ()]
+    ids = []
+    for value in references or ():
+        cleaned = sanitize_header_value(value).strip('<>').strip()
+        if cleaned:
+            ids.append(f"<{cleaned}>")
     if ids:
         message['In-Reply-To'] = ids[-1]
         message['References'] = ' '.join(ids)
@@ -268,9 +272,11 @@ def send_gmail(account, to_email, subject, body_html, unsubscribe_url=None, thre
         message[TEST_HEADER] = '1'
     add_reply_headers(message, references)
     if unsubscribe_url:
-        message['List-Unsubscribe'] = f"<{unsubscribe_url}>"
-        # RFC 8058 one-click unsubscribe, which Gmail and Yahoo require from bulk senders.
-        message['List-Unsubscribe-Post'] = 'List-Unsubscribe=One-Click'
+        safe_unsubscribe_url = sanitize_header_value(unsubscribe_url)
+        if safe_unsubscribe_url:
+            message['List-Unsubscribe'] = f"<{safe_unsubscribe_url}>"
+            # RFC 8058 one-click unsubscribe, which Gmail and Yahoo require from bulk senders.
+            message['List-Unsubscribe-Post'] = 'List-Unsubscribe=One-Click'
     message.attach(MIMEText(text_body, 'plain'))
     message.attach(MIMEText(html_body, 'html'))
 

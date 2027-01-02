@@ -154,9 +154,11 @@ def send_smtp_email(account, to_email, subject, body_html, unsubscribe_url=None,
     add_reply_headers(message, references)
 
     if unsubscribe_url:
-        message['List-Unsubscribe'] = f"<{unsubscribe_url}>"
-        # RFC 8058 one-click unsubscribe, which Gmail and Yahoo require from bulk senders.
-        message['List-Unsubscribe-Post'] = 'List-Unsubscribe=One-Click'
+        safe_unsubscribe_url = sanitize_header_value(unsubscribe_url)
+        if safe_unsubscribe_url:
+            message['List-Unsubscribe'] = f"<{safe_unsubscribe_url}>"
+            # RFC 8058 one-click unsubscribe, which Gmail and Yahoo require from bulk senders.
+            message['List-Unsubscribe-Post'] = 'List-Unsubscribe=One-Click'
 
     html_body, text_body = build_email_bodies(body_html, unsubscribe_url)
     message.attach(MIMEText(text_body, 'plain'))
