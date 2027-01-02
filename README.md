@@ -241,13 +241,26 @@ docker compose exec db pg_dump -U leadorbit leadorbit > backup.sql
 git pull && docker compose up -d --build                    # update to the latest code
 ```
 
+### Local development with Docker Compose
+
+To run Django, Celery worker, Celery beat, Redis, and the static frontend together without Postgres or Ollama (use `docker-compose.yml` for production):
+
+```sh
+docker compose -f docker-compose.dev.yml up --build
+```
+
+Then open `http://127.0.0.1:8080/login.html` (backend API runs at `http://127.0.0.1:8000`). If you have a `backend/.env` file, it is loaded automatically.
+
 ## Background Jobs
 
 In local development, campaign processing and CSV import work without Redis because `CELERY_TASK_ALWAYS_EAGER=true` by default when `DEBUG=True`.
 
 If you want true async/background execution:
 
-1. Start Redis.
+1. Start Redis:
+   - **Docker:** `docker run -d --name leadorbit-redis -p 127.0.0.1:6379:6379 redis:7-alpine` (or `docker compose -f docker-compose.dev.yml up redis`)
+   - **macOS (Homebrew):** `brew install redis && brew services start redis`
+   - **Ubuntu/Debian:** `sudo apt install redis-server && sudo systemctl enable --now redis-server`
 2. Set `CELERY_TASK_ALWAYS_EAGER=false` in `backend/.env`.
 3. Run the Celery worker and beat scheduler:
 

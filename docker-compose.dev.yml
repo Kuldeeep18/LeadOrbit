@@ -1,0 +1,75 @@
+# LeadOrbit lightweight local development stack.
+# For production (Caddy + Postgres + Ollama), use docker-compose.yml instead.
+#
+#   cp backend/.env.example backend/.env   # optional: customize local settings
+#   docker compose -f docker-compose.dev.yml up --build
+#
+# On native Linux, if your user is not UID/GID 1000:1000, run:
+#   HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose -f docker-compose.dev.yml up --build
+name: leadorbit-dev
+
+x-backend-dev: &backend-dev
+  build:
+    context: .
+    dockerfile: deploy/backend.Dockerfile
+  user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+  entrypoint: []
+  volumes:
+    - ./backend:/app
+  env_file:
+    - path: ./backend/.env
+      required: false
+  environment:
+    HOME: /tmp
+    DEBUG: "True"
+    CELERY_TASK_ALWAYS_EAGER: "false"
+    CELERY_BROKER_URL: redis://redis:6379/0
+    CELERY_RESULT_BACKEND: redis://redis:6379/1
+    CACHE_URL: redis://redis:6379/2
+
+services:
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  backend:
+    <<: *backend-dev
+    command: sh -c "python manage.py migrate && python manage.py runserver 0.0.0.0:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+
+  celery-worker:
+    <<: *backend-dev
+    command: celery -A backend worker -l info
+    depends_on:
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_started
+
+  celery-beat:
+    <<: *backend-dev
+    command: celery -A backend beat -l info --schedule=/tmp/celerybeat-schedule
+    depends_on:
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_started
+
+  frontend:
+    image: python:3.11.9-slim
+    working_dir: /app
+    volumes:
+      - ./frontend:/app:ro
+    command: python -m http.server 8080
+    ports:
+      - "8080:8080"
