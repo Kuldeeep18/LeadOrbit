@@ -2306,6 +2306,17 @@ class LeadScrapeTests(APITestCase):
         self.assertEqual(job.leads_found, 1)
         self.assertTrue(Lead.objects.filter(organization=self.org, email='jane@acme.com').exists())
 
+    def test_ascii_hyphens_and_invalid_punycode_in_blocklist_checks(self):
+        from leads.domain_blocking import email_domain_error, load_blocked_domains
+
+        BlockedDomain.objects.create(organization=self.org, domain='blocked.com')
+        BlockedDomain.objects.create(organization=self.org, domain='ab--cd.org')
+        domains = load_blocked_domains(self.org)
+        self.assertIsNone(email_domain_error('u@ab--cd.com', domains))
+        self.assertEqual(email_domain_error('u@mail.ab--cd.org', domains), 'Blocked domain')
+        self.assertEqual(email_domain_error('u@ab--cd.blocked.com', domains), 'Blocked domain')
+        self.assertEqual(email_domain_error('u@xn--a.ab--cd.org', domains), 'Invalid email format')
+
     def test_scrape_leads_task_validates_fields_and_skips_blocked_domains(self):
         from unittest.mock import patch
         from leads.models import BlockedDomain, Lead, LeadScrapeJob
