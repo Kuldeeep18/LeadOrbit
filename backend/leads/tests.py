@@ -2654,3 +2654,25 @@ class GeminiExtractionIsolationTests(__import__('django.test', fromlist=['Simple
             with ThreadPoolExecutor(max_workers=2) as pool:
                 results = list(pool.map(extract, ['key-a', 'key-b']))
         self.assertEqual(results, [[{'email': 'key-a@example.test'}], [{'email': 'key-b@example.test'}]])
+
+
+class EmailDomainErrorTests(__import__('django.test', fromlist=['SimpleTestCase']).SimpleTestCase):
+    def test_invalid_inputs_return_error_for_empty_and_non_empty_blocklists(self):
+        from leads.domain_blocking import email_domain_error
+
+        invalid_inputs = (None, '', 'invalid-email', 12345, ['a@b.com'], 'user@')
+        for blocked in ({'blocked.com'}, set()):
+            for value in invalid_inputs:
+                with self.subTest(blocked=blocked, value=value):
+                    self.assertEqual(
+                        email_domain_error(value, blocked),
+                        'Invalid email format',
+                    )
+
+    def test_valid_inputs_preserve_blocklist_and_subdomain_matching(self):
+        from leads.domain_blocking import email_domain_error
+
+        self.assertIsNone(email_domain_error('user@allowed.com', set()))
+        self.assertIsNone(email_domain_error('user@allowed.com', {'other.com'}))
+        self.assertEqual(email_domain_error('user@blocked.com', {'blocked.com'}), 'Blocked domain')
+        self.assertEqual(email_domain_error('user@sub.blocked.com', {'blocked.com'}), 'Blocked domain')
