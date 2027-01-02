@@ -1,3 +1,5 @@
+import re
+
 import idna
 
 from .models import BlockedDomain, normalize_domain
@@ -10,7 +12,17 @@ def _canonical_domain(value):
         return domain.lower()
     domain = normalize_domain(domain)
     try:
-        return idna.encode(domain, uts46=True, transitional=False).decode('ascii')
+        # DNS permits hyphens in positions 3 and 4 of ordinary ASCII
+        # labels. Always validate xn-- labels as punycode through IDNA.
+        labels = []
+        for label in idna.uts46_remap(domain).split('.'):
+            if (label[2:4] == '--' and not label.startswith('xn--')
+                    and re.fullmatch(r'[a-z0-9][a-z0-9-]{2,61}[a-z0-9]', label)):
+                labels.append(label)
+            else:
+                labels.append(idna.alabel(label).decode('ascii'))
+        canonical = '.'.join(labels)
+        return canonical if len(canonical) <= 253 else ''
     except idna.IDNAError:
         return ''
 
