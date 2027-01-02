@@ -137,10 +137,12 @@ class RateLimitMiddleware(MiddlewareMixin):
 
         if limited:
             logger.warning("Rate limit exceeded for IP: %s (scope=%s)", ip, scope)
-            return JsonResponse(
+            response = JsonResponse(
                 {'error': 'Too many requests. Please slow down.'},
                 status=429,
             )
+            response['Retry-After'] = str(self.WINDOW_SECONDS)
+            return response
         return None
 
     def _fallback_is_limited(self, key, max_requests):
