@@ -77,6 +77,17 @@ class InlineCssSanitizerSecurityTests(unittest.TestCase):
         self.assertNotIn("unclosed comment", preview)
         self.assertIn("<p>Hello</p>", preview)
 
+    def test_blocks_escaped_slash_and_newline_string_breakout_bypasses(self):
+        escaped_slash = r"a: \/*; background: \75rl(https://t.test/x.gif); b: */"
+        sanitized_slash = _sanitize_inline_style(escaped_slash)
+        self.assertNotIn("t.test", sanitized_slash)
+        self.assertNotIn(r"\75rl", sanitized_slash)
+
+        newline_breakout = "a: 'x\ny'/*'; background: \\75rl(https://t.test/y.gif); b: */"
+        sanitized_newline = _sanitize_inline_style(newline_breakout)
+        self.assertNotIn("t.test", sanitized_newline)
+        self.assertNotIn(r"\75rl", sanitized_newline)
+
 
 if __name__ == "__main__":
     unittest.main()

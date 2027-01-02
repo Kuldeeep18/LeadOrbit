@@ -205,7 +205,7 @@ def render_step_preview(step, sample_lead=None):
 
 
 UNSAFE_CSS_STYLE_PATTERN = re.compile(
-    r'(url\s*\(|(?:-[a-z0-9-]+-)?image-set\s*\(|expression\s*\(|@import|behavior\s*:|-moz-binding\s*:)',
+    r'(url\s*\(|image-set\s*\(|expression\s*\(|@import|behavior\s*:|-moz-binding\s*:)',
     re.IGNORECASE,
 )
 
@@ -278,9 +278,15 @@ def _strip_css_comments(text):
                 out.append(nxt)
                 i += 2
                 continue
-            if ch == quote:
+            if ch == quote or ch in ('\n', '\r', '\f'):
                 quote = None
             i += 1
+            continue
+
+        if ch == '\\' and nxt:
+            out.append(ch)
+            out.append(nxt)
+            i += 2
             continue
 
         if ch in ('"', "'"):
@@ -338,9 +344,15 @@ def _split_css_declarations(style_value):
                 current.append(nxt)
                 i += 2
                 continue
-            if ch == quote:
+            if ch == quote or ch in ('\n', '\r', '\f'):
                 quote = None
             i += 1
+            continue
+
+        if ch == '\\' and nxt:
+            current.append(ch)
+            current.append(nxt)
+            i += 2
             continue
 
         if ch == '/' and nxt == '*':
