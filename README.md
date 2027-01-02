@@ -258,7 +258,7 @@ In local development, campaign processing and CSV import work without Redis beca
 If you want true async/background execution:
 
 1. Start Redis:
-   - **Docker:** `docker run -d --name leadorbit-redis -p 6379:6379 redis:7-alpine` (or `docker compose -f docker-compose.dev.yml up redis`)
+   - **Docker:** `docker run -d --name leadorbit-redis -p 127.0.0.1:6379:6379 redis:7-alpine` (or `docker compose -f docker-compose.dev.yml up redis`)
    - **macOS (Homebrew):** `brew install redis && brew services start redis`
    - **Ubuntu/Debian:** `sudo apt install redis-server && sudo systemctl enable --now redis-server`
 2. Set `CELERY_TASK_ALWAYS_EAGER=false` in `backend/.env`.
