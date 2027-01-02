@@ -205,9 +205,108 @@ def render_step_preview(step, sample_lead=None):
 
 
 UNSAFE_CSS_STYLE_PATTERN = re.compile(
-    r'(url\s*\(|expression\s*\(|@import|behavior\s*:|-moz-binding\s*:)',
+    r'(url\s*\(|(?:-[a-z0-9-]+-)?image-set\s*\(|expression\s*\(|@import|behavior\s*:|-moz-binding\s*:)',
     re.IGNORECASE,
 )
+
+_CSS_HEX_DIGITS = frozenset('0123456789abcdefABCDEF')
+
+
+def _decode_css_escapes(text):
+    """Decode CSS backslash escapes (hex and literal) per CSS Syntax Level 3."""
+    out = []
+    i = 0
+    length = len(text)
+    while i < length:
+        ch = text[i]
+        if ch != '\\':
+            out.append(ch)
+            i += 1
+            continue
+
+        if i + 1 >= length:
+            out.append('\ufffd')
+            break
+
+        nxt = text[i + 1]
+        if nxt == '\r' and i + 2 < length and text[i + 2] == '\n':
+            i += 3
+            continue
+        if nxt in ('\n', '\r', '\f'):
+            i += 2
+            continue
+
+        if nxt in _CSS_HEX_DIGITS:
+            j = i + 1
+            end = min(length, j + 6)
+            while j < end and text[j] in _CSS_HEX_DIGITS:
+                j += 1
+            codepoint = int(text[i + 1:j], 16)
+            # CSS consumes a single optional whitespace character after a hex escape.
+            if j < length:
+                if text[j] == '\r' and j + 1 < length and text[j + 1] == '\n':
+                    j += 2
+                elif text[j] in (' ', '\t', '\n', '\r', '\f'):
+                    j += 1
+            if codepoint == 0 or codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+                out.append('\ufffd')
+            else:
+                out.append(chr(codepoint))
+            i = j
+            continue
+
+        out.append(nxt)
+        i += 2
+
+    return ''.join(out)
+
+
+def _strip_css_comments(text):
+    """Strip CSS comments outside quoted strings and report if an unclosed comment exists."""
+    out = []
+    quote = None
+    i = 0
+    length = len(text)
+
+    while i < length:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < length else ''
+
+        if quote is not None:
+            out.append(ch)
+            if ch == '\\' and nxt:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch == '/' and nxt == '*':
+            close_idx = text.find('*/', i + 2)
+            if close_idx == -1:
+                return ''.join(out), True
+            i = close_idx + 2
+            continue
+
+        out.append(ch)
+        i += 1
+
+    return ''.join(out), False
+
+
+def _normalize_css_for_security_check(declaration):
+    """Normalize CSS comments, NULs, and backslash escapes for unsafe-pattern detection."""
+    without_comments, has_unclosed_comment = _strip_css_comments(declaration)
+    decoded = _decode_css_escapes(without_comments).replace('\x00', '')
+    return decoded, has_unclosed_comment
 
 
 def _split_css_declarations(style_value):
@@ -278,7 +377,14 @@ def _sanitize_inline_style(style_value):
     safe_declarations = []
     for declaration in _split_css_declarations(str(style_value)):
         cleaned = declaration.strip()
-        if not cleaned or UNSAFE_CSS_STYLE_PATTERN.search(cleaned):
+        if not cleaned:
+            continue
+        normalized, has_unclosed_comment = _normalize_css_for_security_check(cleaned)
+        if (
+            has_unclosed_comment
+            or UNSAFE_CSS_STYLE_PATTERN.search(normalized)
+            or UNSAFE_CSS_STYLE_PATTERN.search(cleaned)
+        ):
             continue
         safe_declarations.append(cleaned)
     return '; '.join(safe_declarations)
