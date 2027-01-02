@@ -2155,6 +2155,128 @@ class CampaignWorkflowTests(APITestCase):
         self.assertEqual(campaign_lead.status, 'ACTIVE')
         self.assertEqual(campaign_lead.next_execution_time, next_check)
 
+    def test_condition_event_matched_without_yes_branch_skips_no_branch(self):
+        for channel_type in ('CONDITION_OPEN', 'CONDITION_CLICK'):
+            with self.subTest(channel_type=channel_type, has_post_step=True):
+                campaign = Campaign.objects.create(
+                    organization=self.organization,
+                    name=f'{channel_type} matched skips no branch',
+                    status='ACTIVE',
+                    settings={
+                        'steps': [
+                            {'type': channel_type, 'condition_time': '1 day'},
+                            {
+                                'type': 'EMAIL',
+                                'subject': 'No path',
+                                'body': 'no',
+                                'condition_branch': 'no',
+                                'condition_parent_index': 0,
+                            },
+                            {'type': 'EMAIL', 'subject': 'After condition', 'body': 'post'},
+                        ]
+                    },
+                )
+                condition_step = SequenceStep.objects.create(
+                    organization=self.organization,
+                    campaign=campaign,
+                    step_order=1,
+                    channel_type=channel_type,
+                    delay_minutes=1440,
+                )
+                SequenceStep.objects.create(
+                    organization=self.organization,
+                    campaign=campaign,
+                    step_order=2,
+                    channel_type='EMAIL',
+                    delay_minutes=0,
+                    template_subject='No path',
+                    template_body='no',
+                )
+                post_step = SequenceStep.objects.create(
+                    organization=self.organization,
+                    campaign=campaign,
+                    step_order=3,
+                    channel_type='EMAIL',
+                    delay_minutes=0,
+                    template_subject='After condition',
+                    template_body='post',
+                )
+                lead = Lead.objects.create(
+                    organization=self.organization,
+                    email=f'{channel_type.lower()}-post@acme.test',
+                )
+                campaign_lead = CampaignLead.objects.create(
+                    organization=self.organization,
+                    campaign=campaign,
+                    lead=lead,
+                    current_step=condition_step,
+                    status='ACTIVE',
+                    next_execution_time=timezone.now() + timedelta(hours=1),
+                )
+
+                _execute_condition_event_step(
+                    campaign_lead, condition_step, event_detected=True, now=timezone.now()
+                )
+
+                campaign_lead.refresh_from_db()
+                self.assertEqual(campaign_lead.current_step_id, post_step.id)
+                self.assertEqual(campaign_lead.status, 'ACTIVE')
+
+            with self.subTest(channel_type=channel_type, has_post_step=False):
+                campaign = Campaign.objects.create(
+                    organization=self.organization,
+                    name=f'{channel_type} matched finishes without post step',
+                    status='ACTIVE',
+                    settings={
+                        'steps': [
+                            {'type': channel_type, 'condition_time': '1 day'},
+                            {
+                                'type': 'EMAIL',
+                                'subject': 'No path',
+                                'body': 'no',
+                                'condition_branch': 'no',
+                                'condition_parent_index': 0,
+                            },
+                        ]
+                    },
+                )
+                condition_step = SequenceStep.objects.create(
+                    organization=self.organization,
+                    campaign=campaign,
+                    step_order=1,
+                    channel_type=channel_type,
+                    delay_minutes=1440,
+                )
+                SequenceStep.objects.create(
+                    organization=self.organization,
+                    campaign=campaign,
+                    step_order=2,
+                    channel_type='EMAIL',
+                    delay_minutes=0,
+                    template_subject='No path',
+                    template_body='no',
+                )
+                lead = Lead.objects.create(
+                    organization=self.organization,
+                    email=f'{channel_type.lower()}-finish@acme.test',
+                )
+                campaign_lead = CampaignLead.objects.create(
+                    organization=self.organization,
+                    campaign=campaign,
+                    lead=lead,
+                    current_step=condition_step,
+                    status='ACTIVE',
+                    next_execution_time=timezone.now() + timedelta(hours=1),
+                )
+
+                _execute_condition_event_step(
+                    campaign_lead, condition_step, event_detected=True, now=timezone.now()
+                )
+
+                campaign_lead.refresh_from_db()
+                self.assertIsNone(campaign_lead.current_step_id)
+                self.assertEqual(campaign_lead.status, 'FINISHED')
+
     def _create_reply_setting_case(self, name, email, stop_on_reply):
         campaign = Campaign.objects.create(
             organization=self.organization,

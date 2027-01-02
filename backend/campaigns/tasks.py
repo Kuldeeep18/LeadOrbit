@@ -405,9 +405,9 @@ def _advance_to_next_step(clead, completed_step, now=None):
     _maybe_mark_campaign_completed(clead.campaign)
 
 
-def _advance_after_reply_without_yes_branch(clead, completed_step, now=None):
+def _advance_after_condition_without_yes_branch(clead, completed_step, now=None):
     """
-    Continue after a positive reply condition without entering its no-reply branch.
+    Continue after a positive condition without entering its negative branch.
     """
     now = now or timezone.now()
     raw_steps = _get_campaign_raw_steps(clead.campaign)
@@ -444,6 +444,9 @@ def _advance_after_reply_without_yes_branch(clead, completed_step, now=None):
         ]
     )
     _maybe_mark_campaign_completed(clead.campaign)
+
+
+_advance_after_reply_without_yes_branch = _advance_after_condition_without_yes_branch
 
 
 def _execute_non_email_step(clead, step, now=None):
@@ -506,7 +509,7 @@ def _execute_condition_event_step(clead, step, event_detected, now=None):
             if yes_step:
                 _activate_step(clead, yes_step, now=now)
                 return
-        _advance_to_next_step(clead, step, now=now)
+        _advance_after_condition_without_yes_branch(clead, step, now=now)
         return
 
     if clead.next_execution_time and clead.next_execution_time > now:
